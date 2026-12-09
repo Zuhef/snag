@@ -26,6 +26,11 @@ func FuzzLoad(f *testing.F) {
 		evalProxies + "  - {name: a, proxy: web, actions: [{json_mutate: {set: {a: {}, b: []}, delete: []}}]}\n",
 		evalProxies + "  - {name: h, proxy: '*', trigger: {header: x-f}, scope: connection, actions: [{delay: {ms: 1}}]}\n" +
 			"  - {name: s, proxy: db, match: {statement: sel}, scope: route, trigger: {every_nth: 2}, actions: [{pg_error: {sqlstate: '53300', phase: startup}}]}\n",
+		"rules: [{name: r, proxy: '*', ttl: 10m, actions: [refuse]}]",
+		"rules: [{name: r, proxy: '*', expires_at: 2026-12-09T17:30:00.123456+01:00, actions: [refuse]}]",
+		"rules: [{name: r, proxy: '*', ttl: '1s', expires_at: \"2026-12-09T17:30:00Z\", actions: [refuse]}]",
+		"rules: [{name: r, proxy: '*', expires_at: !!timestamp 2026-12-09, actions: [refuse]}]",
+		`{"rules": [{"name": "r", "proxy": "*", "ttl": null, "expires_at": "9999-12-31T23:59:59.999Z", "actions": ["refuse"]}]}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
@@ -86,4 +91,30 @@ func evaluateAll(rs *RuleSet, c *Config) {
 		rs.TriggerHeaders(p.Name)
 		rs.ForgetConn(1)
 	}
+}
+
+func FuzzTopLevelKey(f *testing.F) {
+	for _, s := range []string{
+		`{"name":"r","expires_at":null}`,
+		`{"ttl":"10m"}`,
+		"name: r\nexpires_at: ~\n",
+		"a: &x [1, *x]\n",
+		"- 1\n",
+		"ttl: !!null\n",
+		"",
+	} {
+		f.Add([]byte(s), true)
+		f.Add([]byte(s), false)
+	}
+	f.Fuzz(func(t *testing.T, data []byte, isYAML bool) {
+		for _, key := range []string{"ttl", "expires_at"} {
+			present, null, err := TopLevelKey(data, isYAML, key)
+			if err != nil && (present || null) {
+				t.Fatalf("error with present=%v null=%v: %v", present, null, err)
+			}
+			if null && !present {
+				t.Fatal("null but not present")
+			}
+		}
+	})
 }

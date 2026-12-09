@@ -49,6 +49,8 @@ type connStatus struct {
 type stateFrame struct {
 	version uint64
 	panic   bool
+	// panicUntil is when timed panic mode ends (server clock), or nil.
+	panicUntil *time.Time
 }
 
 // batchMsg delivers everything the stream produced since the last batch.
@@ -237,7 +239,7 @@ func (p *pump) ingest(fr client.Frame) {
 			p.stats = fr.Stats
 		}
 	case client.FrameState:
-		p.state = &stateFrame{version: fr.Version, panic: fr.Panic}
+		p.state = &stateFrame{version: fr.Version, panic: fr.Panic, panicUntil: fr.PanicExpiresAt}
 	case client.FrameDropped:
 		p.dropped += fr.N
 	}

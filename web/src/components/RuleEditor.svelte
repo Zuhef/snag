@@ -3,11 +3,11 @@
   import { api, ApiError, errorMessage } from '../lib/api';
   import { app } from '../lib/app.svelte';
   import type { RuleModel } from '../lib/ruleform';
-  import { emptyModel, modelToRule, newActionModel, ruleToModel } from '../lib/ruleform';
+  import { emptyModel, modelToRule, newActionModel, overlayRule, ruleToModel } from '../lib/ruleform';
   import type { Option, ParamDef } from '../lib/schema';
   import { actionDef, actionsFor, TRIGGER_KINDS } from '../lib/schema';
   import type { FieldError, Protocol, Rule } from '../lib/types';
-  import { errorsUnder, fieldErrorFor, uid } from '../lib/util';
+  import { clone, errorsUnder, fieldErrorFor, fmtCountdown, uid } from '../lib/util';
   import Modal from './Modal.svelte';
 
   interface Props {
@@ -21,6 +21,12 @@
   let { open, rule, defaultProxy, onclose }: Props = $props();
 
   let model = $state<RuleModel>(emptyModel(''));
+  /**
+   * The document the form edits: the server's rule, or the last raw
+   * document loaded into the form. Fields the form does not model are
+   * sent back from it unchanged.
+   */
+  let base = $state.raw<Rule | null>(null);
   let mode = $state<'form' | 'raw'>('form');
   let rawText = $state('');
   let modeError = $state('');
@@ -54,6 +60,8 @@
     dir: uid('r'),
     raw: uid('r'),
     newKind: uid('r'),
+    expiry: uid('r'),
+    ttl: uid('r'),
     tabForm: uid('tab'),
     tabRaw: uid('tab'),
     panel: uid('panel'),
@@ -68,7 +76,8 @@
     untrack(() => {
       const m = r ? ruleToModel(r) : emptyModel(p);
       model = m;
-      initialDoc = JSON.stringify(modelToRule(m).rule);
+      base = r ? clone(r) : null;
+      initialDoc = JSON.stringify(overlayRule(base, modelToRule(m).rule));
       mode = 'form';
       rawText = '';
       modeError = '';
@@ -87,6 +96,8 @@
   const protocol = $derived<Protocol | '*'>(model.proxy === '*' ? '*' : (proxies.find((p) => p.name === model.proxy)?.protocol ?? '*'));
   const kinds = $derived(actionsFor(protocol));
   const built = $derived(modelToRule(model));
+  /** What a form save sends. */
+  const outgoing = $derived(overlayRule(base, built.rule));
   // A document starting with a brace is sent as JSON only when it parses
   // as JSON; otherwise it is YAML (a flow mapping such as {name: x} is
   // valid YAML, and the server reports YAML syntax errors with lines).
@@ -100,7 +111,7 @@
     }
   };
   const docType = (s: string) => (isJSON(s) ? 'application/json' : 'application/yaml');
-  const doc = $derived(mode === 'raw' ? rawText : JSON.stringify(built.rule));
+  const doc = $derived(mode === 'raw' ? rawText : JSON.stringify(outgoing));
 
   // Live validation against the server (debounced).
   $effect(() => {
@@ -177,7 +188,10 @@
     if (next === mode) return;
     modeError = '';
     if (next === 'raw') {
-      rawText = JSON.stringify(built.rule, null, 2);
+      // An untouched form shows the document exactly as the server sent
+      // it; after form edits, the edited fields over that document.
+      const unchanged = base !== null && JSON.stringify(outgoing) === initialDoc;
+      rawText = JSON.stringify(unchanged ? base : outgoing, null, 2);
       mode = 'raw';
       return;
     }
@@ -188,7 +202,9 @@
     try {
       const parsed = JSON.parse(rawText) as Rule;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
-      model = ruleToModel({ ...parsed, actions: Array.isArray(parsed.actions) ? parsed.actions : [] });
+      // Without ttl or expires_at, a save keeps the rule's deadline.
+      model = ruleToModel({ ...parsed, actions: Array.isArray(parsed.actions) ? parsed.actions : [] }, rule?.expires_at ?? '');
+      base = parsed;
       mode = 'form';
     } catch {
       modeError = 'The JSON is not a valid rule object; fix it before switching to the form.';
@@ -226,7 +242,7 @@
         saveErrors = built.errors;
         return;
       }
-      const body = built.rule;
+      const body = outgoing;
       save = () => (editing && rule ? api.updateRule(rule.name, body) : api.createRule(body));
     }
     saving = true;
@@ -240,10 +256,21 @@
     } catch (e) {
       saveError = errorMessage(e);
       if (e instanceof ApiError) saveErrors = e.fieldErrors();
+      if (expiredWhileEditing(e)) saveError = 'The rule expired while you were editing it; your changes are still here.';
     } finally {
       saving = false;
     }
   }
+
+  /** A failed save hit a rule whose deadline passed while it was open. */
+  function expiredWhileEditing(e: unknown): boolean {
+    if (!(e instanceof ApiError) || e.status !== 404 || !rule) return false;
+    if (e.message === 'rule expired') return true;
+    const at = rule.expires_at ? Date.parse(rule.expires_at) : Number.NaN;
+    return Number.isFinite(at) && at <= app.serverNow;
+  }
+
+  const expiresIn = $derived(model.expiresAt ? fmtCountdown(Date.parse(model.expiresAt) - app.serverNow) : '');
 
   const showHTTP = $derived(protocol === 'http' || protocol === '*');
   const showGRPC = $derived(protocol === 'grpc' || protocol === '*');
@@ -337,6 +364,40 @@
             </div>
           </div>
           <label class="check"><input type="checkbox" bind:checked={model.enabled} /> Enabled</label>
+
+          <fieldset>
+            <legend>Expiry</legend>
+            <div class="grid-3">
+              <div class="field">
+                <label for={ids.expiry}>When the rule ends</label>
+                <select
+                  id={ids.expiry}
+                  bind:value={model.expiry}
+                  onchange={() => {
+                    if (model.expiry === 'ttl' && model.ttl.trim() === '') model.ttl = '10m';
+                  }}
+                  aria-invalid={!!fe('expires_at')}
+                >
+                  {#if model.expiresAt}
+                    <option value="keep">keep the current deadline (in {expiresIn})</option>
+                    <option value="ttl">new deadline from now</option>
+                    <option value="never">never (remove the expiry)</option>
+                  {:else}
+                    <option value="none">never</option>
+                    <option value="ttl">delete it after a while</option>
+                  {/if}
+                </select>
+                {#if fe('expires_at')}<span class="field-error">{fe('expires_at')}</span>{:else}<span class="hint">The server deletes an expired rule.</span>{/if}
+              </div>
+              {#if model.expiry === 'ttl'}
+                <div class="field">
+                  <label for={ids.ttl}>Delete after (TTL)</label>
+                  <input id={ids.ttl} type="text" bind:value={model.ttl} placeholder="10m" spellcheck="false" autocomplete="off" aria-invalid={!!fe('ttl')} />
+                  {#if fe('ttl')}<span class="field-error">{fe('ttl')}</span>{:else}<span class="hint">10ms to 168h, counted from the save.</span>{/if}
+                </div>
+              {/if}
+            </div>
+          </fieldset>
 
           <fieldset>
             <legend>Trigger</legend>

@@ -369,7 +369,7 @@ func TestTypedValuesReported(t *testing.T) {
 		{[]string{"enabled=null"}, "enabled is required"},
 		{[]string{"actions=null"}, "actions is required"},
 		{[]string{"actions[0].pg_error.bogus=1"}, `unknown field "bogus" in actions[0].pg_error (valid: message, phase, preset, severity, sqlstate)`},
-		{[]string{"bogus=1"}, `unknown field "bogus" (valid: actions, enabled, match, name, proxy, scope, trigger)`},
+		{[]string{"bogus=1"}, `unknown field "bogus" (valid: actions, enabled, expires_at, match, name, proxy, scope, trigger, ttl)`},
 		{[]string{"match=foo"}, "match must be a JSON object"},
 		{[]string{"actions={}"}, "actions must be a JSON list"},
 		{[]string{"actions[0].pg_error.sqlstate.x=1"}, "actions[0].pg_error.sqlstate is a string, not an object"},

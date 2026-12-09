@@ -15,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/rules"
 )
 
 // WebSocket limits.
@@ -48,12 +49,14 @@ type (
 		Type  string          `json:"type"`
 		Stats events.Snapshot `json:"stats"`
 	}
-	// StateFrame is sent at connect and whenever the rule set version or
-	// panic mode changes; clients refetch /v1/state.
+	// StateFrame is sent at connect and whenever the rule set version,
+	// panic mode or the end of timed panic mode changes; clients refetch
+	// /v1/state. Rule expiry bumps the version, so it sends one too.
 	StateFrame struct {
-		Type    string `json:"type"`
-		Version uint64 `json:"version"`
-		Panic   bool   `json:"panic"`
+		Type           string           `json:"type"`
+		Version        uint64           `json:"version"`
+		Panic          bool             `json:"panic"`
+		PanicExpiresAt *rules.Timestamp `json:"panic_expires_at,omitempty"`
 	}
 	// DroppedFrame reports N events this connection lost because it was
 	// too slow to read them (including events beyond what a filter change
@@ -257,8 +260,8 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 		return true
 	}
 
-	version, panicOn := s.eng.Version(), s.eng.Panic()
-	if !write(StateFrame{Type: "state", Version: version, Panic: panicOn}) ||
+	cur := s.stateFrame()
+	if !write(cur) ||
 		!write(StatsFrame{Type: "stats", Stats: bus.Stats()}) {
 		return
 	}
@@ -332,10 +335,9 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 				return
 			}
 		case <-stateT.C:
-			v, p := s.eng.Version(), s.eng.Panic()
-			if v != version || p != panicOn {
-				version, panicOn = v, p
-				if !write(StateFrame{Type: "state", Version: v, Panic: p}) {
+			if next := s.stateFrame(); !next.same(cur) {
+				cur = next
+				if !write(next) {
 					return
 				}
 			}
@@ -459,4 +461,17 @@ func mergeSwap(a, b []events.Event) []events.Event {
 		}
 	}
 	return out
+}
+
+// stateFrame returns the current state frame.
+func (s *Server) stateFrame() StateFrame {
+	return StateFrame{Type: "state", Version: s.eng.Version(), Panic: s.eng.Panic(), PanicExpiresAt: s.panicExpiresAt()}
+}
+
+// same reports whether two state frames carry the same state.
+func (f StateFrame) same(g StateFrame) bool {
+	if f.Version != g.Version || f.Panic != g.Panic || (f.PanicExpiresAt == nil) != (g.PanicExpiresAt == nil) {
+		return false
+	}
+	return f.PanicExpiresAt == nil || f.PanicExpiresAt.Time().Equal(g.PanicExpiresAt.Time())
 }

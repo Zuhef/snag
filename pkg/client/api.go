@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 // State returns the current version, seed, panic mode, proxies (with
@@ -134,6 +135,18 @@ func (c *Client) Rule(ctx context.Context, name string) (*Rule, error) {
 // that a Rule literal with Enabled false is created disabled. A duplicate
 // name is a conflict; an invalid rule is a validation error with paths
 // relative to the rule (for example "actions[0].latency.ms").
+//
+// Give rules a TTL, so a fault left behind by a crashed test or script
+// removes itself: the server deletes the rule once it expires, and the
+// stored rule carries the resulting ExpiresAt instead of the TTL.
+//
+//	c.AddRule(ctx, client.Rule{
+//		Name:    "slow-db",
+//		Proxy:   "pg-main",
+//		Enabled: true,
+//		TTL:     client.TTL(time.Minute),
+//		Actions: []client.Action{{PGDelay: &client.PGDelayAction{MS: 500}}},
+//	})
 func (c *Client) AddRule(ctx context.Context, rule Rule) (*Rule, error) {
 	var out Rule
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/rules", nil, rule, &out); err != nil {
@@ -144,6 +157,11 @@ func (c *Client) AddRule(ctx context.Context, rule Rule) (*Rule, error) {
 
 // PutRule replaces the rule called name (PUT /v1/rules/{name}), keeping
 // its position. The rule's Name must be empty or equal to name.
+//
+// A rule with neither TTL nor ExpiresAt keeps the deadline the stored rule
+// has, so writing back an edited copy never makes an expiring rule
+// permanent; a TTL sets a new deadline and an ExpiresAt replaces it. To
+// remove a deadline, use SetRuleTTL(ctx, name, 0).
 func (c *Client) PutRule(ctx context.Context, name string, rule Rule) (*Rule, error) {
 	path, err := namePath("/v1/rules", "rule", name)
 	if err != nil {
@@ -267,6 +285,24 @@ func (c *Client) DeleteRule(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
 }
 
+// TTL returns a rule TTL for Rule.TTL: the server deletes the rule d after
+// it is written (d must be 10ms..168h).
+func TTL(d time.Duration) *Duration {
+	v := Duration(d)
+	return &v
+}
+
+// SetRuleTTL gives the rule called name a new deadline, ttl from now
+// (PATCH {"ttl": ...}), longer or shorter than the current one. A ttl <= 0
+// removes the deadline (PATCH {"expires_at": null}), so the rule stays
+// until it is deleted.
+func (c *Client) SetRuleTTL(ctx context.Context, name string, ttl time.Duration) (*Rule, error) {
+	if ttl <= 0 {
+		return c.PatchRule(ctx, name, map[string]any{"expires_at": nil})
+	}
+	return c.PatchRule(ctx, name, map[string]any{"ttl": Duration(ttl).String()})
+}
+
 // ----- panic, reset -----
 
 // SetPanic turns panic mode on or off (POST /v1/panic). While it is on,
@@ -276,6 +312,22 @@ func (c *Client) SetPanic(ctx context.Context, on bool) (*PanicState, error) {
 	body := struct {
 		On bool `json:"on"`
 	}{on}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/panic", nil, body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SetPanicFor turns panic mode on for ttl (10ms..24h; POST /v1/panic with
+// a ttl). When it ends, panic mode turns off by itself and every remaining
+// rule applies again, so it is not an emergency stop: use SetPanic(ctx,
+// true) for that. A later SetPanic replaces the deadline.
+func (c *Client) SetPanicFor(ctx context.Context, ttl time.Duration) (*PanicState, error) {
+	var out PanicState
+	body := struct {
+		On  bool   `json:"on"`
+		TTL string `json:"ttl"`
+	}{true, ttl.String()}
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/panic", nil, body, &out); err != nil {
 		return nil, err
 	}
@@ -334,19 +386,52 @@ func (c *Client) PutConfigJSON(ctx context.Context, doc []byte) (uint64, error) 
 	return c.putConfig(ctx, doc, "application/json")
 }
 
+// PutConfigResult is PutConfig that also reports the rules the server
+// deleted at once because their expires_at had already passed.
+func (c *Client) PutConfigResult(ctx context.Context, cfg *Config) (*ConfigResult, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("snag client: nil config")
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("snag client: encoding config: %w", err)
+	}
+	return c.PutConfigJSONResult(ctx, data)
+}
+
+// PutConfigYAMLResult is PutConfigYAML that also reports the rules the
+// server deleted at once because their expires_at had already passed.
+func (c *Client) PutConfigYAMLResult(ctx context.Context, doc []byte) (*ConfigResult, error) {
+	return c.putConfigResult(ctx, doc, "application/yaml")
+}
+
+// PutConfigJSONResult is PutConfigJSON that also reports the rules the
+// server deleted at once because their expires_at had already passed.
+func (c *Client) PutConfigJSONResult(ctx context.Context, doc []byte) (*ConfigResult, error) {
+	return c.putConfigResult(ctx, doc, "application/json")
+}
+
 func (c *Client) putConfig(ctx context.Context, doc []byte, ct string) (uint64, error) {
+	res, err := c.putConfigResult(ctx, doc, ct)
+	if err != nil {
+		return 0, err
+	}
+	return res.Version, nil
+}
+
+func (c *Client) putConfigResult(ctx context.Context, doc []byte, ct string) (*ConfigResult, error) {
 	if doc == nil {
 		doc = []byte{}
 	}
 	data, err := c.doRaw(ctx, request{method: http.MethodPut, path: "/v1/config", body: doc, contentType: ct})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var out versionView
+	var out ConfigResult
 	if err := json.Unmarshal(data, &out); err != nil {
-		return 0, fmt.Errorf("snag client: decoding PUT /v1/config response: %w", err)
+		return nil, fmt.Errorf("snag client: decoding PUT /v1/config response: %w", err)
 	}
-	return out.Version, nil
+	return &out, nil
 }
 
 // Validate checks a config, rule or proxy without applying it

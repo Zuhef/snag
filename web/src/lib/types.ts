@@ -67,6 +67,13 @@ export interface Rule {
   trigger?: Trigger;
   scope?: string;
   actions: Action[];
+  /** Write only: the server turns it into expires_at (now + ttl). */
+  ttl?: string;
+  /**
+   * When the server deletes the rule (RFC 3339, UTC). null in a write
+   * removes the expiry; a PUT without the key keeps the current one.
+   */
+  expires_at?: string | null;
 }
 
 /** GET /v1/state. seed is kept as the exact decimal text (uint64). */
@@ -75,6 +82,10 @@ export interface State {
   seed: string;
   seedExact: boolean;
   panic: boolean;
+  /** The server's clock when it answered (RFC 3339), or ''. */
+  now: string;
+  /** When timed panic mode ends (RFC 3339), or '' when it has no end. */
+  panicExpiresAt: string;
   proxies: ProxyView[];
   rules: Rule[];
 }
@@ -203,5 +214,5 @@ export interface EventFilter {
 export type ServerFrame =
   | { type: 'event'; event: SnagEvent }
   | { type: 'stats'; stats: Snapshot }
-  | { type: 'state'; version: number; panic: boolean }
+  | { type: 'state'; version: number; panic: boolean; panic_expires_at?: string }
   | { type: 'dropped'; n: number };

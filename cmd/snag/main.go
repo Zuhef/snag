@@ -122,7 +122,7 @@ func printError(w io.Writer, err error) {
 	}
 	var ae *client.APIError
 	if errors.As(err, &ae) && len(ae.Errors) > 0 {
-		fmt.Fprintf(w, "snag: %s\n", clean(ae.Message))
+		fmt.Fprintf(w, "snag: %s\n", clean(apiHeadline(ae)))
 		for _, fe := range ae.Errors {
 			fmt.Fprintf(w, "  %s\n", fieldLine(fe))
 		}
@@ -137,6 +137,17 @@ func printError(w io.Writer, err error) {
 		return
 	}
 	fmt.Fprintf(w, "snag: %s\n", clean(err.Error()))
+}
+
+// apiHeadline is the first line printed for an API error that lists field
+// problems. Some answers repeat their only problem as the message; those
+// read "validation failed" like the others, so the problem is not printed
+// twice.
+func apiHeadline(ae *client.APIError) string {
+	if len(ae.Errors) == 1 && ae.Message == ae.Errors[0].Message {
+		return "validation failed"
+	}
+	return ae.Message
 }
 
 // fieldLine formats one validation problem as "field: message".

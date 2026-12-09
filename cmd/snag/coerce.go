@@ -21,7 +21,9 @@ var (
 	triggerType  = reflect.TypeFor[rules.Trigger]()
 	matchType    = reflect.TypeFor[rules.Match]()
 	durationType = reflect.TypeFor[rules.Duration]()
-	rawJSONType  = reflect.TypeFor[json.RawMessage]()
+	// timestampType is a text slot: the server checks the RFC 3339 format.
+	timestampType = reflect.TypeFor[rules.Timestamp]()
+	rawJSONType   = reflect.TypeFor[json.RawMessage]()
 )
 
 // slotKind is the shape of the value a schema position holds.
@@ -83,6 +85,9 @@ func slotOf(t reflect.Type) (slot, error) {
 	}
 	if t == rawJSONType {
 		return slot{kind: slotAny, typ: t}, nil
+	}
+	if t == timestampType {
+		return slot{kind: slotString, typ: t}, nil
 	}
 	switch t.Kind() {
 	case reflect.String:
@@ -245,6 +250,13 @@ func resolveSlot(root reflect.Type, path []rules.PathElem) (slot, error) {
 //
 // null clears an optional non-string position and is an error elsewhere.
 func coerceValue(s slot, raw string, where string) (value any, del bool, err error) {
+	if s.typ == timestampType && strings.TrimSpace(raw) == "null" {
+		// A timestamp is never the text "null": it clears the field.
+		if !s.optional {
+			return nil, false, fmt.Errorf("%s is required and cannot be cleared with null", where)
+		}
+		return nil, true, nil
+	}
 	if s.kind == slotString {
 		if len(raw) >= 2 && raw[0] == '"' {
 			if v, ok := parseJSONValue(raw); ok {

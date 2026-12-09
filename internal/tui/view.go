@@ -67,7 +67,11 @@ func (m *model) render() string {
 	lines := make([]string, 0, h)
 	lines = append(lines, m.renderHeader())
 	if l.panicLine {
-		lines = append(lines, m.st.panic.Render(fit("!! PANIC MODE ON — every rule is bypassed. Press P to resume fault injection !!", w)))
+		text := "!! PANIC MODE ON — every rule is bypassed. Press P to resume fault injection !!"
+		if m.panicUntil != nil {
+			text = "!! PANIC MODE ON — every rule is bypassed; faults return in " + m.countdown(*m.panicUntil) + " (P resumes now) !!"
+		}
+		lines = append(lines, m.st.panic.Render(fit(text, w)))
 	}
 	if box := m.overlayLines(); box != nil {
 		lines = append(lines, m.renderOverlay(box, m.overlayHeight())...)
@@ -127,7 +131,10 @@ func (m *model) connText() string {
 
 func (m *model) renderHeader() string {
 	panic := "panic off"
-	if m.panic {
+	switch {
+	case m.panic && m.panicUntil != nil:
+		panic = "PANIC (auto-off " + m.countdown(*m.panicUntil) + ")"
+	case m.panic:
 		panic = "PANIC ON"
 	}
 	n := len(m.proxies)
@@ -326,10 +333,15 @@ func (m *model) ruleLine(r *client.Rule, selected bool, w int) string {
 	if r.Proxy == "*" {
 		name += " (*)"
 	}
+	// An expiring rule ends with its countdown, which is kept visible.
+	exp := ""
+	if r.ExpiresAt != nil {
+		exp = " exp " + m.countdown(r.ExpiresAt.Time())
+	}
 	nameW := min(max(w*35/100, 12), 32)
 	trigW := 12
-	actW := max(w-1-3-1-nameW-1-trigW-1, 0)
-	line := " " + box + " " + fit(name, nameW) + " " + fit(triggerSummary(r.Trigger), trigW) + " " + fit(actionsSummary(r.Actions), actW)
+	actW := max(w-1-3-1-nameW-1-trigW-1-width(exp), 0)
+	line := " " + box + " " + fit(name, nameW) + " " + fit(triggerSummary(r.Trigger), trigW) + " " + fit(actionsSummary(r.Actions), actW) + exp
 	line = fit(line, w)
 	switch {
 	case selected && m.focus == paneRules:
@@ -649,7 +661,7 @@ func eventLine(e *client.Event) string {
 func (m *model) renderFooter(w int) []string {
 	var first string
 	switch m.mode {
-	case modeFilter, modeExport, modeRuleName:
+	case modeFilter, modeExport, modeRuleName, modeRuleTTL, modePanicTTL:
 		first = m.input.view(w, func(s string) string { return m.st.selected.Render(s) })
 		if m.inputErr != "" {
 			first = m.st.bad.Render(fit("✗ "+m.inputErr+"  (esc cancels)", w))

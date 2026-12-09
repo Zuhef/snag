@@ -16,6 +16,7 @@ const cleanupTimeout = 10 * time.Second
 //	remove, err := client.WithFault(ctx, c, client.Rule{
 //		Name:    "slow-db",
 //		Proxy:   "pg-main",
+//		TTL:     client.TTL(time.Minute),
 //		Actions: []client.Action{{PGDelay: &client.PGDelayAction{MS: 500}}},
 //	})
 //	if err != nil {
@@ -28,6 +29,9 @@ const cleanupTimeout = 10 * time.Second
 // the test's context is canceled. A rule that is already gone counts as
 // removed. Use AddFault and (*Fault).Remove when the removal's error
 // must be checked.
+//
+// Set a TTL as shown: if the test process dies before it removes the
+// rule, the server still deletes it once the TTL ends.
 func WithFault(ctx context.Context, c *Client, rule Rule) (func(), error) {
 	f, err := AddFault(ctx, c, rule)
 	if err != nil {
@@ -48,7 +52,9 @@ type Fault struct {
 }
 
 // AddFault adds rule, enabled, and returns a handle whose Remove deletes
-// it. See WithFault.
+// it. See WithFault; give the rule a TTL (TTL: client.TTL(time.Minute)) so
+// it cannot outlive a crashed test. Remove treats a rule that already
+// expired as removed.
 func AddFault(ctx context.Context, c *Client, rule Rule) (*Fault, error) {
 	rule.Enabled = true
 	stored, err := c.AddRule(ctx, rule)
@@ -81,7 +87,9 @@ type TB interface {
 
 // MustFault adds rule (enabled) for the rest of the test: it fails the
 // test if the rule cannot be added and removes it in t.Cleanup, reporting
-// a failed removal with t.Errorf. It returns the rule as stored.
+// a failed removal with t.Errorf. It returns the rule as stored. Set a
+// TTL longer than the test (TTL: client.TTL(time.Minute)) so the rule is
+// deleted even when the test binary is killed before its cleanup runs.
 func MustFault(t TB, c *Client, rule Rule) Rule {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)

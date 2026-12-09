@@ -4,6 +4,7 @@
 import type { ParamDef, TriggerKind } from './schema';
 import { actionDef, actionKind, triggerKind } from './schema';
 import type { Action, ActionParams, FieldError, Match, Rule, Trigger } from './types';
+import { ttlProblem } from './util';
 
 /** A form value: text, or a number/null from a bound number input. */
 export type FormValue = string | number | null | undefined;
@@ -22,7 +23,19 @@ export interface ActionModel {
   raw: ActionParams | null;
 }
 
+/**
+ * What a save does with the rule's expiry: keep the current deadline
+ * (sent back unchanged), set a new one with a TTL, remove it (never), or
+ * nothing for a rule that has none.
+ */
+export type Expiry = 'keep' | 'ttl' | 'never' | 'none';
+
 export interface RuleModel {
+  /** The rule's current deadline as the server sent it, or ''. */
+  expiresAt: string;
+  expiry: Expiry;
+  /** The TTL typed for expiry 'ttl' (Go duration). */
+  ttl: string;
   name: string;
   proxy: string;
   enabled: boolean;
@@ -46,6 +59,9 @@ export interface RuleModel {
 
 export function emptyModel(proxy: string): RuleModel {
   return {
+    expiresAt: '',
+    expiry: 'none',
+    ttl: '',
     name: '',
     proxy,
     enabled: true,
@@ -111,8 +127,23 @@ export function actionToModel(a: Action): ActionModel {
   return m;
 }
 
-export function ruleToModel(r: Rule): RuleModel {
+/**
+ * The form model of a rule document. current is the deadline the rule
+ * has on the server: a document with neither ttl nor expires_at keeps it
+ * when saved, so the form shows it as kept.
+ */
+export function ruleToModel(r: Rule, current = ''): RuleModel {
   const m = emptyModel(r.proxy);
+  m.expiresAt = typeof r.expires_at === 'string' ? r.expires_at : current;
+  if (typeof r.ttl === 'string' && r.ttl !== '') {
+    m.expiry = 'ttl';
+    m.ttl = r.ttl;
+  } else if (r.expires_at === null) {
+    // Removing a deadline the rule does not have changes nothing.
+    m.expiry = m.expiresAt ? 'never' : 'none';
+  } else {
+    m.expiry = m.expiresAt ? 'keep' : 'none';
+  }
   m.name = r.name ?? '';
   m.enabled = r.enabled !== false;
   m.scope = r.scope || 'rule';
@@ -297,5 +328,36 @@ export function modelToRule(m: RuleModel): { rule: Rule; errors: FieldError[] } 
   if (mm.direction) match.direction = mm.direction;
   if (Object.keys(match).length > 0) rule.match = match;
   rule.actions = m.actions.map((a, i) => modelToAction(a, i, errors));
+  switch (m.expiry) {
+    case 'keep':
+      if (m.expiresAt) rule.expires_at = m.expiresAt;
+      break;
+    case 'ttl': {
+      const problem = ttlProblem(m.ttl);
+      if (problem) errors.push({ field: 'ttl', error: problem });
+      else rule.ttl = m.ttl.trim();
+      break;
+    }
+    case 'never':
+      rule.expires_at = null;
+      break;
+    case 'none':
+      break;
+  }
   return { rule, errors };
+}
+
+/** The rule fields the form edits; everything else of a document is kept. */
+const MODELLED: readonly string[] = ['name', 'proxy', 'enabled', 'scope', 'trigger', 'match', 'actions', 'ttl', 'expires_at'];
+
+/**
+ * The document to send for a rule built by the form over base (the
+ * server's document, or the last raw one): base's fields the form does not
+ * model are kept, the modelled ones come from built.
+ */
+export function overlayRule(base: Rule | null, built: Rule): Rule {
+  if (!base) return built;
+  const out: Record<string, unknown> = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+  for (const k of MODELLED) delete out[k];
+  return { ...out, ...built } as Rule;
 }

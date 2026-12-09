@@ -211,6 +211,19 @@ snag validate [-c snag.yaml]
 Check a config file offline. Every problem is printed as `field: message`
 on stdout and the command exits 1 when there is at least one.
 
+Deadlines depend on when the file is used, so they only get warnings on
+stderr and the exit status stays 0. A rule whose `expires_at` (without a
+`ttl`) has already passed would be dropped when the file is applied; one
+whose `expires_at` is more than 168h ahead would be refused by `snag up`
+and `snag import`:
+
+```
+$ snag validate -c snag-live.yaml
+warning: rules[1].expires_at: already past; the rule would be dropped at start
+warning: rules[2].expires_at: more than 168h ahead; snag up and snag import would refuse it
+snag-live.yaml: ok (2 proxies, 3 rules)
+```
+
 | Flag | Meaning |
 |---|---|
 | `-c, --config FILE` | Config file (YAML); `-` reads stdin. Default `snag.yaml`. |
@@ -302,16 +315,22 @@ Three forms:
 | `--match SPEC` | `field=value` (`method=POST`, `path=/v1/*`, `statement=^update`, `headers.x-user=alice`); repeatable. |
 | `--scope` | Counter scope: `rule`, `route` or `connection`. |
 | `--disabled` | Add the rule disabled. |
+| `--ttl D` | Delete the rule D after it is added (`10ms`..`168h`, for example `10m`). With `-f` it applies to every rule of the file and replaces any `expires_at` the file sets. |
 
 `--trigger`, `--match` and `--scope` also adjust a preset.
+
+Prefer `--ttl` for faults added by hand or by a script: if the script fails
+before it removes the rule, the server still does. The rule's deadline is
+printed (`expires 2026-12-09T17:40:00.000Z`) and shown in `snag rule ls`.
 
 Values take the type of their field in the rule schema: text fields keep
 the text as written (`sqlstate=40001`, `headers.x-id=42` and `path=true` are
 strings; a JSON-quoted `"..."` value loses its quotes), number fields need
 a number (`ms=300`), true/false fields need `true` or `false`, durations are
-written like `30s` or `1m`, and object or list fields take JSON
+written like `30s` or `1m`, timestamps (`expires_at`) are RFC 3339
+(`2026-12-10T09:00:00Z`), and object or list fields take JSON
 (`match={"path":"/x"}`). `null` clears an optional field that is not text
-(`trigger.percent=null`, `match.headers=null`); an empty value clears an
+(`trigger.percent=null`, `match.headers=null`, `expires_at=null`); an empty value clears an
 optional text field (`match.path=`). Unknown fields are errors that list the
 valid ones. The keys of `json_mutate.set` are paths into the body, so
 everything after `set.` is one key (`json_mutate.set.user.name=bob` sets
@@ -326,7 +345,8 @@ nothing.
 $ snag rule add --name slow-4th --proxy web --trigger every_nth=4 --action delay.ms=3000
 added rule slow-4th on web: on, trigger every_nth=4, actions delay
 $ snag rule add --name flaky --proxy web --action abort.status=503 --trigger percent=5 --match 'path=/v1/*'
-$ snag rule add --name mobile --proxy web --preset 3g
+$ snag rule add --name mobile --proxy web --preset 3g --ttl 10m
+added rule mobile on web: on, trigger always, actions profile, expires 2026-12-09T17:40:00.000Z
 $ snag rule add --name pg-retry --proxy db --match 'statement=^\s*update' --trigger percent=5 --action pg_error.preset=serialization_failure
 $ snag rule add -f rule.yaml
 ```
@@ -334,16 +354,21 @@ $ snag rule add -f rule.yaml
 ### snag rule ls | get
 
 ```
-snag rule ls [--json]          # alias: list. Rules in evaluation order with how often they fired.
+snag rule ls [--json]          # alias: list. Rules in evaluation order with how often they fired and when they expire.
 snag rule get NAME [--json]    # one rule as YAML (or JSON)
 ```
 
 ```
 $ snag rule ls
-NAME          PROXY  STATE  TRIGGER      ACTIONS       FIRED
-slow-4th      web    off    every_nth=4  delay         2
-corrupt-5pct  web    on     percent=5    corrupt_body  4
+NAME          PROXY  STATE  TRIGGER      ACTIONS       FIRED  EXPIRES
+slow-4th      web    off    every_nth=4  delay         2      -
+corrupt-5pct  web    on     percent=5    corrupt_body  4      9m12s
+mobile        web    on     always       profile       0      4m3s
 ```
+
+`EXPIRES` is the time left until the server deletes the rule, by the
+server's clock, or `-` for a rule without a deadline. It is the last
+column, so scripts that read the earlier ones by position keep working.
 
 ### snag rule set
 
@@ -358,6 +383,12 @@ others, and `actions[1]=null` removes the second. Setting an object
 replaces the trigger kind currently set. Values follow the same typing rules
 as `snag rule add`.
 
+`ttl=10m` gives the rule a new deadline ten minutes from now, longer or
+shorter than the one it had. `expires_at=2026-12-10T09:00:00Z` sets one,
+and `expires_at=null` removes it, so the rule stays until it is deleted.
+`ttl=null` is a usage error: the ttl is not stored, so there is nothing to
+clear. Every other change keeps the deadline.
+
 ```
 $ snag rule set slow-4th 'actions[0].delay.ms=1500'
 updated rule slow-4th: on, trigger every_nth=4, actions delay
@@ -366,6 +397,9 @@ updated rule slow-4th: on, trigger percent=10, actions delay
 $ snag rule set flaky trigger.percent=20 'match.path=/v2/*'
 $ snag rule set pgfail 'actions[0].pg_error.sqlstate=40001'
 $ snag rule set flaky enabled=false
+$ snag rule set flaky ttl=30m
+updated rule flaky: off, trigger percent=20, actions abort, expires 2026-12-09T18:00:00.000Z
+$ snag rule set flaky expires_at=null
 ```
 
 Quote arguments that contain `[`, `]` or `*` so the shell does not expand
@@ -395,29 +429,37 @@ Kbps), HTTP presets (trigger, actions, description) and Postgres presets
 ### snag preset apply
 
 ```
-snag preset apply PRESET --proxy P [--name R] [--disabled]
+snag preset apply PRESET --proxy P [--name R] [--disabled] [--ttl D]
 ```
 
 Add a rule that applies a preset to a proxy (or `*`). Without `--name`, the
 rule is named after the preset with `_` replaced by `-`
-(`too_many_connections` becomes `too-many-connections`).
+(`too_many_connections` becomes `too-many-connections`). `--ttl D` deletes
+the rule D after it is added, as with `snag rule add`.
 
 ```
 $ snag preset apply 3g --proxy web
 added rule 3g on web: on, trigger always, actions profile
+$ snag preset apply http-500 --proxy web --ttl 5m
 $ snag preset apply serialization_failure --proxy pg-main --name pg-retry
 ```
 
 ## snag panic
 
 ```
-snag panic [on|off]
+snag panic [on [--ttl D]|off]
 ```
 
 Without an argument, print the current state. `on` bypasses every rule at
 once, including the shaping of open connections: bytes already being delayed
 by `latency`, a `slicer` pause or `slow_close` are released within the poll
 interval (100 ms by default). `off` restores them.
+
+`on --ttl D` (`10ms`..`24h`) turns panic mode off again by itself after D,
+and every rule then applies again. Use it to pause faults for a while, for
+example while you look at something, never as an emergency stop. `--ttl`
+only goes with `on` (anything else is a usage error, exit 2). A plain
+`panic on` or `panic off` cancels the end time.
 
 ```
 $ snag panic on
@@ -426,6 +468,10 @@ $ snag panic
 panic: on
 $ snag panic off
 panic: off
+$ snag panic on --ttl 30s
+panic: on (auto-off in 30s)
+$ snag panic
+panic: on (auto-off in 24s)
 ```
 
 ## snag reset
@@ -504,6 +550,15 @@ $ snag import -f snag-live.yaml
 imported snag-live.yaml (version 6)
 ```
 
+An exported configuration is a snapshot. Rules whose `expires_at` passed
+since it was exported are dropped and listed:
+
+```
+$ snag import -f yesterday.yaml
+imported yesterday.yaml (version 9)
+expired: flaky,mobile (dropped)
+```
+
 ## snag tui
 
 ```
@@ -523,7 +578,8 @@ API cannot be reached. Keys (press `?` in the UI for the same list):
 | `_`/`<`, `>` | Move the slider ten steps down or up. |
 | `tab`/`]`, `shift+tab`/`[` | Next or previous adjustable value of the rule. |
 | `P` | Panic: bypass every rule (again to resume). |
-| `n` | New rule from a preset. |
+| `T` | Panic for a while: asks how long (`30s`, `5m`); every rule applies again when it ends. |
+| `n` | New rule from a preset; asks for an optional TTL after the name. |
 | `d` | Delete the selected rule (asks y/n). |
 | `e` | Edit the selected rule as YAML in `$VISUAL` or `$EDITOR`. |
 | `s` | Export the running config to a YAML file. |
@@ -536,6 +592,13 @@ API cannot be reached. Keys (press `?` in the UI for the same list):
 | `q`, `ctrl+c` | Quit. |
 
 Slider edits are sent 150 ms after the last key press as one update.
+
+A rule with a deadline shows the time left (`exp 4m12s`), and the header
+shows `PANIC (auto-off 25s)` while timed panic mode is on. The editor shows
+`expires_at` and keeps it when the line is left alone or deleted; write
+`ttl: 10m` for a new deadline or `expires_at: null` to remove it. If the
+rule expires while it is being edited, the save fails with `rule expired
+while editing; the draft is kept`.
 
 ## snag version
 

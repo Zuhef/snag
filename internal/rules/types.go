@@ -135,6 +135,74 @@ func parseDuration(s string) (time.Duration, error) {
 	return v, nil
 }
 
+// TimestampLayout is the canonical encoding of a Timestamp: RFC 3339 in
+// UTC with exactly three fractional digits.
+const TimestampLayout = "2006-01-02T15:04:05.000Z07:00"
+
+// Timestamp is a point in time that encodes as an RFC 3339 UTC string with
+// millisecond precision, "2026-12-09T17:30:00.000Z", in YAML and JSON.
+// Decoding accepts any RFC 3339 offset and fraction, converts to UTC and
+// truncates to the millisecond.
+type Timestamp time.Time
+
+// NewTimestamp returns t in UTC, truncated to the millisecond.
+func NewTimestamp(t time.Time) Timestamp {
+	return Timestamp(t.UTC().Truncate(time.Millisecond))
+}
+
+// Time returns the value as a time.Time.
+func (t Timestamp) Time() time.Time { return time.Time(t) }
+
+// String formats the timestamp canonically.
+func (t Timestamp) String() string {
+	return time.Time(t).UTC().Truncate(time.Millisecond).Format(TimestampLayout)
+}
+
+// MarshalJSON encodes the timestamp as a string.
+func (t Timestamp) MarshalJSON() ([]byte, error) { return json.Marshal(t.String()) }
+
+// UnmarshalJSON decodes an RFC 3339 string.
+func (t *Timestamp) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("timestamp must be an RFC 3339 string like \"2026-12-09T17:30:00Z\"")
+	}
+	v, err := ParseTimestamp(s)
+	if err != nil {
+		return err
+	}
+	*t = v
+	return nil
+}
+
+// MarshalYAML encodes the timestamp as a double-quoted string, so YAML
+// readers never take it for a !!timestamp.
+func (t Timestamp) MarshalYAML() (any, error) {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: t.String(), Style: yaml.DoubleQuotedStyle}, nil
+}
+
+// UnmarshalYAML decodes an RFC 3339 string (quoted or not).
+func (t *Timestamp) UnmarshalYAML(n *yaml.Node) error { return decodeYAMLInto(n, t) }
+
+// ParseTimestamp parses an RFC 3339 time with any offset and returns it in
+// UTC, truncated to the millisecond.
+func ParseTimestamp(s string) (Timestamp, error) {
+	v, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return Timestamp{}, fmt.Errorf("invalid timestamp %q (use RFC 3339 like \"2026-12-09T17:30:00Z\")", truncateQuoted(s))
+	}
+	return NewTimestamp(v), nil
+}
+
+// truncateQuoted shortens s for an error message.
+func truncateQuoted(s string) string {
+	const max = 64
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
 // Config is the root of snag.yaml.
 type Config struct {
 	Version int         `yaml:"version" json:"version"`
@@ -201,6 +269,15 @@ type Rule struct {
 	Trigger Trigger  `yaml:"trigger,omitempty" json:"trigger,omitzero"`
 	Scope   Scope    `yaml:"scope,omitempty" json:"scope,omitempty"`
 	Actions []Action `yaml:"actions" json:"actions"`
+	// TTL is input only: when the rule is written, the engine sets
+	// ExpiresAt to now+TTL (rounded up to the millisecond) and drops TTL,
+	// so it is never stored or returned. A non-null TTL always replaces
+	// ExpiresAt. Range MinRuleTTL..MaxRuleTTL.
+	TTL *Duration `yaml:"ttl,omitempty" json:"ttl,omitempty"`
+	// ExpiresAt is when the engine deletes the rule (enabled or not):
+	// UTC, millisecond precision. Reads return it, so writing back a rule
+	// that was read keeps its deadline. Nil means the rule never expires.
+	ExpiresAt *Timestamp `yaml:"expires_at,omitempty" json:"expires_at,omitempty"`
 }
 
 // Match restricts which traffic a rule sees. All set fields must match.

@@ -70,20 +70,26 @@ func newPresetLsCmd(cf *clientFlags) *cobra.Command {
 
 // newPresetApplyCmd builds "snag preset apply".
 func newPresetApplyCmd(cf *clientFlags) *cobra.Command {
-	var proxy, name string
+	var proxy, name, ttl string
 	var disabled bool
 	cmd := &cobra.Command{
-		Use:   "apply PRESET --proxy P [--name R]",
+		Use:   "apply PRESET --proxy P [--name R] [--ttl D]",
 		Short: "Add a rule that applies a preset to a proxy",
 		Example: `  snag preset apply 3g --proxy api
+  snag preset apply 3g --proxy api --ttl 10m
   snag preset apply serialization_failure --proxy pg-main --name pg-retry`,
 		Args: exactArgs(1),
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
+			d, err := ttlFlag(cmd, ttl)
+			if err != nil {
+				return err
+			}
 			r, err := rules.PresetRule(args[0], proxy, name)
 			if err != nil {
 				return err
 			}
 			r.Enabled = !disabled
+			r.TTL = d
 			got, err := c.AddRule(ctx, r)
 			if err != nil {
 				return fmt.Errorf("add rule %s: %w", r.Name, err)
@@ -95,6 +101,7 @@ func newPresetApplyCmd(cf *clientFlags) *cobra.Command {
 	cmd.Flags().StringVar(&proxy, "proxy", "", "proxy name, or * for every proxy")
 	cmd.Flags().StringVar(&name, "name", "", `rule name (default: the preset name with "_" replaced by "-")`)
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "add the rule disabled")
+	cmd.Flags().StringVar(&ttl, "ttl", "", "delete the rule after this duration (10ms..168h, e.g. 10m)")
 	_ = cmd.MarkFlagRequired("proxy")
 	return cmd
 }

@@ -475,9 +475,10 @@ func (b *treeBuilder) fromJSON(dec *json.Decoder, path *fpath, depth int) (any, 
 // --- conformance against Go types -----------------------------------------
 
 var (
-	durationType = reflect.TypeFor[Duration]()
-	actionType   = reflect.TypeFor[Action]()
-	fieldCache   sync.Map // reflect.Type -> *structInfo
+	durationType  = reflect.TypeFor[Duration]()
+	timestampType = reflect.TypeFor[Timestamp]()
+	actionType    = reflect.TypeFor[Action]()
+	fieldCache    sync.Map // reflect.Type -> *structInfo
 )
 
 // structInfo is the cached JSON field layout of a struct type.
@@ -556,6 +557,17 @@ func conform(path *fpath, v any, t reflect.Type, depth int, errs *decodeErrs) (o
 			return nil, false
 		}
 		if _, err := parseDuration(s); err != nil {
+			errs.add(path, err.Error())
+			return nil, false
+		}
+		return s, true
+	case timestampType:
+		s, ok := scalarString(v, false)
+		if !ok {
+			errs.add(path, `must be an RFC 3339 timestamp string like "2026-12-09T17:30:00Z"`)
+			return nil, false
+		}
+		if _, err := ParseTimestamp(s); err != nil {
 			errs.add(path, err.Error())
 			return nil, false
 		}

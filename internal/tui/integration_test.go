@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -334,12 +335,23 @@ func TestIntegrationAgainstRealAPI(t *testing.T) {
 	press(t, m, "ctrl+u")
 	typeText(m, "net-preset")
 	press(t, m, "enter")
+	typeText(m, "10m")
+	press(t, m, "enter")
 	nr, err := h.c.Rule(ctx, "net-preset")
 	if err != nil || !nr.Enabled || nr.Proxy != "db" || len(nr.Actions) != 1 || nr.Actions[0].Profile == nil || nr.Actions[0].Profile.Name != first.name {
 		t.Fatalf("preset rule %+v %v (status %q)", nr, err, m.status)
 	}
 	if m.ruleName != "net-preset" || m.ruleByName("net-preset") == nil {
 		t.Errorf("new rule not selected: %q", m.ruleName)
+	}
+	if nr.ExpiresAt == nil || nr.TTL != nil {
+		t.Fatalf("preset rule with a ttl: expires_at %v ttl %v", nr.ExpiresAt, nr.TTL)
+	}
+	if left := time.Until(nr.ExpiresAt.Time()); left < 9*time.Minute || left > 10*time.Minute+time.Second {
+		t.Errorf("deadline %v away", left)
+	}
+	if out := view(m); !regexp.MustCompile(`net-preset.* exp (9m5\ds|10m0s)`).MatchString(out) {
+		t.Errorf("no countdown on the rule:\n%s", out)
 	}
 
 	// An edit the server rejects shows its field path.

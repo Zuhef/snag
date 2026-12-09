@@ -168,7 +168,7 @@ whole configs they are absolute (`rules[2].actions[0].abort.status`):
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/v1/state` | | `{version, seed, panic, proxies: [ProxyView], rules: [Rule]}` |
+| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule]}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on |
 | GET | `/v1/proxies` | | `[ProxyView]` |
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
@@ -177,15 +177,15 @@ whole configs they are absolute (`rules[2].actions[0].abort.status`):
 | GET | `/v1/rules` | | `[Rule]` in evaluation order |
 | POST | `/v1/rules` | Rule (JSON or YAML) | 201 Rule (appended); 409 if the name exists |
 | GET | `/v1/rules/{name}` | | Rule |
-| PUT | `/v1/rules/{name}` | Rule (JSON or YAML; `name` empty or equal) | Rule, position kept |
+| PUT | `/v1/rules/{name}` | Rule (JSON or YAML; `name` empty or equal) | Rule, position kept; the deadline is kept unless the body has `ttl` or `expires_at` (see [Rule expiry](#rule-expiry)) |
 | PATCH | `/v1/rules/{name}` | RFC 7396 merge patch (JSON only) | Rule |
 | DELETE | `/v1/rules/{name}` | | 204 |
 | POST | `/v1/rules/{name}/enable` | | Rule |
 | POST | `/v1/rules/{name}/disable` | | Rule |
-| POST | `/v1/panic` | `{"on": true}` | `{panic, version}` |
+| POST | `/v1/panic` | `{"on": true}`, optionally `"ttl": "30s"` | `{panic, version, expires_at}`; `expires_at` only for timed panic mode |
 | POST | `/v1/reset` | | `{version}`: every rule disabled, counters and statistics reset, proxies kept |
 | GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
-| PUT | `/v1/config` | Config (YAML or JSON) | `{version}`: the whole config replaced in one step |
+| PUT | `/v1/config` | Config (YAML or JSON) | `{version, expired}`: the whole config replaced in one step; `expired` lists rules dropped because their deadline had passed |
 | POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
 | GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...]}` |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
@@ -216,17 +216,55 @@ change. Content-Type `application/merge-patch+json` or `application/json`.
 YAML gets 415. (`snag rule set` builds these patches for you, including
 index-addressed list edits.)
 
+<a id="rule-expiry"></a>**Rule expiry.** A rule may carry `ttl` (a duration, `10ms`..`168h`) or
+`expires_at` (RFC 3339). The server turns a `ttl` into `expires_at` = now +
+`ttl` and deletes the rule when that time comes (see
+[CONFIG.md](CONFIG.md#expiry)). Responses never contain `ttl`. What a write
+does with the deadline:
+
+| Request | Body | Deadline afterwards |
+|---|---|---|
+| POST, PUT, PATCH | `ttl` set (not null) | now + `ttl`; any `expires_at` in the body is ignored |
+| POST, PUT, PATCH | `expires_at` set, no `ttl` | that time; 422 if it is not in the future or more than 168h ahead, unless it is the rule's current deadline |
+| POST | neither | none |
+| PUT | neither key | unchanged: a client that does not know about deadlines cannot make an expiring rule permanent |
+| PUT, PATCH | `"expires_at": null` | none |
+| PATCH | neither key | unchanged (merge patch) |
+| enable, disable | | unchanged |
+
+A refused deadline answers 422 with
+`{"error":"is in the past","field":"expires_at","errors":[{"field":"expires_at","error":"is in the past"}]}`
+(or `more than 168h ahead`). A PUT, PATCH, enable or disable of a rule
+whose deadline has passed but which the server has not deleted yet deletes
+it and answers 404 `rule expired`; after it is deleted, writes get 404
+`rule not found`. Every rule in a response is read back from the committed
+config.
+
+**POST /v1/panic** with `"ttl"` (a duration, `10ms`..`24h`, only with
+`"on": true`) turns panic mode off again
+after that long. Every rule then applies again, so use it to pause faults,
+not to stop them. `{"on": true}` without `ttl`, and `{"on": false}`, clear
+the end time. A `ttl` with `"on": false` or one that is not a duration
+string answers 400 with `field: "ttl"`; one outside `10ms`..`24h` answers
+422 (`ttl: must be 10ms..24h`).
+
 **PUT /v1/config** replaces everything in one step. Proxies whose spec did
 not change keep running with their connections. A seed of `0` keeps the
 current seed. `api.listen` and `log.file` are stored but take effect only
-after a restart.
+after a restart. A config is applied as of now: `ttl`s start from the
+request and rules whose `expires_at` has passed are dropped and listed in
+`expired` (a GET → PUT round trip keeps every other deadline).
 
 **POST /v1/validate** decides what it got by shape: an object with a
 top-level `actions` key is a rule, one with `protocol`, `upstream` or
 `listen` is a proxy, anything else is a whole config. A rule or proxy is
 validated inside a copy of the current config (replacing the one with the
-same name, else appended), so references to proxies resolve. Nothing is
-applied. Decoding errors are listed up to 1 MiB of field paths and
+same name, else appended), so references to proxies resolve. Deadlines are
+checked as the matching write would check them: a rule's `expires_at`
+(without `ttl`) must lie ahead and at most 168h ahead, as for POST; in a
+config, an `expires_at` that differs from the running rule's must be at
+most 168h ahead, as for PUT `/v1/config`, while a past one is not an error
+(that rule would be dropped). Nothing is applied. Decoding errors are listed up to 1 MiB of field paths and
 messages; a last entry with an empty `field` counts the rest
 (`N more errors not shown ...`).
 
@@ -291,6 +329,34 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application
 
 ```json
 {"name":"slow-4th","proxy":"web","enabled":true,"trigger":{"percent":25},"scope":"rule","actions":[{"delay":{"ms":1500}}]}
+```
+
+Add a rule that deletes itself after ten minutes, then give it a new
+deadline, then make it permanent again:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"flaky","proxy":"web","ttl":"10m","actions":[{"abort":{"status":503}}]}' $API/v1/rules
+curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/merge-patch+json" \
+  -d '{"ttl":"1h"}' $API/v1/rules/flaky
+curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/merge-patch+json" \
+  -d '{"expires_at":null}' $API/v1/rules/flaky
+```
+
+```json
+{"name":"flaky","proxy":"web","enabled":true,"scope":"rule","actions":[{"abort":{"status":503}}],"expires_at":"2026-12-09T17:40:00.000Z"}
+{"name":"flaky","proxy":"web","enabled":true,"scope":"rule","actions":[{"abort":{"status":503}}],"expires_at":"2026-12-09T18:30:00.000Z"}
+{"name":"flaky","proxy":"web","enabled":true,"scope":"rule","actions":[{"abort":{"status":503}}]}
+```
+
+Pause every fault for 30 seconds (they return by themselves):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"on":true,"ttl":"30s"}' $API/v1/panic
+```
+
+```json
+{"panic":true,"version":5,"expires_at":"2026-12-09T17:30:30.000Z"}
 ```
 
 Disable a rule, panic on and off, reset:
@@ -381,6 +447,14 @@ same event object:
 | `bytes` | Response body bytes (HTTP), response message bytes (gRPC), bytes relayed in both directions (`conn_close`). |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
+A `config` event records every change of the configuration or panic mode.
+When the server deletes rules whose deadline passed, the event's `detail`
+is `expire vN: deleted a,b (ttl reached)` and `applied` holds one
+`{"rule": NAME, "action": "expire"}` per deleted rule (`rule` and `action`
+mirror the first). A change that also drops expired rules adds `; expired
+a,b` to its detail and the same `applied` entries. Timed panic mode ending
+records `panic off (ttl reached)`. These entries never count as rule fires.
+
 Every HTTP request, gRPC call and inspected Postgres statement produces
 exactly one terminal event: `fault` if at least one action took effect,
 otherwise `pass`. Connection-level faults produce `fault` events without
@@ -408,7 +482,7 @@ Server-to-client text frames:
 |---|---|
 | `{"type":"event","event":{...}}` | Each event matching the filter. |
 | `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot). |
-| `{"type":"state","version":N,"panic":B}` | At connect, and when the rule-set version or panic mode changes. |
+| `{"type":"state","version":N,"panic":B,"panic_expires_at":T}` | At connect, and when the rule-set version, panic mode or the end of timed panic mode changes. `panic_expires_at` only while timed panic mode is on. |
 | `{"type":"dropped","n":N}` | The client was too slow and N events were lost. |
 
 The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"..."}`

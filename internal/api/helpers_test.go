@@ -135,6 +135,13 @@ func testUI() fstest.MapFS {
 // upstream) and one rule "slow", and an API server on 127.0.0.1:0.
 func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	t.Helper()
+	return newHarnessEngine(t, engine.Options{}, opts...)
+}
+
+// newHarnessEngine is newHarness with extra engine options (for example a
+// fake clock).
+func newHarnessEngine(t *testing.T, engOpts engine.Options, opts ...harnessOpt) *harness {
+	t.Helper()
 	checkGoroutines(t)
 	up := echoServer(t)
 	doc := `version: 1
@@ -156,11 +163,10 @@ rules:
 	}
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	eng, err := engine.New(cfg, engine.Options{
-		Logger:        logger,
-		ShutdownGrace: 100 * time.Millisecond,
-		PollInterval:  10 * time.Millisecond,
-	})
+	engOpts.Logger = logger
+	engOpts.ShutdownGrace = 100 * time.Millisecond
+	engOpts.PollInterval = 10 * time.Millisecond
+	eng, err := engine.New(cfg, engOpts)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -80,13 +82,17 @@ func (v *ProxyView) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// StateView is the body of GET /v1/state.
+// StateView is the body of GET /v1/state. Now is the server's time:
+// clients compute countdowns as expires_at - now, never from their own
+// clock alone. PanicExpiresAt is set while timed panic mode is on.
 type StateView struct {
-	Version uint64       `json:"version"`
-	Seed    uint64       `json:"seed"`
-	Panic   bool         `json:"panic"`
-	Proxies []ProxyView  `json:"proxies"`
-	Rules   []rules.Rule `json:"rules"`
+	Version        uint64           `json:"version"`
+	Seed           uint64           `json:"seed"`
+	Panic          bool             `json:"panic"`
+	Now            rules.Timestamp  `json:"now"`
+	PanicExpiresAt *rules.Timestamp `json:"panic_expires_at,omitempty"`
+	Proxies        []ProxyView      `json:"proxies"`
+	Rules          []rules.Rule     `json:"rules"`
 }
 
 // VersionView is the body of responses to whole-config mutations.
@@ -94,10 +100,20 @@ type VersionView struct {
 	Version uint64 `json:"version"`
 }
 
-// PanicView is the body of POST /v1/panic responses.
+// ConfigPutView is the body of PUT /v1/config responses. Expired names the
+// rules of the new config that were deleted at once because their deadline
+// had passed.
+type ConfigPutView struct {
+	Version uint64   `json:"version"`
+	Expired []string `json:"expired,omitempty"`
+}
+
+// PanicView is the body of POST /v1/panic responses. ExpiresAt is set
+// when panic mode is on with a ttl.
 type PanicView struct {
-	Panic   bool   `json:"panic"`
-	Version uint64 `json:"version"`
+	Panic     bool             `json:"panic"`
+	Version   uint64           `json:"version"`
+	ExpiresAt *rules.Timestamp `json:"expires_at,omitempty"`
 }
 
 // ValidateView is the body of POST /v1/validate responses.
@@ -137,12 +153,24 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		ruleList = []rules.Rule{}
 	}
 	writeJSON(w, http.StatusOK, StateView{
-		Version: rs.Version(),
-		Seed:    cfg.Seed,
-		Panic:   rs.Panic(),
-		Proxies: s.proxyViews(cfg),
-		Rules:   ruleList,
+		Version:        rs.Version(),
+		Seed:           cfg.Seed,
+		Panic:          rs.Panic(),
+		Now:            rules.NewTimestamp(s.eng.Now()),
+		PanicExpiresAt: s.panicExpiresAt(),
+		Proxies:        s.proxyViews(cfg),
+		Rules:          ruleList,
 	})
+}
+
+// panicExpiresAt returns the end of timed panic mode, or nil.
+func (s *Server) panicExpiresAt() *rules.Timestamp {
+	t, ok := s.eng.PanicExpiresAt()
+	if !ok {
+		return nil
+	}
+	ts := rules.NewTimestamp(t)
+	return &ts
 }
 
 // allowRead accepts GET and HEAD and answers 405 otherwise.
@@ -170,9 +198,17 @@ func allowPost(w http.ResponseWriter, r *http.Request) bool {
 // set by mut), a listener that cannot bind is 409, a closed engine 503.
 // It reports whether the mutation succeeded.
 func (s *Server) apply(w http.ResponseWriter, r *http.Request, prefix *string, mut func(c *rules.Config) error) (uint64, bool) {
-	v, err := s.eng.Apply(mut)
+	res, ok := s.applyReport(w, r, prefix, mut)
+	return res.Version, ok
+}
+
+// applyReport is apply that also returns what the commit did: its version,
+// the rules it deleted because their deadline had passed and a copy of
+// the committed config.
+func (s *Server) applyReport(w http.ResponseWriter, r *http.Request, prefix *string, mut func(c *rules.Config) error) (engine.ApplyResult, bool) {
+	res, err := s.eng.ApplyReport(mut)
 	if err == nil {
-		return v, true
+		return res, true
 	}
 	var ae *apiError
 	var ve rules.ValidationErrors
@@ -193,7 +229,7 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request, prefix *string, m
 		}
 		writeError(w, http.StatusConflict, "", msg)
 	}
-	return 0, false
+	return engine.ApplyResult{}, false
 }
 
 // readSchemaBody reads the body of a POST or PUT of one rule or proxy and
@@ -204,35 +240,38 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request, prefix *string, m
 // Both decoders share the config loader's limits (node count after alias
 // expansion, nesting depth) and report unknown fields and wrong types as
 // 400 with the field path relative to v.
-func readSchemaBody(w http.ResponseWriter, r *http.Request, v any) error {
+//
+// It returns the body and whether it is YAML, so callers can tell an
+// absent member from an explicit null (rules.TopLevelKey).
+func readSchemaBody(w http.ResponseWriter, r *http.Request, v any) (data []byte, isYAML bool, err error) {
 	mt := mediaType(r.Header.Get("Content-Type"))
 	if !isYAMLType(mt) {
 		if mt != "" && !isJSONType(mt) {
-			return errStatus(http.StatusUnsupportedMediaType, "", "Content-Type must be application/json or application/yaml")
+			return nil, false, errStatus(http.StatusUnsupportedMediaType, "", "Content-Type must be application/json or application/yaml")
 		}
 		data, err := readJSONBody(w, r)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if err := rules.DecodeJSON(data, v); err != nil {
-			return decodeError(err)
+			return nil, false, decodeError(err)
 		}
-		return nil
+		return data, false, nil
 	}
-	data, err := readBody(w, r)
+	data, err = readBody(w, r)
 	if err != nil {
-		return err
+		return nil, true, err
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return errStatus(http.StatusBadRequest, "", "request body is empty")
+		return nil, true, errStatus(http.StatusBadRequest, "", "request body is empty")
 	}
 	if err := checkYAMLExpansion(data); err != nil {
-		return err
+		return nil, true, err
 	}
 	if err := rules.DecodeYAML(data, v); err != nil {
-		return decodeError(err)
+		return nil, true, decodeError(err)
 	}
-	return nil
+	return data, true, nil
 }
 
 func pathName(r *http.Request) (string, bool) {
@@ -258,7 +297,7 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.proxyViews(s.eng.Config()))
 	case http.MethodPost:
 		var spec rules.ProxySpec
-		if err := readSchemaBody(w, r, &spec); err != nil {
+		if _, _, err := readSchemaBody(w, r, &spec); err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
@@ -310,7 +349,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var spec rules.ProxySpec
-		if err := readSchemaBody(w, r, &spec); err != nil {
+		if _, _, err := readSchemaBody(w, r, &spec); err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
@@ -360,7 +399,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 // ----- rules -----
 
 func (s *Server) findRule(name string) (rules.Rule, bool) {
-	for _, ru := range s.eng.Config().Rules {
+	return ruleIn(s.eng.Config(), name)
+}
+
+// ruleIn returns the rule called name in cfg.
+func ruleIn(cfg *rules.Config, name string) (rules.Rule, bool) {
+	if cfg == nil {
+		return rules.Rule{}, false
+	}
+	for _, ru := range cfg.Rules {
 		if ru.Name == name {
 			return ru, true
 		}
@@ -368,15 +415,43 @@ func (s *Server) findRule(name string) (rules.Rule, bool) {
 	return rules.Rule{}, false
 }
 
-func (s *Server) respondRule(w http.ResponseWriter, status int, ru rules.Rule) {
-	if status == http.StatusCreated {
-		w.Header().Set("Location", "/v1/rules/"+ru.Name)
-	}
-	if cur, ok := s.findRule(ru.Name); ok {
-		ru = cur
-	}
-	writeJSON(w, status, ru)
+// errRuleExpired answers a write to a rule that the same commit deleted
+// because its deadline had passed.
+func errRuleExpired() *apiError { return errStatus(http.StatusNotFound, "", "rule expired") }
+
+// deadlineError is a 422 about a rule's expires_at.
+func deadlineError(msg string) *apiError {
+	return &apiError{status: http.StatusUnprocessableEntity, field: "expires_at", msg: msg, own: true}
 }
+
+// checkWrittenDeadline checks a deadline a request asks to write: it must
+// lie in the future and at most rules.MaxRuleTTL (plus one second) ahead
+// of the engine's clock. The engine checks the upper bound again when it
+// commits.
+func checkWrittenDeadline(exp *rules.Timestamp, now time.Time) *apiError {
+	if exp == nil {
+		return nil
+	}
+	if !exp.Time().After(now) {
+		return deadlineError("is in the past")
+	}
+	if exp.Time().Sub(now) > rules.MaxRuleTTL+time.Second {
+		return deadlineError("more than 168h ahead")
+	}
+	return nil
+}
+
+// sameDeadline reports whether a written deadline is the rule's current
+// one. Sending it back unchanged is not a new deadline, so it is not
+// checked again (like any deadline a commit carries over).
+func sameDeadline(written, cur *rules.Timestamp) bool {
+	return written != nil && cur != nil && written.Time().Equal(cur.Time())
+}
+
+// writesDeadline reports whether a rule document asks to set expires_at
+// itself: it has a non-null expires_at and no non-null ttl (a ttl always
+// replaces expires_at).
+func writesDeadline(ru rules.Rule) bool { return ru.TTL == nil && ru.ExpiresAt != nil }
 
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -388,35 +463,49 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var ru rules.Rule
-		if err := readSchemaBody(w, r, &ru); err != nil {
+		if _, _, err := readSchemaBody(w, r, &ru); err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
 		var prefix string
-		if _, ok := s.apply(w, r, &prefix, func(c *rules.Config) error {
+		res, ok := s.applyReport(w, r, &prefix, func(c *rules.Config) error {
 			for _, x := range c.Rules {
 				if x.Name == ru.Name {
 					return errStatus(http.StatusConflict, "name", "rule already exists")
 				}
 			}
+			if writesDeadline(ru) {
+				if err := checkWrittenDeadline(ru.ExpiresAt, s.eng.Now()); err != nil {
+					return err
+				}
+			}
 			c.Rules = append(c.Rules, ru)
 			prefix = fmt.Sprintf("rules[%d]", len(c.Rules)-1)
 			return nil
-		}); !ok {
+		})
+		if !ok {
 			return
 		}
-		s.respondRule(w, http.StatusCreated, ru)
+		got, found := ruleIn(res.Config, ru.Name)
+		if !found {
+			// Only the commit's own pruning can remove a rule it added.
+			s.writeErr(w, r, deadlineError("is in the past"), "")
+			return
+		}
+		w.Header().Set("Location", "/v1/rules/"+got.Name)
+		writeJSON(w, http.StatusCreated, got)
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodHead, http.MethodPost)
 	}
 }
 
 // replaceRule swaps the rule called name for the result of edit, inside
-// one Apply. edit receives the current rule.
-func (s *Server) replaceRule(w http.ResponseWriter, r *http.Request, name string, edit func(cur rules.Rule) (rules.Rule, error)) (rules.Rule, bool) {
+// one Apply, and writes the committed rule (200). edit receives the
+// current rule. When the commit deleted the rule because its deadline had
+// passed, the answer is 404 "rule expired".
+func (s *Server) replaceRule(w http.ResponseWriter, r *http.Request, name string, edit func(cur rules.Rule) (rules.Rule, error)) {
 	var prefix string
-	var out rules.Rule
-	_, ok := s.apply(w, r, &prefix, func(c *rules.Config) error {
+	res, ok := s.applyReport(w, r, &prefix, func(c *rules.Config) error {
 		for i := range c.Rules {
 			if c.Rules[i].Name != name {
 				continue
@@ -426,13 +515,20 @@ func (s *Server) replaceRule(w http.ResponseWriter, r *http.Request, name string
 				return err
 			}
 			c.Rules[i] = nr
-			out = nr
 			prefix = fmt.Sprintf("rules[%d]", i)
 			return nil
 		}
 		return errStatus(http.StatusNotFound, "", "rule not found")
 	})
-	return out, ok
+	if !ok {
+		return
+	}
+	got, found := ruleIn(res.Config, name)
+	if !found {
+		s.writeErr(w, r, errRuleExpired(), "")
+		return
+	}
+	writeJSON(w, http.StatusOK, got)
 }
 
 func (s *Server) handleRule(w http.ResponseWriter, r *http.Request) {
@@ -456,7 +552,8 @@ func (s *Server) handleRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ru)
 	case http.MethodPut:
 		var ru rules.Rule
-		if err := readSchemaBody(w, r, &ru); err != nil {
+		data, isYAML, err := readSchemaBody(w, r, &ru)
+		if err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
@@ -467,22 +564,37 @@ func (s *Server) handleRule(w http.ResponseWriter, r *http.Request) {
 			writeValidation(w, []rules.FieldError{{Field: "name", Message: "must match the rule name in the URL"}})
 			return
 		}
-		out, ok := s.replaceRule(w, r, name, func(rules.Rule) (rules.Rule, error) { return ru, nil })
-		if ok {
-			s.respondRule(w, http.StatusOK, out)
+		// PUT replaces the rule, except its deadline: a body without ttl
+		// and without an expires_at member keeps the current one, so a
+		// client that does not know about deadlines never makes an
+		// expiring rule permanent. expires_at: null clears it.
+		hasExp, _, err := rules.TopLevelKey(data, isYAML, "expires_at")
+		if err != nil {
+			s.writeErr(w, r, decodeError(err), "")
+			return
 		}
+		s.replaceRule(w, r, name, func(cur rules.Rule) (rules.Rule, error) {
+			nr := ru.DeepCopy()
+			switch {
+			case nr.TTL != nil:
+			case !hasExp:
+				nr.ExpiresAt = cur.DeepCopy().ExpiresAt
+			case nr.ExpiresAt != nil && !sameDeadline(nr.ExpiresAt, cur.ExpiresAt):
+				if err := checkWrittenDeadline(nr.ExpiresAt, s.eng.Now()); err != nil {
+					return rules.Rule{}, err
+				}
+			}
+			return nr, nil
+		})
 	case http.MethodPatch:
 		data, err := readJSONBody(w, r)
 		if err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
-		out, ok := s.replaceRule(w, r, name, func(cur rules.Rule) (rules.Rule, error) {
-			return patchRule(cur, data)
+		s.replaceRule(w, r, name, func(cur rules.Rule) (rules.Rule, error) {
+			return patchRule(cur, data, s.eng.Now())
 		})
-		if ok {
-			s.respondRule(w, http.StatusOK, out)
-		}
 	case http.MethodDelete:
 		if _, ok := s.apply(w, r, nil, func(c *rules.Config) error {
 			for i := range c.Rules {
@@ -502,11 +614,27 @@ func (s *Server) handleRule(w http.ResponseWriter, r *http.Request) {
 }
 
 // patchRule applies an RFC 7396 merge patch to the JSON form of cur and
-// strictly decodes the result. The name cannot be changed.
-func patchRule(cur rules.Rule, patch []byte) (rules.Rule, error) {
+// strictly decodes the result. The name cannot be changed. A non-null ttl
+// in the patch sets a new deadline (the current expires_at is dropped
+// before merging); a non-null expires_at without one must lie ahead of
+// now, unless it is the rule's current deadline.
+func patchRule(cur rules.Rule, patch []byte, now time.Time) (rules.Rule, error) {
 	doc, err := json.Marshal(cur)
 	if err != nil {
 		return rules.Rule{}, err
+	}
+	hasTTL, nullTTL, kerr := rules.TopLevelKey(patch, false, "ttl")
+	newTTL := kerr == nil && hasTTL && !nullTTL
+	hasExp, nullExp, kerr := rules.TopLevelKey(patch, false, "expires_at")
+	newExp := kerr == nil && hasExp && !nullExp
+	if newTTL {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(doc, &m); err == nil {
+			delete(m, "expires_at")
+			if b, err := json.Marshal(m); err == nil {
+				doc = b
+			}
+		}
 	}
 	merged, err := MergePatch(doc, patch)
 	if err != nil {
@@ -518,6 +646,11 @@ func patchRule(cur rules.Rule, patch []byte) (rules.Rule, error) {
 	}
 	if nr.Name != cur.Name {
 		return rules.Rule{}, errStatus(http.StatusUnprocessableEntity, "name", "cannot be changed")
+	}
+	if newExp && writesDeadline(nr) && !sameDeadline(nr.ExpiresAt, cur.ExpiresAt) {
+		if err := checkWrittenDeadline(nr.ExpiresAt, now); err != nil {
+			return rules.Rule{}, err
+		}
 	}
 	return nr, nil
 }
@@ -536,13 +669,10 @@ func (s *Server) handleRuleToggle(on bool) http.HandlerFunc {
 			s.writeErr(w, r, err, "")
 			return
 		}
-		out, ok := s.replaceRule(w, r, name, func(cur rules.Rule) (rules.Rule, error) {
+		s.replaceRule(w, r, name, func(cur rules.Rule) (rules.Rule, error) {
 			cur.Enabled = on
 			return cur, nil
 		})
-		if ok {
-			s.respondRule(w, http.StatusOK, out)
-		}
 	}
 }
 
@@ -558,7 +688,8 @@ func (s *Server) handlePanic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		On *bool `json:"on"`
+		On  *bool           `json:"on"`
+		TTL json.RawMessage `json:"ttl"`
 	}
 	if err := decodeStrict(data, &body); err != nil {
 		s.writeErr(w, r, err, "")
@@ -568,7 +699,20 @@ func (s *Server) handlePanic(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "on", "required")
 		return
 	}
-	s.eng.SetPanic(*body.On)
+	ttl, hasTTL, perr := panicTTL(body.TTL)
+	if perr != nil {
+		s.writeErr(w, r, perr, "")
+		return
+	}
+	if hasTTL && !*body.On {
+		writeError(w, http.StatusBadRequest, "ttl", "only with on: true")
+		return
+	}
+	if hasTTL {
+		s.eng.SetPanicTTL(ttl)
+	} else {
+		s.eng.SetPanic(*body.On)
+	}
 	// SetPanic is a no-op on a closed engine; report that instead of
 	// claiming success. (A concurrent opposite request can also make the
 	// value differ; then the latest state is what the client must see.)
@@ -579,7 +723,32 @@ func (s *Server) handlePanic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, PanicView{Panic: on, Version: s.eng.Version()})
+	pv := PanicView{Panic: on, Version: s.eng.Version()}
+	if on {
+		pv.ExpiresAt = s.panicExpiresAt()
+	}
+	writeJSON(w, http.StatusOK, pv)
+}
+
+// panicTTL parses the optional ttl of POST /v1/panic: a Go duration
+// string in rules.MinPanicTTL..rules.MaxPanicTTL. Absent and null mean no
+// ttl. A malformed value is a 400, one out of range a 422.
+func panicTTL(raw json.RawMessage) (time.Duration, bool, *apiError) {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return 0, false, nil
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return 0, false, errStatus(http.StatusBadRequest, "ttl", `must be a duration string like "30s"`)
+	}
+	d, err := time.ParseDuration(str)
+	if err != nil {
+		return 0, false, errStatus(http.StatusBadRequest, "ttl", `must be a duration string like "30s"`)
+	}
+	if d < rules.MinPanicTTL || d > rules.MaxPanicTTL {
+		return 0, false, errStatus(http.StatusUnprocessableEntity, "ttl", "must be 10ms..24h")
+	}
+	return d, true, nil
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
@@ -686,12 +855,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			s.writeErr(w, r, err, "")
 			return
 		}
-		v, ok := s.apply(w, r, nil, func(c *rules.Config) error {
+		res, ok := s.applyReport(w, r, nil, func(c *rules.Config) error {
 			*c = *cfg
 			return nil
 		})
 		if ok {
-			writeJSON(w, http.StatusOK, VersionView{Version: v})
+			writeJSON(w, http.StatusOK, ConfigPutView{Version: res.Version, Expired: res.Expired})
 		}
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodHead, http.MethodPut)
@@ -836,6 +1005,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return rules.DecodeJSON(data, v)
 	}
 	var cfg *rules.Config
+	var deadlineErr []rules.FieldError
 	prefix := ""
 	switch res.Kind {
 	case ValidateKindRule:
@@ -846,6 +1016,14 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg = s.eng.Config()
 		prefix = placeRule(cfg, ru)
+		// A rule is checked as POST would: a deadline it writes must lie
+		// ahead. (A config document's past deadlines are not errors: its
+		// rules would be deleted on import.)
+		if writesDeadline(ru) {
+			if ae := checkWrittenDeadline(ru.ExpiresAt, s.eng.Now()); ae != nil {
+				deadlineErr = []rules.FieldError{{Field: ae.field, Message: ae.msg}}
+			}
+		}
 	case ValidateKindProxy:
 		var p rules.ProxySpec
 		if err := decode(&p); err != nil {
@@ -869,10 +1047,23 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if _, err := rules.Compile(cfg, 0); err != nil {
 		var ve rules.ValidationErrors
 		if errors.As(err, &ve) {
-			fail(relativeErrors(ve, prefix))
+			fail(append(relativeErrors(ve, prefix), deadlineErr...))
 			return
 		}
 		fail([]rules.FieldError{{Message: err.Error()}})
+		return
+	}
+	if res.Kind == ValidateKindConfig {
+		// A valid config is checked as PUT /v1/config would: a deadline
+		// it writes may be at most 168h ahead. Past deadlines are not
+		// errors (those rules would be deleted).
+		var ve rules.ValidationErrors
+		if err := s.eng.CheckDeadlines(cfg); errors.As(err, &ve) {
+			deadlineErr = []rules.FieldError(ve)
+		}
+	}
+	if deadlineErr != nil {
+		fail(deadlineErr)
 		return
 	}
 	res.OK = true

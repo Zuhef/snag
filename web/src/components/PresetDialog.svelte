@@ -4,7 +4,7 @@
   import { app } from '../lib/app.svelte';
   import { actionSummary, triggerSummary } from '../lib/schema';
   import type { Action, FieldError, Rule, Trigger } from '../lib/types';
-  import { uid } from '../lib/util';
+  import { ttlProblem, uid } from '../lib/util';
   import Modal from './Modal.svelte';
 
   interface Props {
@@ -29,13 +29,14 @@
   let selected = $state('');
   let proxy = $state('');
   let ruleName = $state('');
+  let ttl = $state('');
   let nameTouched = $state(false);
   let saving = $state(false);
   let error = $state('');
   let errors = $state<FieldError[]>([]);
   let loading = $state(false);
 
-  const ids = { proxy: uid('pr'), name: uid('pr'), list: uid('pr') };
+  const ids = { proxy: uid('pr'), name: uid('pr'), list: uid('pr'), ttl: uid('pr') };
   const groups: { id: Group; label: string }[] = [
     { id: 'network', label: 'Network' },
     { id: 'http', label: 'HTTP' },
@@ -50,6 +51,7 @@
       proxy = p || '*';
       setGroup(defaultGroup(p));
       ruleName = '';
+      ttl = '';
       nameTouched = false;
       error = '';
       errors = [];
@@ -97,6 +99,7 @@
   });
 
   const current = $derived(items.find((i) => i.name === selected) ?? null);
+  const ttlError = $derived(ttl.trim() === '' ? '' : ttlProblem(ttl));
   const proxies = $derived(app.state?.proxies ?? []);
   const compatible = $derived(
     proxies.filter((p) => group === 'network' || (group === 'http' ? p.protocol === 'http' : p.protocol === 'pg')),
@@ -113,6 +116,7 @@
     if (!current) return;
     const rule: Rule = { name: ruleName.trim(), proxy, enabled: true, scope: 'rule', actions: current.actions };
     if (current.trigger) rule.trigger = current.trigger;
+    if (ttl.trim() !== '') rule.ttl = ttl.trim();
     saving = true;
     error = '';
     errors = [];
@@ -217,6 +221,19 @@
             aria-invalid={errors.some((e) => e.field === 'name')}
           />
         </div>
+        <div class="field">
+          <label for={ids.ttl}>Delete after (optional)</label>
+          <input
+            id={ids.ttl}
+            type="text"
+            bind:value={ttl}
+            placeholder="10m"
+            spellcheck="false"
+            autocomplete="off"
+            aria-invalid={!!ttlError || errors.some((e) => e.field === 'ttl')}
+          />
+          {#if ttlError}<span class="field-error">{ttlError}</span>{:else}<span class="hint">A TTL such as 10m: the server deletes the rule then. Empty: it stays.</span>{/if}
+        </div>
         {#if error}
           <div class="alert" role="alert">
             {error}
@@ -237,7 +254,7 @@
 
   {#snippet footer()}
     <button type="button" class="btn" onclick={onclose}>Cancel</button>
-    <button type="button" class="btn primary" disabled={!current || saving || !ruleName.trim() || !proxy} onclick={create}>
+    <button type="button" class="btn primary" disabled={!current || saving || !ruleName.trim() || !proxy || !!ttlError} onclick={create}>
       {saving ? 'Creating…' : 'Create rule'}
     </button>
   {/snippet}

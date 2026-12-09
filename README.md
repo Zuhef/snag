@@ -87,6 +87,11 @@ so pooled connections see it too.
 - Web dashboard, embedded in the binary and served by `snag up`
 - REST API under `/v1` and a WebSocket event stream: [docs/API.md](docs/API.md)
 - Go client: `github.com/zuhef/snag/pkg/client`
+- Rule expiry: a rule added with `--ttl 10m` (or `ttl:` / `expires_at:` in
+  the config) is deleted by the server when its time is up, so a fault
+  added for one test cannot outlive it. `snag panic on --ttl 30s` pauses
+  every fault for a while and lets them return by themselves.
+  See [docs/CONFIG.md](docs/CONFIG.md#expiry).
 - Panic switch: `snag panic on` bypasses every rule at once, including the
   shaping of open connections. Bytes that were already being delayed by
   `latency`, a `slicer` pause or `slow_close` are released too, within the
@@ -302,6 +307,29 @@ added rule 3g on web: on, trigger always, actions profile
 200 405264 bytes 2.181462s
 ```
 
+Faults added by hand are easy to forget. Give a rule a time to live and
+the server deletes it when it is up:
+
+```sh
+snag rule off 3g
+snag rule add --name brief-outage --proxy web --action abort.status=503 --ttl 30s
+snag rule ls
+```
+
+```
+rule 3g off
+added rule brief-outage on web: on, trigger always, actions abort, expires 2026-12-09T17:30:30.000Z
+NAME          PROXY  STATE  TRIGGER      ACTIONS       FIRED  EXPIRES
+slow-4th      web    off    every_nth=4  delay         2      -
+corrupt-5pct  web    off    percent=5    corrupt_body  4      -
+3g            web    off    always       profile       1      -
+brief-outage  web    on     always       abort         0      30s
+```
+
+Thirty seconds later `brief-outage` is gone from `snag rule ls`, and
+`snag log --kind config` shows `expire vN: deleted brief-outage (ttl
+reached)`.
+
 **8. Open the dashboard.** Open the `Dashboard:` URL that `snag up`
 printed in a browser. It exchanges the token for a session cookie and
 redirects to `/`. The dashboard shows the proxies and their rules, lets you
@@ -319,7 +347,8 @@ It shows the proxies, the rules of the selected proxy with a slider for the
 selected rule's values, live statistics and the decision log. Press `?` for
 the key list. The main keys are: `space` toggles a rule, `-` and `+` move
 the slider (`_` and `>` move it ten steps), `tab` selects the next value,
-`P` toggles panic mode, `n` adds a rule from a preset, `e` edits the rule
+`P` toggles panic mode (`T` turns it on for a while), `n` adds a rule
+from a preset (with an optional TTL), `e` edits the rule
 as YAML in `$VISUAL` or `$EDITOR`, `s` exports the config, `/` filters the
 log and `q` quits.
 
@@ -550,6 +579,7 @@ func TestClientTimesOutOnSlowUpstream(t *testing.T) {
 		Name:    "slow-web",
 		Proxy:   "web",
 		Actions: []client.Action{{Delay: &client.DelayAction{MS: 2000}}},
+		TTL:     client.TTL(time.Minute), // removed by the server even if the test dies
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -565,12 +595,16 @@ func TestClientTimesOutOnSlowUpstream(t *testing.T) {
 }
 ```
 
+The `TTL` is a safety net: if the test binary is killed before `remove`
+runs, the server still deletes the fault a minute later.
+
 `client.Rule` and the other config types are aliases of the server's own
 types, so every field in [docs/CONFIG.md](docs/CONFIG.md) is available.
 Set `Enabled: true` on `Rule` literals you pass to `AddRule` (the zero
 value means disabled). `WithFault` and `MustFault` enable the rule
 themselves. Run `go doc github.com/zuhef/snag/pkg/client` for the full API,
-including `PatchRule`, `SetPanic`, `Stats`, `Log` and the `Events` stream.
+including `PatchRule`, `SetRuleTTL`, `SetPanic`, `SetPanicFor`, `Stats`,
+`Log` and the `Events` stream.
 
 ## Security model
 
@@ -670,6 +704,11 @@ hosts, so its control API is locked to the local user by default.
   directory from redirecting, reading or blocking the event log. Symlinks
   such as `/dev/stdout` are refused too; use `snag log --follow --json` to stream
   events instead.
+- **Leftover faults.** A TTL bounds how long a leftover fault lives: give
+  rules added by scripts and tests a `ttl` (`--ttl`, `client.TTL`), and a
+  crashed script cannot leave its fault active for more than that. A rule
+  can be given a deadline at most 168h ahead. Expiry only ever deletes
+  rules, which anyone holding the token can do anyway.
 - **Exported configuration.** `snag export -o FILE` and the TUI's `s`
   export write the running configuration unredacted, including
   `set_headers` values such as an injected `Authorization` header. A new
@@ -824,7 +863,15 @@ loopback API instead.
   Corrupt at the HTTP level (`corrupt_body`) instead.
 - Decisions are deterministic for a given seed and *arrival order*.
   Concurrent clients change the order, so `percent` decisions can land on
-  different requests between runs.
+  different requests between runs. Wall-clock features are outside this
+  promise, like the `window` trigger: rule `ttl`/`expires_at` and panic
+  `ttl` (which requests see a rule before it expires, or before timed
+  panic mode ends).
+- Rule deadlines are wall-clock times, so setting the system clock forward
+  can end a rule early, and setting it back delays rules whose deadline
+  was written as `expires_at`. A rule given its deadline by a `ttl` also
+  counts down on the server's monotonic clock until a restart, so setting
+  the clock back does not keep it alive longer.
 - Only run configs you trust. `log.file` is an output path chosen by the
   config: a config that names one of your own files, such as
   `~/.bashrc`, makes snag append JSON event lines to it (and narrow it to

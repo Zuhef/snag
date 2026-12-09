@@ -89,3 +89,50 @@ export function debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number)
   f.cancel = () => clearTimeout(t);
   return f;
 }
+
+const DURATION_UNITS: Record<string, number> = { ns: 1e-6, us: 1e-3, 'µs': 1e-3, ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+
+/**
+ * Parses a Go duration ("30s", "1h30m", "250ms") into milliseconds, or
+ * null when it is not one. Negative durations are refused.
+ */
+export function parseDuration(s: string): number | null {
+  const t = s.trim();
+  if (t === '' || t.length > 64) return null;
+  const re = /(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|ms|s|m|h)/y;
+  let ms = 0;
+  let i = 0;
+  while (i < t.length) {
+    re.lastIndex = i;
+    const m = re.exec(t);
+    if (!m || m[1] === undefined || m[2] === undefined) return null;
+    ms += Number(m[1]) * (DURATION_UNITS[m[2]] ?? Number.NaN);
+    i = re.lastIndex;
+  }
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Rule TTL bounds (ms), as the server checks them. */
+export const RULE_TTL_MIN = 10;
+export const RULE_TTL_MAX = 168 * 3_600_000;
+
+/** The problem with a TTL typed by the user, or '' when it looks valid. */
+export function ttlProblem(s: string, max = RULE_TTL_MAX): string {
+  const ms = parseDuration(s);
+  if (ms === null) return 'must be a duration such as 30s, 10m or 2h';
+  if (ms < RULE_TTL_MIN || ms > max) return `must be 10ms..${max === RULE_TTL_MAX ? '168h' : `${max / 3_600_000}h`}`;
+  return '';
+}
+
+/** Time left, rounded to seconds like Go prints durations ("4m12s"); never negative. */
+export function fmtCountdown(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  let s = Math.round(ms / 1000);
+  const h = Math.floor(s / 3600);
+  s -= h * 3600;
+  const m = Math.floor(s / 60);
+  s -= m * 60;
+  if (h > 0) return `${h}h${m}m${s}s`;
+  if (m > 0) return `${m}m${s}s`;
+  return `${s}s`;
+}

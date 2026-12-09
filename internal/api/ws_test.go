@@ -16,12 +16,13 @@ import (
 
 // wsFrame is any server frame.
 type wsFrame struct {
-	Type    string          `json:"type"`
-	Event   *events.Event   `json:"event"`
-	Stats   json.RawMessage `json:"stats"`
-	Version uint64          `json:"version"`
-	Panic   bool            `json:"panic"`
-	N       uint64          `json:"n"`
+	Type           string          `json:"type"`
+	Event          *events.Event   `json:"event"`
+	Stats          json.RawMessage `json:"stats"`
+	Version        uint64          `json:"version"`
+	Panic          bool            `json:"panic"`
+	N              uint64          `json:"n"`
+	PanicExpiresAt string          `json:"panic_expires_at"`
 }
 
 func (h *harness) dialWS(ctx context.Context, header http.Header) (*websocket.Conn, *http.Response, error) {

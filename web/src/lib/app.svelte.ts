@@ -64,6 +64,16 @@ class AppState {
 
   toasts = $state<Toast[]>([]);
 
+  /** The local clock, advanced once a second (drives countdowns). */
+  clock = $state(Date.now());
+  /** The server clock minus the local one, from the last fetched state. */
+  serverOffset = $state(0);
+
+  /** The local clock corrected to the server's (ms since the epoch). */
+  get serverNow(): number {
+    return this.clock + this.serverOffset;
+  }
+
   #ws: WebSocket | null = null;
   #stopped = false;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -74,6 +84,7 @@ class AppState {
   #refreshing: Promise<void> | null = null;
   #refreshAgain = false;
   #toastId = 0;
+  #ticker: ReturnType<typeof setInterval> | undefined;
   #lastSeq = 0;
   /** The filter the server applies on the open socket (query or last message). */
   #wsFilter: EventFilter = { proxy: '', rule: '', kind: '' };
@@ -84,6 +95,7 @@ class AppState {
 
   /** Loads the initial state and opens the event stream. */
   async start(): Promise<void> {
+    if (this.#ticker === undefined) this.#ticker = setInterval(() => (this.clock = Date.now()), 1000);
     await this.refreshState();
     if (!this.sessionExpired && this.state) this.connect();
   }
@@ -99,6 +111,8 @@ class AppState {
   stop(): void {
     this.#stopped = true;
     clearTimeout(this.#reconnectTimer);
+    clearInterval(this.#ticker);
+    this.#ticker = undefined;
     if (this.#ws) {
       const ws = this.#ws;
       this.#ws = null;
@@ -118,6 +132,11 @@ class AppState {
         this.#refreshAgain = false;
         try {
           const st = await api.state();
+          const serverNow = Date.parse(st.now);
+          if (Number.isFinite(serverNow)) {
+            this.clock = Date.now();
+            this.serverOffset = serverNow - this.clock;
+          }
           this.state = st;
           this.loadError = null;
           if (!this.selectedProxy || (this.selectedProxy !== '*' && !st.proxies.some((p) => p.name === this.selectedProxy))) {
@@ -248,7 +267,9 @@ class AppState {
         break;
       case 'state': {
         const st = this.state;
-        if (!st || st.version !== f.version || st.panic !== f.panic) void this.refreshState();
+        if (!st || st.version !== f.version || st.panic !== f.panic || st.panicExpiresAt !== (f.panic_expires_at ?? '')) {
+          void this.refreshState();
+        }
         break;
       }
       case 'dropped':

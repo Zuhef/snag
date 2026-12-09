@@ -39,6 +39,7 @@ func ruleYAML(r client.Rule) ([]byte, error) {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# snag rule %q. Save and quit to apply it; quit without saving to cancel.\n", clean(r.Name))
 	b.WriteString("# The name cannot be changed here.\n")
+	b.WriteString("# ttl: 10m sets a new deadline; expires_at: null removes it.\n")
 	b.Write(body)
 	return b.Bytes(), nil
 }

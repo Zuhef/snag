@@ -223,6 +223,9 @@ func buildRulePatch(current []byte, args []string) ([]byte, error) {
 		if a.path[0].Key == "name" {
 			return nil, errors.New("the rule name cannot be changed (add a new rule and remove this one)")
 		}
+		if len(a.path) == 1 && a.path[0].Key == "ttl" && a.del {
+			return nil, errors.New("ttl is not stored; use expires_at=null to remove the expiry")
+		}
 		if doc, err = setIn(doc, a.path, a.value, a.del, nil); err != nil {
 			return nil, err
 		}

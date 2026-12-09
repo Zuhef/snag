@@ -46,6 +46,8 @@ func (r Rule) DeepCopy() Rule {
 	out := r
 	out.Match.Headers = maps.Clone(r.Match.Headers)
 	out.Trigger = r.Trigger.DeepCopy()
+	out.TTL = clonePtr(r.TTL)
+	out.ExpiresAt = clonePtr(r.ExpiresAt)
 	if r.Actions != nil {
 		out.Actions = make([]Action, len(r.Actions))
 		for i := range r.Actions {

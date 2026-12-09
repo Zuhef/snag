@@ -75,11 +75,14 @@ const typedValuesHelp = `Each value takes the type of its field in the rule sche
 the text as written (sqlstate=40001, headers.x-id=42 and path=true are
 strings, and a JSON-quoted "..." value loses its quotes), number fields
 need a number (ms=300), true/false fields need true or false, durations are
-written like 30s or 1m, and object or list fields take JSON
-(match={"path":"/x"}). null clears an optional field that is not text
-(trigger.percent=null, match.headers=null); an empty value clears an
-optional text field such as match.path or abort.body (match.path=). Unknown fields are errors that list
-the valid ones. The keys of json_mutate.set are paths into the body, so
+written like 30s or 1m, timestamps are RFC 3339 (2026-12-10T00:00:00Z),
+and object or list fields take JSON (match={"path":"/x"}). null clears an
+optional field that is not text (trigger.percent=null, match.headers=null,
+expires_at=null); an empty value clears an optional text field such as
+match.path or abort.body (match.path=). ttl=10m gives the rule a new
+deadline ten minutes from now and expires_at=<RFC 3339>|null sets or
+removes it; the ttl itself is not stored. Unknown fields are errors that
+list the valid ones. The keys of json_mutate.set are paths into the body, so
 everything after "set." is one key (json_mutate.set.user.name=bob sets
 user.name); there null removes the entry, so set a JSON null with
 json_mutate.set={"user.name":null}.`
@@ -87,11 +90,11 @@ json_mutate.set={"user.name":null}.`
 // newRuleAddCmd builds "snag rule add".
 func newRuleAddCmd(cf *clientFlags) *cobra.Command {
 	var (
-		file, preset string
-		s            ruleSpec
+		file, preset, ttl string
+		s                 ruleSpec
 	)
 	cmd := &cobra.Command{
-		Use:   "add (-f FILE | --preset NAME --proxy P | --name R --proxy P --action ...)",
+		Use:   "add (-f FILE | --preset NAME --proxy P | --name R --proxy P --action ...) [--ttl D]",
 		Short: "Add rules from a file, a preset or flags",
 		Long: `Add a rule. Three forms:
 
@@ -105,6 +108,10 @@ flags naming the same kind fill one action. --trigger is "always" or
 "field=value" (method=POST, path=/v1/*, statement=^update,
 headers.x-user=alice). --trigger, --match and --scope also adjust a preset.
 
+--ttl D (10ms..168h) deletes the rule D after it is added, so a forgotten
+fault cannot outlive the test that needed it. With -f it applies to every
+rule of the file and replaces any expires_at the file sets.
+
 ` + typedValuesHelp + `
 
 With -f and a list, every rule is checked against the running config before
@@ -113,13 +120,23 @@ another client changes the config in between and a later add fails, the
 rules already added by this command are removed again.`,
 		Example: `  snag rule add --name slow --proxy api --action delay.ms=3000 --trigger every_nth=4
   snag rule add --name flaky --proxy api --action abort.status=503 --trigger percent=5 --match path=/v1/*
-  snag rule add --name mobile --proxy api --preset 3g
+  snag rule add --name mobile --proxy api --preset 3g --ttl 10m
   snag rule add -f rule.yaml`,
 		Args: noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
+			d, err := ttlFlag(cmd, ttl)
+			if err != nil {
+				return err
+			}
 			rs, err := rulesFromFlags(cmd, file, preset, s)
 			if err != nil {
 				return err
+			}
+			for i := range rs {
+				if d != nil {
+					v := *d
+					rs[i].TTL = &v
+				}
 			}
 			return addRules(ctx, cmd.OutOrStdout(), c, rs)
 		}),
@@ -134,13 +151,29 @@ rules already added by this command are removed again.`,
 	f.StringArrayVar(&s.actions, "action", nil, "action: kind or kind.param=value (repeatable)")
 	f.StringArrayVar(&s.triggers, "trigger", nil, "trigger: always or kind=value (repeatable for nested fields)")
 	f.StringArrayVar(&s.matches, "match", nil, "match: field=value (repeatable)")
+	f.StringVar(&ttl, "ttl", "", "delete the rule after this duration (10ms..168h, e.g. 10m)")
 	return cmd
+}
+
+// ttlFlag parses a --ttl value; nil when the flag was not given. Only the
+// syntax is checked here: the server checks the range.
+func ttlFlag(cmd *cobra.Command, v string) (*rules.Duration, error) {
+	if !cmd.Flags().Changed("ttl") {
+		return nil, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return nil, usageError(fmt.Errorf("--ttl: want a positive duration such as 30s or 10m, got %q", clean(v)))
+	}
+	rd := rules.Duration(d)
+	return &rd, nil
 }
 
 // addRules adds rs in order, all or nothing. A single rule is one atomic
 // POST. For several, the API has no batch insert and no conditional PUT,
 // so every rule is first checked together: names must be new and unique,
-// and the current config plus all of rs must pass POST /v1/validate. Only
+// a deadline a rule sets must not have passed, and the current config
+// plus all of rs must pass POST /v1/validate. Only
 // then are the rules added one by one. A change made by another client
 // between the check and the adds can still make a later add fail; the
 // rules this call already added are then removed again (best effort), and
@@ -163,7 +196,7 @@ func addRules(ctx context.Context, out io.Writer, c *client.Client, rs []rules.R
 			msg, lines := "add rule "+clean(r.Name)+": ", []string(nil)
 			var ae *client.APIError
 			if errors.As(err, &ae) && len(ae.Errors) > 0 {
-				msg += ae.Message
+				msg += apiHeadline(ae)
 				for _, fe := range ae.Errors {
 					lines = append(lines, fieldLine(fe))
 				}
@@ -222,6 +255,16 @@ func checkRules(ctx context.Context, c *client.Client, rs []rules.Rule) error {
 		}
 	}
 	if len(problems) == 0 {
+		// A deadline that has passed is not a problem in a config (the
+		// rule would be deleted), so the validation below does not report
+		// it; adding the rule would be refused.
+		p, err := pastDeadlines(ctx, c, rs)
+		if err != nil {
+			return err
+		}
+		problems = append(problems, p...)
+	}
+	if len(problems) == 0 {
 		base := len(cfg.Rules)
 		cfg.Rules = append(cfg.Rules, rs...)
 		res, err := c.Validate(ctx, cfg)
@@ -241,6 +284,30 @@ func checkRules(ctx context.Context, c *client.Client, rs []rules.Rule) error {
 		return nil
 	}
 	return &detailError{msg: fmt.Sprintf("no rule added, %d problem(s):", len(problems)), lines: problems}
+}
+
+// pastDeadlines lists the rules of rs that set an expires_at (and no ttl,
+// which would replace it) that is not after the server's clock.
+func pastDeadlines(ctx context.Context, c *client.Client, rs []rules.Rule) ([]string, error) {
+	var now time.Time
+	fetched := false
+	var problems []string
+	for i, r := range rs {
+		if r.TTL != nil || r.ExpiresAt == nil {
+			continue
+		}
+		if !fetched {
+			st, err := c.State(ctx)
+			if err != nil {
+				return nil, err
+			}
+			now, fetched = st.Now, true
+		}
+		if !r.ExpiresAt.Time().After(now) {
+			problems = append(problems, fmt.Sprintf("rule %s (#%d): expires_at: is in the past", clean(r.Name), i+1))
+		}
+	}
+	return problems, nil
 }
 
 // batchProblem describes a validation problem of the config with the new
@@ -387,9 +454,13 @@ func newRuleLsCmd(cf *clientFlags) *cobra.Command {
 		Short:   "List rules in evaluation order with how often they fired",
 		Args:    noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
-			rs, err := c.Rules(ctx)
+			state, err := c.State(ctx)
 			if err != nil {
 				return err
+			}
+			rs := state.Rules
+			if rs == nil {
+				rs = []rules.Rule{}
 			}
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), rs)
@@ -398,10 +469,10 @@ func newRuleLsCmd(cf *clientFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t := newTable(cmd.OutOrStdout(), "NAME", "PROXY", "STATE", "TRIGGER", "ACTIONS", "FIRED")
+			t := newTable(cmd.OutOrStdout(), "NAME", "PROXY", "STATE", "TRIGGER", "ACTIONS", "FIRED", "EXPIRES")
 			for _, r := range rs {
 				t.row(r.Name, r.Proxy, onOff(r.Enabled), triggerSummary(r.Trigger), actionKinds(r.Actions),
-					strconv.FormatUint(st.Rules[r.Name].Fired, 10))
+					strconv.FormatUint(st.Rules[r.Name].Fired, 10), expiresIn(r.ExpiresAt, state.Now))
 			}
 			return t.flush()
 		}),
@@ -446,13 +517,17 @@ func newRuleSetCmd(cf *clientFlags) *cobra.Command {
 index: actions[0].latency.ms=300 changes the first action and keeps the
 others, and actions[1]=null removes the second. Setting an object
 (match={"path":"/v2/*"}) replaces it whole. Setting trigger.<kind> replaces
-the trigger kind currently set.
+the trigger kind currently set. ttl=10m gives the rule a new deadline (longer
+or shorter than the current one), expires_at=2026-12-10T00:00:00Z sets one
+and expires_at=null removes it.
 
 ` + typedValuesHelp,
 		Example: `  snag rule set slow actions[0].delay.ms=1500
   snag rule set flaky trigger.percent=20 match.path=/v2/*
   snag rule set pgfail actions[0].pg_error.sqlstate=40001
-  snag rule set flaky enabled=false`,
+  snag rule set flaky enabled=false
+  snag rule set flaky ttl=10m
+  snag rule set flaky expires_at=null`,
 		Args: minArgs(2),
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
 			cur, err := c.Rule(ctx, args[0])
@@ -479,7 +554,30 @@ the trigger kind currently set.
 
 // ruleSummary describes a rule in one line.
 func ruleSummary(r rules.Rule) string {
-	return fmt.Sprintf("%s, trigger %s, actions %s", onOff(r.Enabled), triggerSummary(r.Trigger), actionKinds(r.Actions))
+	s := fmt.Sprintf("%s, trigger %s, actions %s", onOff(r.Enabled), triggerSummary(r.Trigger), actionKinds(r.Actions))
+	if r.ExpiresAt != nil {
+		s += ", expires " + r.ExpiresAt.String()
+	}
+	return s
+}
+
+// expiresIn renders the time left until a rule's deadline as seen from the
+// server's clock now, as remaining formats it ("4m12s"), or "-" for a rule
+// without one.
+func expiresIn(exp *rules.Timestamp, now time.Time) string {
+	if exp == nil {
+		return "-"
+	}
+	return remaining(exp.Time().Sub(now))
+}
+
+// remaining formats a time left, rounded to seconds and never negative.
+// Under a second it is shown in milliseconds ("200ms"), not as "0s".
+func remaining(d time.Duration) string {
+	if d > 0 && d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return max(d, 0).Round(time.Second).String()
 }
 
 // triggerSummary renders a trigger as "kind=value".

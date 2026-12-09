@@ -62,9 +62,11 @@ rules:
     actions:
       - abort: { status: 503, body: "simulated outage", retry_after_s: 2 }
 
-  # The gRPC service behaves like it sits behind a 3G link.
+  # The gRPC service behaves like it sits behind a 3G link for the first
+  # 30 minutes; then the server deletes the rule (ttl) and it is fast again.
   - name: inventory-on-3g
     proxy: inventory-grpc
+    ttl: 30m
     actions:
       - profile: { name: 3g }
 

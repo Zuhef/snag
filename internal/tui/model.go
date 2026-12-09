@@ -56,6 +56,10 @@ const (
 	modeRuleName
 	modeExport
 	modeEditErrors
+	// modeRuleTTL asks for the optional TTL of a rule added from a preset.
+	modeRuleTTL
+	// modePanicTTL asks how long timed panic mode lasts.
+	modePanicTTL
 )
 
 // confirmKind is the action a y/n prompt guards.
@@ -138,8 +142,13 @@ type model struct {
 	seed         uint64
 	panic        bool
 	panicBusy    bool
-	proxies      []client.ProxyView
-	rules        []client.Rule
+	// panicUntil is when timed panic mode ends (server clock), or nil.
+	panicUntil *time.Time
+	// skew is the server clock minus the local clock, from the last
+	// fetched state: countdowns are drawn against the server's clock.
+	skew    time.Duration
+	proxies []client.ProxyView
+	rules   []client.Rule
 
 	// Live data.
 	stats   *client.Snapshot
@@ -174,10 +183,13 @@ type model struct {
 	pickPreset    *presetItem
 	proxyChoices  []string
 	pickProxy     string
+	pickName      string
 	editRule      string
-	editDraft     []byte
-	editErrs      []string
-	editing       *editSession
+	// editExpires is the deadline of the rule when its edit started.
+	editExpires *time.Time
+	editDraft   []byte
+	editErrs    []string
+	editing     *editSession
 	// overlayScroll is the first line shown by a text overlay.
 	overlayScroll int
 
@@ -330,10 +342,21 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // inputMode reports whether a text prompt has the keyboard.
 func (m *model) inputMode() bool {
 	switch m.mode {
-	case modeFilter, modeRuleName, modeExport:
+	case modeFilter, modeRuleName, modeExport, modeRuleTTL, modePanicTTL:
 		return true
 	}
 	return false
+}
+
+// serverNow is the local clock corrected to the server's.
+func (m *model) serverNow() time.Time {
+	return m.now().Add(m.skew)
+}
+
+// countdown renders the time left until t on the server's clock, rounded
+// to seconds and never negative ("4m12s").
+func (m *model) countdown(t time.Time) string {
+	return max(t.Sub(m.serverNow()), 0).Round(time.Second).String()
 }
 
 // setInfo shows an informational status message.
@@ -389,8 +412,12 @@ func (m *model) applyState(st *client.State) {
 	m.version = st.Version
 	m.want = max(m.want, st.Version)
 	m.seed = st.Seed
+	if !st.Now.IsZero() {
+		m.skew = st.Now.Sub(m.now())
+	}
 	if !m.panicBusy {
 		m.panic = st.Panic
+		m.panicUntil = st.PanicExpiresAt
 	}
 	m.proxies = st.Proxies
 	local := make(map[string]*client.Rule, len(m.rules))
@@ -502,6 +529,7 @@ func (m *model) handleBatch(b batchMsg) tea.Cmd {
 	if b.state != nil {
 		if !m.panicBusy {
 			m.panic = b.state.panic
+			m.panicUntil = b.state.panicUntil
 		}
 		if m.frameVersion != 0 && b.state.version < m.frameVersion {
 			// Versions only grow within one server process.
@@ -777,7 +805,7 @@ func (m *model) handleKey(k tea.KeyPressMsg) tea.Cmd {
 			m.scrollOverlay(k)
 		}
 		return nil
-	case modeFilter, modeExport, modeRuleName:
+	case modeFilter, modeExport, modeRuleName, modeRuleTTL, modePanicTTL:
 		return m.handleInputKey(k)
 	case modeConfirm:
 		return m.handleConfirmKey(k)
@@ -861,6 +889,13 @@ func (m *model) handleNormalKey(k tea.KeyPressMsg) tea.Cmd {
 		return m.toggle()
 	case key.Matches(k, km.Panic):
 		return m.togglePanic()
+	case key.Matches(k, km.PanicFor):
+		if m.panicBusy {
+			return nil
+		}
+		m.mode = modePanicTTL
+		m.input = newLineInput("panic for… (re-enables faults when it ends): ", "30s")
+		m.inputErr = ""
 	case key.Matches(k, km.New):
 		return m.newRule()
 	case key.Matches(k, km.Delete):
@@ -900,6 +935,9 @@ func (m *model) handleInputKey(k tea.KeyPressMsg) tea.Cmd {
 		switch m.mode {
 		case modeRuleName:
 			m.mode = modeProxyPick
+		case modeRuleTTL:
+			m.mode = modeRuleName
+			m.input = newLineInput("rule name: ", m.pickName)
 		default:
 			m.mode = modeNormal
 		}
@@ -948,6 +986,20 @@ func (m *model) submitInput() tea.Cmd {
 			m.inputErr = "a rule called " + v + " already exists"
 			return nil
 		}
+		if m.pickPreset == nil {
+			m.mode = modeNormal
+			return nil
+		}
+		m.pickName = v
+		m.mode = modeRuleTTL
+		m.input = newLineInput("delete the rule after (e.g. 10m; empty: never): ", "")
+		return nil
+	case modeRuleTTL:
+		ttl, err := parseTTL(v, true)
+		if err != nil {
+			m.inputErr = err.Error()
+			return nil
+		}
 		p := m.pickPreset
 		if p == nil {
 			m.mode = modeNormal
@@ -959,18 +1011,51 @@ func (m *model) submitInput() tea.Cmd {
 			return nil
 		}
 		r := client.Rule{
-			Name:    v,
+			Name:    m.pickName,
 			Proxy:   m.pickProxy,
 			Enabled: true,
 			Trigger: p.trigger.DeepCopy(),
 			Scope:   client.ScopeRule,
 			Actions: acts,
 		}
+		if ttl > 0 {
+			r.TTL = client.TTL(ttl)
+		}
 		m.mode = modeNormal
-		m.setInfo("adding rule " + v + "…")
+		m.setInfo("adding rule " + r.Name + "…")
 		return m.sendAddRule(r)
+	case modePanicTTL:
+		ttl, err := parseTTL(v, false)
+		if err != nil {
+			m.inputErr = err.Error()
+			return nil
+		}
+		if m.panicBusy {
+			m.mode = modeNormal
+			return nil
+		}
+		m.mode = modeNormal
+		m.panicBusy = true
+		m.panic = true
+		return m.sendPanicFor(ttl)
 	}
 	return nil
+}
+
+// parseTTL reads a duration typed at a prompt ("30s", "10m"). An empty
+// value is 0 when optional. The server checks the allowed range.
+func parseTTL(s string, optional bool) (time.Duration, error) {
+	if s == "" {
+		if optional {
+			return 0, nil
+		}
+		return 0, errors.New("type a duration such as 30s or 5m")
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%q is not a duration such as 30s or 5m", s)
+	}
+	return d, nil
 }
 
 // validName reports whether s is a valid rule name.
@@ -1228,6 +1313,7 @@ func (m *model) togglePanic() tea.Cmd {
 	}
 	m.panicBusy = true
 	m.panic = !m.panic
+	m.panicUntil = nil
 	return m.sendPanic(m.panic)
 }
 
@@ -1240,11 +1326,15 @@ func (m *model) handlePanic(msg panicMsg) tea.Cmd {
 	}
 	if msg.st != nil {
 		m.panic = msg.st.Panic
+		m.panicUntil = msg.st.ExpiresAt
 		m.want = max(m.want, msg.st.Version)
 	}
-	if m.panic {
+	switch {
+	case m.panic && m.panicUntil != nil:
+		m.setErr("PANIC ON: every rule is bypassed; faults return in " + m.countdown(*m.panicUntil))
+	case m.panic:
 		m.setErr("PANIC ON: every rule is bypassed")
-	} else {
+	default:
 		m.setInfo("panic off: rules are active again")
 	}
 	return nil
@@ -1460,6 +1550,11 @@ func (m *model) editSelected() tea.Cmd {
 		m.editDraft = nil
 	}
 	m.editRule = r.Name
+	m.editExpires = nil
+	if r.ExpiresAt != nil {
+		t := r.ExpiresAt.Time()
+		m.editExpires = &t
+	}
 	return m.startEdit(r.Name, data)
 }
 
@@ -1485,7 +1580,7 @@ func (m *model) handleEditorDone(msg editorDoneMsg) tea.Cmd {
 	}
 	m.editRule, m.editDraft = msg.rule, msg.data
 	m.setInfo("saving rule " + msg.rule + "…")
-	return m.sendPutRule(msg.rule, r, msg.data)
+	return m.sendPutRule(msg.rule, msg.data)
 }
 
 // showEditErrors keeps the edited text and lists its problems.
@@ -1502,6 +1597,10 @@ func (m *model) handlePut(msg putRuleMsg) tea.Cmd {
 			return nil
 		}
 		m.editRule, m.editDraft = msg.rule, msg.data
+		if m.expiredWhileEditing(msg.err) {
+			m.setErr("rule expired while editing; the draft is kept")
+			return m.requestState()
+		}
 		m.reportErr("save "+msg.rule, msg.err)
 		return nil
 	}
@@ -1512,4 +1611,15 @@ func (m *model) handlePut(msg putRuleMsg) tea.Cmd {
 	}
 	m.setInfo("rule " + msg.rule + " saved")
 	return m.requestState()
+}
+
+// expiredWhileEditing reports whether a failed save hit a rule whose
+// deadline passed: the server says so, or the rule is gone and the
+// deadline it had when the edit started is over.
+func (m *model) expiredWhileEditing(err error) bool {
+	var ae *client.APIError
+	if !errors.As(err, &ae) || ae.Status != 404 {
+		return false
+	}
+	return ae.Message == "rule expired" || (m.editExpires != nil && !m.editExpires.After(m.serverNow()))
 }

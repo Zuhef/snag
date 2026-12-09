@@ -59,6 +59,9 @@ type Frame struct {
 	Version uint64 `json:"version,omitempty"`
 	// Panic is the panic mode (FrameState).
 	Panic bool `json:"panic,omitempty"`
+	// PanicExpiresAt is when timed panic mode turns itself off
+	// (FrameState; nil while panic mode is off or has no deadline).
+	PanicExpiresAt *time.Time `json:"panic_expires_at,omitempty"`
 	// N is the number of dropped events (FrameDropped).
 	N uint64 `json:"n,omitempty"`
 }

@@ -266,7 +266,8 @@ func TestBuildRulePatchResult(t *testing.T) {
 func FuzzBuildRulePatch(f *testing.F) {
 	for _, s := range []string{"enabled=false", "actions[0].latency.ms=300", `trigger={"percent":1}`,
 		"actions[2].drop={}", "match.headers.x=null", "a[0][1].b=[1,{}]", "trigger.window.on=1s",
-		"actions[1].abort.headers.x-id=42", "actions[2]=drop", "actions[0].latency.ms=null", "scope=\"route\""} {
+		"actions[1].abort.headers.x-id=42", "actions[2]=drop", "actions[0].latency.ms=null", "scope=\"route\"",
+		"ttl=10m", "ttl=null", "expires_at=2026-12-10T00:00:00Z", "expires_at=null", "expires_at= null "} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, arg string) {

@@ -431,13 +431,20 @@ async function main() {
   const presetDlg = page.getByRole('dialog', { name: 'Add rule from preset' });
   await presetDlg.getByRole('tab', { name: 'HTTP' }).click();
   await presetDlg.getByRole('button', { name: /http-429-retry-after/ }).click();
+  await presetDlg.getByLabel('Delete after (optional)').fill('soon');
+  await presetDlg.locator('.field-error', { hasText: 'must be a duration' }).waitFor();
+  assert(await presetDlg.getByRole('button', { name: 'Create rule' }).isDisabled(), 'a bad TTL blocks the preset');
+  await presetDlg.getByLabel('Delete after (optional)').fill('1h');
   await shot('presets');
   await presetDlg.getByRole('button', { name: 'Create rule' }).click();
   await presetDlg.waitFor({ state: 'hidden' });
   await page.locator('article[data-rule="http-429-retry-after"]').waitFor();
   const presetRule = await api('GET', '/v1/rules/http-429-retry-after');
   assert(presetRule.actions[0].abort.status === 429 && presetRule.proxy === 'web', 'preset rule via API');
-  log('rule created from preset');
+  const presetLeft = Date.parse(presetRule.expires_at) - Date.now();
+  assert(presetRule.ttl === undefined && presetLeft > 3500e3 && presetLeft <= 3601e3, `preset rule TTL: ${presetRule.expires_at}`);
+  await page.locator('article[data-rule="http-429-retry-after"] [data-testid="expires"]').getByText(/^expires in (59m\d+s|1h0m0s)$/).waitFor();
+  log('rule created from preset, with a TTL and its countdown');
 
   // 4. Toggle a rule (disable the 429 rule so traffic passes).
   await page.getByLabel('Enable rule http-429-retry-after').uncheck();
@@ -672,6 +679,67 @@ async function main() {
   await page.getByText('Panic mode is on').waitFor({ state: 'hidden' });
   assert((await api('GET', '/v1/state')).panic === false, 'panic off via API');
   log('panic toggled');
+
+  // 8b. Timed panic: a separate control; faults return when it ends.
+  await page.getByRole('button', { name: 'Panic for 30s (faults return automatically)' }).click();
+  await page.getByTestId('panic-countdown').filter({ hasText: /^Faults return in \d+s\.$/ }).waitFor();
+  const timed = await api('GET', '/v1/state');
+  assert(timed.panic === true && typeof timed.panic_expires_at === 'string', 'timed panic via API');
+  await page.getByTestId('run-state').getByText(/auto-off in \d+s/).waitFor();
+  await shot('panic-timed');
+  await page.getByRole('button', { name: /Panic on/ }).click();
+  await page.getByText('Panic mode is on').waitFor({ state: 'hidden' });
+  const timedOff = await api('GET', '/v1/state');
+  assert(timedOff.panic === false && timedOff.panic_expires_at === undefined, 'timed panic ended at once');
+  log('timed panic on and off');
+
+  // 8c. Rule expiry: a whole-rule save keeps the deadline, "never" removes
+  // it, and a rule with a short TTL disappears by itself.
+  await api('POST', '/v1/rules', { name: 'e2e-exp', proxy: 'web', match: { path: '/nowhere' }, actions: [{ delay: { ms: 5 } }], ttl: '1h' });
+  const expBefore = await api('GET', '/v1/rules/e2e-exp');
+  assert(typeof expBefore.expires_at === 'string' && expBefore.ttl === undefined, 'ttl stored as expires_at');
+  const expCard = page.locator('article[data-rule="e2e-exp"]');
+  await expCard.getByTestId('expires').getByText(/^expires in (59m\d+s|1h0m0s)$/).waitFor();
+  await shot('rule-expiry');
+  await page.getByRole('button', { name: 'Edit rule e2e-exp' }).click();
+  const expDlg = page.getByRole('dialog', { name: 'Edit rule e2e-exp' });
+  assert((await expDlg.getByLabel('When the rule ends').inputValue()) === 'keep', 'an expiring rule opens with its deadline kept');
+  await expDlg.getByRole('tab', { name: 'Raw JSON / YAML' }).click();
+  const expRaw = JSON.parse(await expDlg.getByLabel('Rule document').inputValue());
+  assert(expRaw.expires_at === expBefore.expires_at, 'the raw tab starts from the server document');
+  await expDlg.getByRole('tab', { name: 'Form' }).click();
+  await expDlg.getByLabel('Delay (ms)').fill('7');
+  await expDlg.getByText('✓ Valid').waitFor();
+  await expDlg.getByRole('button', { name: 'Save rule' }).click();
+  await expDlg.waitFor({ state: 'hidden' });
+  const expKept = await api('GET', '/v1/rules/e2e-exp');
+  assert(expKept.actions[0].delay.ms === 7 && expKept.expires_at === expBefore.expires_at, `deadline kept by an edit: ${expKept.expires_at}`);
+  await page.getByRole('button', { name: 'Edit rule e2e-exp' }).click();
+  await expDlg.getByLabel('When the rule ends').selectOption('never');
+  await expDlg.getByRole('button', { name: 'Save rule' }).click();
+  await expDlg.waitFor({ state: 'hidden' });
+  const expNever = await api('GET', '/v1/rules/e2e-exp');
+  assert(expNever.expires_at === undefined && expNever.actions[0].delay.ms === 7, 'never removed the deadline');
+  await expCard.getByTestId('expires').waitFor({ state: 'detached' });
+  await api('DELETE', '/v1/rules/e2e-exp');
+  await expCard.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: '+ New rule' }).click();
+  const briefDlg = page.getByRole('dialog', { name: 'New rule' });
+  await briefDlg.getByLabel('Name', { exact: true }).fill('e2e-brief');
+  await briefDlg.getByLabel('Add action').selectOption('delay');
+  await briefDlg.getByRole('button', { name: 'Add', exact: true }).click();
+  await briefDlg.getByLabel('Delay (ms)').fill('3');
+  await briefDlg.getByLabel('Path glob').fill('/nowhere');
+  await briefDlg.getByLabel('When the rule ends').selectOption('ttl');
+  await briefDlg.getByLabel('Delete after (TTL)').fill('2s');
+  await briefDlg.getByText('✓ Valid').waitFor();
+  await briefDlg.getByRole('button', { name: 'Create rule' }).click();
+  await briefDlg.waitFor({ state: 'hidden' });
+  const briefCard = page.locator('article[data-rule="e2e-brief"]');
+  await briefCard.getByTestId('expires').waitFor();
+  await poll('2s rule deleted by the server', async () => !(await api('GET', '/v1/state')).rules.some((r) => r.name === 'e2e-brief'), 6000);
+  await briefCard.waitFor({ state: 'detached', timeout: 5000 });
+  log('rule expiry: countdown, edit keeps the deadline, never clears it, a 2s rule disappears');
 
   // 9. Traffic: events in the log, charts update.
   await page.getByRole('tab', { name: 'Request log' }).click();

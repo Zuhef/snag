@@ -31,6 +31,27 @@ const (
 	maxChunkBytes     = 1 << 20
 )
 
+// Rule TTL limits. A rule's ttl must be MinRuleTTL..MaxRuleTTL; a deadline
+// the engine is asked to write may be at most MaxRuleTTL (plus one second
+// of slack) ahead of its clock.
+const (
+	MinRuleTTL = 10 * time.Millisecond
+	MaxRuleTTL = 168 * time.Hour
+)
+
+// Panic TTL limits (timed panic mode).
+const (
+	MinPanicTTL = 10 * time.Millisecond
+	MaxPanicTTL = 24 * time.Hour
+)
+
+// expiresAtInRange reports whether a rule deadline lies in the years
+// 2000..9999.
+func expiresAtInRange(t time.Time) bool {
+	y := t.UTC().Year()
+	return y >= 2000 && y <= 9999
+}
+
 // FieldError is one validation problem. Field is a path such as
 // "rules[2].actions[0].abort.status" ("" for document-level problems).
 type FieldError struct {
@@ -245,6 +266,12 @@ func validateRule(path string, r *Rule, proxies map[string]*ProxySpec, errs *Val
 	case "", ScopeRule, ScopeRoute, ScopeConnection:
 	default:
 		errs.addf(path+".scope", "must be rule, route or connection (got %q)", r.Scope)
+	}
+	if r.TTL != nil && (r.TTL.D() < MinRuleTTL || r.TTL.D() > MaxRuleTTL) {
+		errs.add(path+".ttl", "must be 10ms..168h")
+	}
+	if r.ExpiresAt != nil && !expiresAtInRange(r.ExpiresAt.Time()) {
+		errs.add(path+".expires_at", "out of range")
 	}
 
 	var needs []phaseNeed

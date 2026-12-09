@@ -262,6 +262,22 @@ func TestE2EUp(t *testing.T) {
 	if out := must("panic", "off"); out != "panic: off\n" {
 		t.Fatalf("panic off: %q", out)
 	}
+	// A rule with a ttl is deleted by the running server once it ends.
+	if out := must("rule", "add", "--name", "brief", "--proxy", "echo", "--action", "latency.ms=10", "--ttl", "1s"); !strings.Contains(out, ", expires ") {
+		t.Fatalf("rule add --ttl: %q", out)
+	}
+	if out := must("rule", "ls"); !strings.Contains(out, "brief") || !strings.Contains(out, "EXPIRES") {
+		t.Fatalf("rule ls: %q", out)
+	}
+	for deadline := time.Now().Add(3 * time.Second); strings.Contains(must("rule", "ls"), "brief"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("rule brief still listed 3s after a 1s ttl")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if out := must("log", "--json", "--rule", "brief"); !strings.Contains(out, `"action":"expire"`) {
+		t.Fatalf("no expire event in the log:\n%s", out)
+	}
 	out := must("export")
 	for _, want := range []string{"name: mobile", "name: lat", "ms: 300", "seed: 99", "api:\n  listen: 127.0.0.1:0\n", "sqlstate: \"40001\""} {
 		if !strings.Contains(out, want) {

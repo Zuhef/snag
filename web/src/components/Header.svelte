@@ -3,6 +3,7 @@
   import { app } from '../lib/app.svelte';
   import { confirmer } from '../lib/confirm.svelte';
   import type { FieldError } from '../lib/types';
+  import { fmtCountdown } from '../lib/util';
   import Modal from './Modal.svelte';
 
   const MAX_IMPORT = 1 << 20;
@@ -26,6 +27,22 @@
       busy = false;
     }
   }
+
+  /** Panic mode for a while: every rule applies again when it ends. */
+  async function timedPanic(ttl: string) {
+    busy = true;
+    try {
+      await api.setPanic(true, ttl);
+      app.toast('info', `Panic mode on for ${ttl}: faults return automatically`);
+      await app.refreshState();
+    } catch (e) {
+      app.toast('error', `Timed panic failed: ${errorMessage(e)}`);
+    } finally {
+      busy = false;
+    }
+  }
+
+  const autoOff = $derived(st?.panic && st.panicExpiresAt ? fmtCountdown(Date.parse(st.panicExpiresAt) - app.serverNow) : '');
 
   async function exportYAML() {
     try {
@@ -74,6 +91,9 @@
       const text = await file.text();
       const r = await api.importConfig(text, contentTypeFor(file.name, text));
       app.toast('info', `Imported ${file.name} (version ${r.version})`);
+      // An exported config is a snapshot: rules past their deadline are
+      // dropped when it is applied.
+      if (r.expired && r.expired.length > 0) app.toast('info', `Expired rules dropped: ${r.expired.join(', ')}`);
       importError = null;
       await app.refreshState();
     } catch (e) {
@@ -114,7 +134,7 @@
   {#if st}
     <span class="badge {st.panic ? 'err' : 'ok'}" data-testid="run-state">
       <span class="dot {st.panic ? 'err' : 'ok'}" aria-hidden="true"></span>
-      {st.panic ? 'panic: rules bypassed' : 'running'}
+      {st.panic ? 'panic: rules bypassed' : 'running'}{autoOff ? ` (auto-off in ${autoOff})` : ''}
     </span>
     <span class="meta small">
       <span class="muted">seed</span>
@@ -143,6 +163,19 @@
       onchange={importFile}
     />
     <button type="button" class="btn" onclick={reset}>Reset…</button>
+    <span class="timed" role="group" aria-label="Timed panic: faults return automatically">
+      <span class="small muted">panic for</span>
+      {#each ['30s', '5m'] as d (d)}
+        <button
+          type="button"
+          class="btn sm"
+          disabled={busy || !st}
+          onclick={() => timedPanic(d)}
+          aria-label={`Panic for ${d} (faults return automatically)`}
+          title={`Bypass every rule for ${d}; faults return automatically`}>{d}</button
+        >
+      {/each}
+    </span>
     <button
       type="button"
       class="btn panic {st?.panic ? 'on' : ''}"
@@ -226,6 +259,11 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--s2);
+  }
+  .timed {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s1);
   }
   .panic {
     border-color: var(--danger);

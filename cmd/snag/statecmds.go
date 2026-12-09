@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -17,15 +19,28 @@ import (
 
 // newPanicCmd builds "snag panic".
 func newPanicCmd(cf *clientFlags) *cobra.Command {
+	var ttl string
 	cmd := &cobra.Command{
-		Use:   "panic [on|off]",
+		Use:   "panic [on [--ttl D]|off]",
 		Short: "Show or set panic mode (bypass every rule at once)",
+		Long: `Show or set panic mode. While it is on, every rule is bypassed, including
+the shaping of open connections. "panic on" lasts until "panic off".
+
+"panic on --ttl D" (10ms..24h) turns panic mode off again by itself after D,
+and then every remaining rule applies again: use it to pause faults for a
+while, never as an emergency stop.`,
+		Example: `  snag panic on
+  snag panic on --ttl 30s
+  snag panic off`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := rangeArgs(0, 1)(cmd, args); err != nil {
 				return err
 			}
 			if len(args) == 1 && args[0] != "on" && args[0] != "off" {
 				return usageError(fmt.Errorf("panic: want on or off, got %q", args[0]))
+			}
+			if cmd.Flags().Changed("ttl") && (len(args) == 0 || args[0] != "on") {
+				return usageError(errors.New("panic: --ttl only goes with on"))
 			}
 			return nil
 		},
@@ -36,7 +51,23 @@ func newPanicCmd(cf *clientFlags) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "panic: %s\n", onOff(st.Panic))
+				fmt.Fprintf(out, "panic: %s%s\n", onOff(st.Panic), autoOff(st.Panic, st.PanicExpiresAt, st.Now))
+				return nil
+			}
+			d, err := ttlFlag(cmd, ttl)
+			if err != nil {
+				return err
+			}
+			if d != nil {
+				ps, err := c.SetPanicFor(ctx, d.D())
+				if err != nil {
+					return err
+				}
+				suffix := ""
+				if ps.Panic && ps.ExpiresAt != nil {
+					suffix = " (auto-off in " + remaining(d.D()) + ")"
+				}
+				fmt.Fprintf(out, "panic: %s%s\n", onOff(ps.Panic), suffix)
 				return nil
 			}
 			ps, err := c.SetPanic(ctx, args[0] == "on")
@@ -47,8 +78,17 @@ func newPanicCmd(cf *clientFlags) *cobra.Command {
 			return nil
 		}),
 	}
+	cmd.Flags().StringVar(&ttl, "ttl", "", "with on: turn panic mode off again after this duration (10ms..24h)")
 	addClientFlags(cmd, cf)
 	return cmd
+}
+
+// autoOff describes when timed panic mode ends, from the server's clock.
+func autoOff(on bool, until *time.Time, now time.Time) string {
+	if !on || until == nil {
+		return ""
+	}
+	return " (auto-off in " + remaining(until.Sub(now)) + ")"
 }
 
 // newResetCmd builds "snag reset".
@@ -108,23 +148,34 @@ func newImportCmd(cf *clientFlags) *cobra.Command {
 		Short: "Replace the running configuration (YAML or JSON) atomically",
 		Long: `Replace the whole running configuration with FILE in one step. Proxies
 whose spec did not change keep running; a seed of 0 keeps the current seed;
-api.listen and log.file take effect only when snag restarts.`,
+api.listen and log.file take effect only when snag restarts.
+
+An exported configuration is a snapshot: rules whose expires_at has passed
+by the time it is imported are dropped and listed as expired.`,
 		Args: noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			data, err := readInput(file, cmd.InOrStdin())
 			if err != nil {
 				return err
 			}
-			var v uint64
+			var res *client.ConfigResult
 			if isJSON(data) {
-				v, err = c.PutConfigJSON(ctx, data)
+				res, err = c.PutConfigJSONResult(ctx, data)
 			} else {
-				v, err = c.PutConfigYAML(ctx, data)
+				res, err = c.PutConfigYAMLResult(ctx, data)
 			}
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "imported %s (version %d)\n", displayPath(file), v)
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "imported %s (version %d)\n", displayPath(file), res.Version)
+			if len(res.Expired) > 0 {
+				names := make([]string, len(res.Expired))
+				for i, n := range res.Expired {
+					names[i] = clean(n)
+				}
+				fmt.Fprintf(out, "expired: %s (dropped)\n", strings.Join(names, ","))
+			}
 			return nil
 		}),
 	}

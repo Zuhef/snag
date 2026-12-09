@@ -828,6 +828,23 @@ func TestPresetFlow(t *testing.T) {
 	}
 	m.Update(kp("ctrl+u"))
 	typeText(m, "mobile")
+	m.Update(kp("enter"))
+	if m.mode != modeRuleTTL || m.input.Value() != "" {
+		t.Fatalf("ttl prompt %d %q", m.mode, m.input.Value())
+	}
+	// esc goes back to the name, which is kept.
+	m.Update(kp("esc"))
+	if m.mode != modeRuleName || m.input.Value() != "mobile" {
+		t.Fatalf("esc from the ttl prompt: %d %q", m.mode, m.input.Value())
+	}
+	m.Update(kp("enter"))
+	typeText(m, "soon")
+	m.Update(kp("enter"))
+	if m.mode != modeRuleTTL || m.inputErr == "" {
+		t.Fatal("invalid ttl accepted")
+	}
+	m.Update(kp("ctrl+u"))
+	// An empty ttl adds a rule that does not expire.
 	if _, cmd := m.Update(kp("enter")); cmd == nil || m.mode != modeNormal {
 		t.Fatal("rule not added")
 	}

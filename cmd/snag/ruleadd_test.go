@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/pkg/client"
@@ -57,6 +58,13 @@ func TestRuleAddFileAllOrNothing(t *testing.T) {
 		{"duplicate within the file",
 			"- {name: f1, proxy: web, actions: [drop]}\n- {name: f1, proxy: web, actions: [drop]}\n",
 			[]string{"rule f1", "more than once"}},
+		{"second rule's expires_at is past",
+			"- {name: f1, proxy: web, actions: [drop]}\n- {name: f2, proxy: web, expires_at: \"2020-01-01T00:00:00Z\", actions: [drop]}\n",
+			[]string{"no rule added", "rule f2 (#2): expires_at: is in the past"}},
+		{"second rule's expires_at is too far ahead",
+			"- {name: f1, proxy: web, actions: [drop]}\n- {name: f2, proxy: web, expires_at: \"" +
+				time.Now().Add(200*time.Hour).UTC().Format(time.RFC3339) + "\", actions: [drop]}\n",
+			[]string{"no rule added", "rule f2 (#2): expires_at: more than 168h ahead"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runCLI(t, "rule", "add", "-f", write(strings.ReplaceAll(tc.name, " ", "-")+".yaml", tc.doc))

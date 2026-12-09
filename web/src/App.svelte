@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { app } from './lib/app.svelte';
   import type { ProxyView, Rule } from './lib/types';
+  import { fmtCountdown } from './lib/util';
   import ConfirmHost from './components/ConfirmHost.svelte';
   import Header from './components/Header.svelte';
   import LiveView from './components/LiveView.svelte';
@@ -87,7 +88,14 @@
   <div class="shell">
     <Header />
     {#if app.state.panic}
-      <div class="banner danger" role="status">Panic mode is on: every rule is bypassed and traffic passes through untouched.</div>
+      <div class="banner danger" role="status">
+        Panic mode is on: every rule is bypassed and traffic passes through untouched.
+        {#if app.state.panicExpiresAt}
+          <span data-testid="panic-countdown"
+            >Faults return in {fmtCountdown(Date.parse(app.state.panicExpiresAt) - app.serverNow)}.</span
+          >
+        {/if}
+      </div>
     {/if}
     {#if app.conn === 'reconnecting'}
       <div class="banner warn" role="status" data-testid="reconnecting">

@@ -177,6 +177,15 @@ func (m *model) sendPanic(on bool) tea.Cmd {
 	})
 }
 
+// sendPanicFor turns panic mode on until ttl has passed.
+func (m *model) sendPanicFor(ttl time.Duration) tea.Cmd {
+	c := m.c
+	return m.call(func(ctx context.Context) tea.Msg {
+		st, err := c.SetPanicFor(ctx, ttl)
+		return panicMsg{want: true, st: st, err: err}
+	})
+}
+
 func (m *model) fetchPresets() tea.Cmd {
 	c := m.c
 	return m.call(func(ctx context.Context) tea.Msg {
@@ -230,10 +239,14 @@ func (m *model) sendFilter(f client.Filter) tea.Cmd {
 	}
 }
 
-func (m *model) sendPutRule(name string, r client.Rule, data []byte) tea.Cmd {
+func (m *model) sendPutRule(name string, data []byte) tea.Cmd {
 	c := m.c
 	return m.call(func(ctx context.Context) tea.Msg {
-		out, err := c.PutRule(ctx, name, r)
+		// The edited document is sent as written, so that an
+		// "expires_at: null" the user typed reaches the server (a
+		// decoded rule cannot tell it from a missing key, which keeps
+		// the deadline).
+		out, err := c.PutRuleYAML(ctx, name, data)
 		return putRuleMsg{rule: name, data: data, r: out, err: err}
 	})
 }

@@ -2,8 +2,10 @@
 // the compiled rules.RuleSet (published atomically), the proxy.Manager that
 // runs the listeners and the events.Bus every decision is published on.
 //
-// Mutations (Apply, SetPanic, Reset, Start, Close) are serialized by one
-// mutex. Readers (RuleSet, Config, Status, Version, Seed, Panic) never wait
+// Mutations (Apply, SetPanic, Reset, Start, Close, rule expiry) are
+// serialized by one mutex. Rules with a deadline (expires_at, or a ttl
+// resolved into one) are deleted by a timer once it passes, through the
+// same commit path as Apply. Readers (RuleSet, Config, Status, Version, Seed, Panic) never wait
 // for a mutation: they read atomically published state. A failed Apply
 // leaves the previous state untouched.
 //
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
+	"github.com/zuhef/snag/internal/clock"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
@@ -56,6 +59,14 @@ type Options struct {
 	// PollInterval bounds how quickly an idle connection notices rule
 	// changes. Zero uses the l4 default (100ms).
 	PollInterval time.Duration
+	// Clock tells the time for rule deadlines and timed panic mode and
+	// runs the expiry timer. Nil uses clock.Real.
+	Clock clock.Clock
+	// OnCommit, when set, is called after every commit of a new
+	// configuration (New, Apply, Reset and rule expiry) with a deep copy of
+	// it. It runs with the engine's mutation lock held: it must not block
+	// and must not call the engine.
+	OnCommit func(cfg *rules.Config)
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
@@ -64,14 +75,32 @@ type ProxyStatus = proxy.Status
 // Engine is snag's runtime. Create it with New, start the listeners with
 // Start and release everything with Close.
 type Engine struct {
-	logger *slog.Logger
-	bus    *events.Bus
-	ownBus bool
-	mgr    *proxy.Manager
+	logger   *slog.Logger
+	bus      *events.Bus
+	ownBus   bool
+	mgr      *proxy.Manager
+	clock    clock.Clock
+	onCommit func(cfg *rules.Config)
 
 	mu      sync.Mutex // serializes mutations
 	started bool
 	closed  bool
+
+	// Expiry state, guarded by mu. mono holds the monotonic deadlines of
+	// rules whose deadline this process resolved from a ttl (at most one
+	// per rule). The one expiry timer is re-armed after every commit and
+	// panic change; timerGen invalidates callbacks of replaced timers.
+	mono     map[string]monoDeadline
+	timer    clock.Timer
+	timerGen uint64
+	// expiryPauseUntil is when rule expiry may run again after the timer
+	// committed an expiry (zero: no pause). Every re-arm honours it, so
+	// expiry commits stay at most ten a second whatever else wakes or
+	// re-arms the timer.
+	expiryPauseUntil time.Time
+	// panicDeadline is when timed panic mode ends (nil: none). Written
+	// under mu, read without it.
+	panicDeadline atomic.Pointer[time.Time]
 
 	cfg    atomic.Pointer[rules.Config] // committed config; never mutated
 	rs     atomic.Pointer[rules.RuleSet]
@@ -100,17 +129,34 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		}
 		c.Seed = s
 	}
-	rs, err := rules.Compile(c, 1)
-	if err != nil {
-		return nil, err
-	}
 	e := &Engine{
 		logger:    opts.Logger,
 		startErrs: map[string]string{},
+		clock:     opts.Clock,
+		onCommit:  opts.OnCommit,
 	}
 	if e.logger == nil {
 		e.logger = slog.New(slog.DiscardHandler)
 	}
+	if e.clock == nil {
+		e.clock = clock.Real
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	now := e.clock.Now()
+	dropped, mono, err := normalizeTTL(c, nil, now, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range dropped {
+		e.logger.Warn("rule expired before start; dropped", "rule", name)
+	}
+	rs, err := rules.Compile(c, 1)
+	if err != nil {
+		return nil, err
+	}
+	e.mono = mono
 	e.cfg.Store(c)
 	e.rs.Store(rs)
 	lc := c.Log
@@ -150,6 +196,12 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		return nil, err
 	}
 	e.mgr = mgr
+	e.mu.Lock()
+	if len(dropped) > 0 {
+		e.emitConfig("start: dropped expired rules "+strings.Join(dropped, ","), dropped)
+	}
+	e.afterCommitLocked(now)
+	e.mu.Unlock()
 	return e, nil
 }
 
@@ -217,6 +269,7 @@ func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
 		e.closed = true
+		e.stopTimerLocked()
 		e.mu.Unlock()
 		e.closeErr = e.mgr.Close()
 		if e.ownBus {
@@ -249,33 +302,42 @@ func (e *Engine) Panic() bool { return e.rs.Load().Panic() }
 
 // SetPanic turns panic mode on or off: while on, every rule is bypassed,
 // including the shaping of connections that are already open. It does not
-// change the version.
+// change the version. It clears any panic deadline: SetPanic(true) is
+// indefinite, also when timed panic mode was on.
 func (e *Engine) SetPanic(on bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return
 	}
-	e.rs.Store(e.rs.Load().WithPanic(on))
+	e.panicDeadline.Store(nil)
 	state := "off"
 	if on {
 		state = "on"
 	}
-	e.emitConfig("panic " + state)
+	e.setPanicLocked(on, "panic "+state)
+	e.rearmLocked(e.clock.Now(), 0)
 }
 
 // Reset disables every rule, recompiles them without carrying over any
-// trigger state, and resets the statistics. Proxies and panic mode are
-// kept. It returns the new version.
+// trigger state, and resets the statistics. Rules whose deadline has
+// passed are deleted; the others keep their deadline. Proxies, panic mode
+// and its deadline are kept. It returns the new version.
 func (e *Engine) Reset() (uint64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return 0, errors.New("engine: closed")
 	}
-	next := e.cfg.Load().DeepCopy()
+	now := e.clock.Now()
+	committed := e.cfg.Load()
+	next := committed.DeepCopy()
 	for i := range next.Rules {
 		next.Rules[i].Enabled = false
+	}
+	expired, mono, err := normalizeTTL(next, committed, now, e.mono)
+	if err != nil {
+		return 0, err
 	}
 	cur := e.rs.Load()
 	rs, err := rules.Compile(next, cur.Version()+1)
@@ -285,8 +347,11 @@ func (e *Engine) Reset() (uint64, error) {
 	rs = rs.WithPanic(cur.Panic())
 	e.cfg.Store(next)
 	e.rs.Store(rs)
+	e.mono = mono
 	e.bus.ResetStats()
-	e.emitConfig(fmt.Sprintf("reset v%d: %d rules disabled, statistics cleared", rs.Version(), len(next.Rules)))
+	detail := fmt.Sprintf("reset v%d: %d rules disabled, statistics cleared", rs.Version(), len(next.Rules))
+	e.emitConfig(withExpired(detail, expired), expired)
+	e.afterCommitLocked(now)
 	return rs.Version(), nil
 }
 
@@ -321,8 +386,19 @@ func (e *Engine) setStartErr(name string, err error) {
 	e.startErrs[name] = err.Error()
 }
 
-func (e *Engine) emitConfig(detail string) {
-	e.bus.Publish(events.Event{Kind: events.KindConfig, Detail: detail})
+// emitConfig publishes the config event of a commit or panic change.
+// Every expired rule adds an Applied entry {rule, "expire"} (the Bus keeps
+// the first events.MaxApplied); Rule and Action mirror the first.
+func (e *Engine) emitConfig(detail string, expired []string) {
+	ev := events.Event{Kind: events.KindConfig, Detail: detail}
+	if len(expired) > 0 {
+		ev.Applied = make([]events.Applied, len(expired))
+		for i, name := range expired {
+			ev.Applied[i] = events.Applied{Rule: name, Action: ActionExpire}
+		}
+		ev.Rule, ev.Action = expired[0], ActionExpire
+	}
+	e.bus.Publish(ev)
 }
 
 // Apply runs mut on a deep copy of the configuration, applies defaults,
@@ -332,7 +408,8 @@ func (e *Engine) emitConfig(detail string) {
 // a changed or removed one is stopped gracefully and a new or changed one
 // is started. A rules-only change never touches a listener.
 //
-// A seed set to 0 by mut keeps the current seed.
+// A seed set to 0 by mut keeps the current seed. Rule deadlines are
+// resolved and expired rules deleted as described on ApplyReport.
 //
 // If mut fails, the config is invalid, or a listener cannot be bound, the
 // previous config and rule set stay in place, proxies started by this
@@ -346,18 +423,55 @@ func (e *Engine) emitConfig(detail string) {
 // Proxy specs are compared deeply after defaults, an absent tls or pg
 // block counting as equal to an empty one.
 func (e *Engine) Apply(mut func(c *rules.Config) error) (uint64, error) {
+	res, err := e.ApplyReport(mut)
+	return res.Version, err
+}
+
+// ApplyResult is what a successful ApplyReport committed.
+type ApplyResult struct {
+	// Version is the new rule set version.
+	Version uint64
+	// Expired names the rules this commit deleted because their deadline
+	// had passed, in rule order.
+	Expired []string
+	// Config is a copy of the committed configuration, which the caller
+	// may keep and modify. Reading a rule from it (rather than from a
+	// later Config call) is not racing with other commits.
+	Config *rules.Config
+}
+
+// ApplyReport is Apply that also reports the rules the commit deleted
+// because their deadline had passed. Before compiling, every rule with a
+// ttl gets the deadline now+ttl (its ttl is dropped), a deadline written
+// by this mutation more than 168h ahead is a validation error, and every
+// rule whose deadline has passed is deleted.
+func (e *Engine) ApplyReport(mut func(c *rules.Config) error) (ApplyResult, error) {
 	if mut == nil {
-		return 0, errors.New("engine: nil mutation")
+		return ApplyResult{}, errors.New("engine: nil mutation")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
-		return 0, errors.New("engine: closed")
+		return ApplyResult{}, errors.New("engine: closed")
 	}
+	return e.applyLocked(mut, commitApply, e.clock.Now())
+}
+
+// Commit kinds of applyLocked.
+const (
+	commitApply  = "apply"
+	commitExpire = "expire"
+)
+
+// applyLocked is the commit path of Apply and rule expiry: mutate a copy,
+// apply defaults, validate, normalize deadlines, compile (carrying trigger
+// state and panic mode over), swap, reconcile proxies, emit the config
+// event and run the post-commit hook. The caller holds e.mu.
+func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now time.Time) (ApplyResult, error) {
 	cur := e.cfg.Load()
 	next := cur.DeepCopy()
 	if err := mut(next); err != nil {
-		return 0, err
+		return ApplyResult{}, err
 	}
 	// mut may keep a reference to its argument: publish a private copy.
 	next = next.DeepCopy()
@@ -365,28 +479,53 @@ func (e *Engine) Apply(mut func(c *rules.Config) error) (uint64, error) {
 	if next.Seed == 0 {
 		next.Seed = cur.Seed
 	}
+	if err := next.Validate(); err != nil {
+		return ApplyResult{}, err
+	}
+	expired, mono, err := normalizeTTL(next, cur, now, e.mono)
+	if err != nil {
+		return ApplyResult{}, err
+	}
 	prev := e.rs.Load()
 	rs, err := rules.Compile(next, prev.Version()+1, prev)
 	if err != nil {
-		return 0, err
+		return ApplyResult{}, err
 	}
 	commit := func() {
 		e.cfg.Store(next)
 		e.rs.Store(rs)
 		lc := next.Log
 		e.logCfg.Store(&lc)
+		e.mono = mono
 	}
 	var started, stopped []string
 	if e.started {
 		started, stopped, err = e.reconcile(cur, next, commit)
 		if err != nil {
-			return 0, err
+			return ApplyResult{}, err
 		}
 	} else {
 		commit()
 	}
-	e.emitConfig(applyDetail(rs.Version(), next, started, stopped))
-	return rs.Version(), nil
+	var detail string
+	if kind == commitExpire {
+		detail = fmt.Sprintf("expire v%d: deleted %s (ttl reached)", rs.Version(), strings.Join(expired, ","))
+		e.expiryPauseUntil = now.Add(minExpiryRearm)
+	} else {
+		detail = withExpired(applyDetail(rs.Version(), next, started, stopped), expired)
+	}
+	e.emitConfig(detail, expired)
+	e.afterCommitLocked(now)
+	return ApplyResult{Version: rs.Version(), Expired: expired, Config: next.DeepCopy()}, nil
+}
+
+// withExpired appends "; expired a,b" to a commit detail when rules
+// expired.
+func withExpired(detail string, expired []string) string {
+	if len(expired) == 0 {
+		return detail
+	}
+	return detail + "; expired " + strings.Join(expired, ",")
 }
 
 func applyDetail(version uint64, cfg *rules.Config, started, stopped []string) string {

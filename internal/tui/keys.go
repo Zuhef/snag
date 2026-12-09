@@ -17,7 +17,7 @@ type keyMap struct {
 	NextKnob, PrevKnob     key.Binding
 	Toggle                 key.Binding
 	Dec, Inc, Dec10, Inc10 key.Binding
-	Panic                  key.Binding
+	Panic, PanicFor        key.Binding
 	New, Delete, Edit      key.Binding
 	Export, Reset, Filter  key.Binding
 	LogBack, LogFwd        key.Binding
@@ -48,6 +48,7 @@ var defaultKeys = keyMap{
 	Dec10:      b([]string{"_", "<", "shift+-", "shift+_"}, "_/<", "slider ten steps down (shift)"),
 	Inc10:      b([]string{">", "shift+=", "shift++"}, ">", "slider ten steps up (shift)"),
 	Panic:      b([]string{"P"}, "P", "panic: bypass every rule (again to resume)"),
+	PanicFor:   b([]string{"T"}, "T", "panic for a while (asks how long; faults return when it ends)"),
 	New:        b([]string{"n"}, "n", "new rule from a preset"),
 	Delete:     b([]string{"d"}, "d", "delete the selected rule (asks y/n)"),
 	Edit:       b([]string{"e"}, "e", "edit the selected rule as YAML in $EDITOR"),
@@ -65,7 +66,7 @@ var defaultKeys = keyMap{
 // all lists the bindings in help order.
 func (k keyMap) all() []key.Binding {
 	return []key.Binding{k.Up, k.Down, k.Home, k.End, k.FocusLeft, k.FocusRight, k.Toggle,
-		k.Dec, k.Inc, k.Dec10, k.Inc10, k.NextKnob, k.PrevKnob, k.Panic, k.New, k.Delete, k.Edit,
+		k.Dec, k.Inc, k.Dec10, k.Inc10, k.NextKnob, k.PrevKnob, k.Panic, k.PanicFor, k.New, k.Delete, k.Edit,
 		k.Export, k.Reset, k.Filter, k.LogBack, k.LogFwd, k.Follow, k.Clear, k.Help, k.Quit}
 }
 

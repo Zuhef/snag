@@ -31,7 +31,7 @@ snag: bad.yaml: 5 problem(s)
 - [api](#api)
 - [log](#log)
 - [proxies](#proxies)
-- [rules](#rules)
+- [rules](#rules) ([expiry](#expiry))
 - [match](#match)
 - [trigger](#trigger)
 - [scope](#scope)
@@ -45,6 +45,10 @@ snag: bad.yaml: 5 problem(s)
   errors that name the field path, for example
   `rules[2].actions[0].abort.stauts: unknown field (known fields: status, body, ...)`.
 - Durations are strings in Go syntax: `500ms`, `30s`, `1m30s`.
+- Timestamps (`expires_at`) are RFC 3339 strings such as
+  `2026-12-10T09:00:00Z` or `2026-12-10T10:00:00+01:00`, quoted or not.
+  They are stored in UTC with millisecond precision and written back as
+  `"2026-12-10T09:00:00.000Z"`.
 - YAML tags are only accepted when they are core tags matching the field:
   `!!str` on strings, durations and keys, `!!int` or `!!float` on numbers,
   `!!bool` on booleans, `!!null` where a value may be omitted, `!!map` on
@@ -186,6 +190,8 @@ rules:
 | `trigger` | object | always | See [trigger](#trigger). |
 | `scope` | string | `rule` | See [scope](#scope). |
 | `actions` | list | required | 1 to 8 actions, applied in order. See [actions](#actions). |
+| `ttl` | duration | none | `10ms`..`168h`. The rule is deleted this long after the config is applied. Not stored: it becomes `expires_at`. See [Expiry](#expiry). |
+| `expires_at` | timestamp | none | When the server deletes the rule. When written, at most 168h ahead. See [Expiry](#expiry). |
 
 Phases. Every action runs in one phase: `conn` (once per client connection:
 the connection-level actions), `request` (once per HTTP request or gRPC
@@ -212,6 +218,59 @@ rule as long as its name, trigger, scope and the global seed are unchanged.
 For example, moving the `delay.ms` slider does not restart "every 4th"
 counting. `snag reset` (`POST /v1/reset`) disables every rule and starts
 all counters from zero.
+
+### Expiry
+
+A rule with a `ttl` or an `expires_at` is deleted by the server when its
+deadline passes, so a fault added for one test cannot outlive it.
+
+```yaml
+rules:
+  - name: flaky-checkout
+    proxy: web
+    ttl: 10m          # deleted ten minutes after this config is applied
+    actions:
+      - abort: { status: 503 }
+```
+
+- `ttl` is resolved when the config is applied (at start, on import, or
+  when the rule is added or changed through the API): the rule gets
+  `expires_at` = now + `ttl`, rounded up to the millisecond, and the `ttl`
+  itself is dropped. `snag export`, `GET /v1/config` and every rule the API
+  returns show `expires_at` only.
+- When a rule has both, `ttl` wins and replaces `expires_at`.
+- A deadline written by a change (a `ttl`, or an `expires_at` that is new or
+  differs from the running rule's) may be at most 168h ahead. A deadline
+  already on a running rule is not checked again. `snag validate` warns on
+  stderr about an `expires_at` more than 168h ahead.
+- At the deadline the rule is deleted like `snag rule rm` would: the rule
+  set version goes up by one and one `config` event records it, with the
+  detail `expire vN: deleted NAME (ttl reached)` and an applied entry
+  `{rule: NAME, action: expire}` per deleted rule. Disabled rules expire
+  too, and panic mode does not pause expiry. Rules whose deadlines are less
+  than 100 ms apart may be deleted together, in one change.
+- Replacing a rule (`PUT /v1/rules/NAME`, the dashboard and TUI editors)
+  without `ttl` and without `expires_at` keeps its deadline. To make a rule
+  permanent again, write `expires_at: null` (`snag rule set NAME
+  expires_at=null`). To give it a new deadline, write a `ttl` or an
+  `expires_at` (`snag rule set NAME ttl=10m`).
+- An exported config is a snapshot. Rules whose deadline has passed when it
+  is applied again are dropped: `snag import` and `PUT /v1/config` list them
+  as `expired`, `snag up` logs `rule expired before start; dropped` for each
+  one, and `snag validate` warns about them on stderr.
+- Deadlines are wall-clock times, so setting the system clock forward can
+  end any rule early. Setting it back delays rules whose deadline was
+  written as `expires_at` (through the API, `snag rule set
+  expires_at=...`, `snag import` or the file `snag up` started with). A
+  rule that this server gave a deadline from a `ttl` also counts down on
+  the monotonic clock and is deleted at whichever comes first, so setting
+  the clock back does not keep it alive longer. After a restart only the
+  wall-clock `expires_at` counts.
+- Like the [`window`](#trigger) trigger, expiry depends on time rather than
+  on the traffic. With the same seed, the same traffic gets the same
+  decisions as long as it is sent before or after a deadline, but the
+  request that happens to arrive right at a deadline may or may not see the
+  rule.
 
 ## match
 
@@ -266,6 +325,11 @@ At most one kind may be set. No trigger means `always`.
 | `after_n: N` | int `0..2^53` | on event N+1 and every one after it |
 | `header: NAME` | header name | only on requests that carry the header (http and grpc; request phase) |
 | `window: { on: D, off: D }` | durations | during the first `on` of every `on + off` period, measured from when the rule was created. `on` is `> 0` and at most `24h`; `off` is `0..24h` (`0` = always on). |
+
+Decisions are deterministic for a given seed and arrival order.
+Wall-clock features are outside this promise, like the `window` trigger:
+rule `ttl`/`expires_at` and panic `ttl` (which requests see a rule before
+it expires, or before timed panic mode ends).
 
 Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
 that pass the rule's proxy, protocol, phase and match checks, in the
@@ -540,6 +604,9 @@ sent at a statement boundary with severity FATAL and close the connection:
 | `max_conns` | 0..1,000,000 |
 | `abort.body` | 1 MiB |
 | `abort.message`, `pg_error.message` | 4096 bytes |
+| `ttl` | 10ms..168h |
+| `expires_at` | when written by a change: at most 168h ahead; years 2000..9999 |
+| Timed panic mode (`snag panic on --ttl`) | 10ms..24h |
 | `retry_after_s` | 0..86,400 |
 | Header values in actions | 8192 bytes |
 | Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |

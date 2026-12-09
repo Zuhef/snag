@@ -5,7 +5,7 @@
   import type { ParamDef } from '../lib/schema';
   import { actionDef, actionKind, actionSummary, TRIGGER_KNOBS, triggerKind, triggerSummary } from '../lib/schema';
   import type { Action, FieldError, Match, Rule } from '../lib/types';
-  import { clone, errorsUnder, ownValue, printable } from '../lib/util';
+  import { clone, errorsUnder, fmtCountdown, ownValue, printable } from '../lib/util';
   import Knob from './Knob.svelte';
 
   interface Props {
@@ -175,6 +175,9 @@
   }
 
   const errForTrigger = $derived(errorsUnder(saveErrors, 'trigger'));
+  // Counted against the server's clock; the rule itself disappears with
+  // the state frame that follows its deletion.
+  const expiresIn = $derived(rule.expires_at ? fmtCountdown(Date.parse(rule.expires_at) - app.serverNow) : '');
   const matchText = $derived(matchSummary(draft.match));
 </script>
 
@@ -198,6 +201,9 @@
     <span class="badge">{triggerSummary(draft.trigger)}</span>
     {#if draft.scope && draft.scope !== 'rule'}
       <span class="badge">scope {draft.scope}</span>
+    {/if}
+    {#if expiresIn}
+      <span class="badge warn" data-testid="expires" title={`Deleted by the server at ${printable(rule.expires_at)}`}>expires in {expiresIn}</span>
     {/if}
     <span class="grow"></span>
     <span class="save {saveState}" role="status" aria-live="polite">

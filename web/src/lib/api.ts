@@ -176,6 +176,8 @@ export function parseState(text: string): State {
     seed,
     seedExact: exact,
     panic: raw.panic === true,
+    now: typeof raw.now === 'string' ? raw.now : '',
+    panicExpiresAt: typeof raw.panic_expires_at === 'string' ? raw.panic_expires_at : '',
     proxies: Array.isArray(raw.proxies) ? (raw.proxies as ProxyView[]) : [],
     rules: Array.isArray(raw.rules) ? (raw.rules as Rule[]) : [],
   };
@@ -203,11 +205,13 @@ export const api = {
   deleteRule: (name: string) => request<null>('DELETE', `/v1/rules/${enc(name)}`),
   setRuleEnabled: (name: string, on: boolean) =>
     request<Rule>('POST', `/v1/rules/${enc(name)}/${on ? 'enable' : 'disable'}`),
-  setPanic: (on: boolean) => request<{ panic: boolean; version: number }>('POST', '/v1/panic', { json: { on } }),
+  /** Sets panic mode; a ttl (Go duration, on only) turns it off again after that long. */
+  setPanic: (on: boolean, ttl?: string) =>
+    request<{ panic: boolean; version: number; expires_at?: string }>('POST', '/v1/panic', { json: ttl ? { on, ttl } : { on } }),
   reset: () => request<{ version: number }>('POST', '/v1/reset'),
   exportYAML: () => requestText('GET', '/v1/config', { accept: 'application/yaml' }),
   importConfig: (body: string, contentType: string) =>
-    request<{ version: number }>('PUT', '/v1/config', { body, contentType }),
+    request<{ version: number; expired?: string[] }>('PUT', '/v1/config', { body, contentType }),
   validate: (body: string, contentType: string, signal?: AbortSignal) => {
     const opts: RequestOptions = { body, contentType };
     if (signal) opts.signal = signal;

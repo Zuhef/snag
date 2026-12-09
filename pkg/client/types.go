@@ -2,6 +2,7 @@ package client
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/presets"
@@ -37,6 +38,10 @@ type (
 	Window = rules.Window
 	// Duration is a time.Duration that encodes as a string such as "30s".
 	Duration = rules.Duration
+	// Timestamp is a point in time that encodes as an RFC 3339 UTC string
+	// with millisecond precision, such as "2026-12-09T17:30:00.000Z". It
+	// is the type of Rule.ExpiresAt; Time returns its time.Time.
+	Timestamp = rules.Timestamp
 	// Action is a single-key union: exactly one field is non-nil.
 	Action = rules.Action
 	// ActionKind names an action (the single key of an action object), as
@@ -237,18 +242,39 @@ type State struct {
 	Seed uint64 `json:"seed"`
 	// Panic reports whether panic mode bypasses every rule.
 	Panic bool `json:"panic"`
+	// Now is the server's time when it answered. Compute countdowns to a
+	// rule's ExpiresAt or to PanicExpiresAt from it (with the offset to
+	// the local clock), never from the local clock alone.
+	Now time.Time `json:"now"`
+	// PanicExpiresAt is when timed panic mode ends; nil when panic mode is
+	// off or indefinite.
+	PanicExpiresAt *time.Time `json:"panic_expires_at,omitempty"`
 	// Proxies lists every proxy with its status.
 	Proxies []ProxyView `json:"proxies"`
 	// Rules lists every rule in evaluation order.
 	Rules []Rule `json:"rules"`
 }
 
-// PanicState is the result of SetPanic.
+// PanicState is the result of SetPanic and SetPanicFor.
 type PanicState struct {
 	// Panic is the panic mode now in effect.
 	Panic bool `json:"panic"`
 	// Version is the rule set version after the change.
 	Version uint64 `json:"version"`
+	// ExpiresAt is when timed panic mode ends (SetPanicFor); nil when
+	// panic mode is off or indefinite.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// ConfigResult is the result of PutConfigResult, PutConfigYAMLResult and
+// PutConfigJSONResult.
+type ConfigResult struct {
+	// Version is the rule set version after the change.
+	Version uint64 `json:"version"`
+	// Expired names the rules of the new configuration that were deleted
+	// at once because their expires_at had already passed (a stale
+	// export, for example).
+	Expired []string `json:"expired,omitempty"`
 }
 
 // Validation kinds reported by Validate.

@@ -30,6 +30,9 @@ type apiError struct {
 	status int
 	msg    string
 	field  string
+	// own makes a 422 report msg as its top-level "error" instead of
+	// "validation failed" (the errors list is the same).
+	own bool
 }
 
 func (e *apiError) Error() string { return e.msg }
@@ -72,7 +75,12 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error, pre
 	var ae *apiError
 	if errors.As(err, &ae) {
 		if ae.status == http.StatusUnprocessableEntity {
-			writeValidation(w, []rules.FieldError{{Field: ae.field, Message: ae.msg}})
+			errs := []rules.FieldError{{Field: ae.field, Message: ae.msg}}
+			if ae.own {
+				writeJSON(w, ae.status, ErrorBody{Error: ae.msg, Field: ae.field, Errors: errs})
+				return
+			}
+			writeValidation(w, errs)
 			return
 		}
 		writeError(w, ae.status, ae.field, ae.msg)
