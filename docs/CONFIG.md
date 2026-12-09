@@ -73,7 +73,9 @@ snag: bad.yaml: 5 problem(s)
   1048576 bytes)`.
 - `snag export` and `GET /v1/config` write the config back with defaults
   filled in (`version`, `seed`, `api.listen`, `log.max_body_bytes`, `scope`,
-  `enabled`, `pg.client_tls`). The output loads again unchanged.
+  `enabled`, `pg.client_tls`, and `retry_after.statuses`, `source` and
+  `max_keys` when the `retry_after` block is present). The output loads
+  again unchanged.
 
 ## Top level
 
@@ -84,6 +86,7 @@ api: { listen: 127.0.0.1:8475 }
 log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, file: "" }
 proxies: []     # see proxies below
 rules: []       # see rules below
+retry_after: {} # optional; see retry_after below (checks clients honour Retry-After)
 expect: {}      # optional; see expect below (only snag run evaluates it)
 ```
 
@@ -95,6 +98,7 @@ expect: {}      # optional; see expect below (only snag run evaluates it)
 | `log` | object | | See [log](#log). |
 | `proxies` | list | `[]` | At most 256. |
 | `rules` | list | `[]` | At most 1024. Evaluated in list order. |
+| `retry_after` | object | absent | Checks that clients wait as long as `Retry-After` asks. See [retry_after](#retry_after). |
 | `expect` | object | absent | What `snag run` checks when its command exits. See [expect](#expect). |
 
 How the seed is used: every rule has its own random generator seeded with
@@ -332,7 +336,9 @@ At most one kind may be set. No trigger means `always`.
 Decisions are deterministic for a given seed and arrival order.
 Wall-clock features are outside this promise, like the `window` trigger:
 rule `ttl`/`expires_at` and panic `ttl` (which requests see a rule before
-it expires, or before timed panic mode ends).
+it expires, or before timed panic mode ends); the Retry-After checker
+(whether a retry is early depends on timing, and with `refault` an early
+retry skips rule evaluation, so later counters and random draws shift).
 
 Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
 that pass the rule's proxy, protocol, phase and match checks, in the
@@ -591,6 +597,122 @@ sent at a statement boundary with severity FATAL and close the connection:
 | `idle_in_transaction_session_timeout` | 25P03 | session | FATAL |
 | `connection_failure` | 08006 | session | FATAL |
 
+## retry_after
+
+Checks that HTTP clients wait as long as a `Retry-After` header asks
+before they try again. When a response the client receives has one of the
+`statuses` and a valid `Retry-After`, snag arms a deadline for the route.
+The next request on that route is checked against it: before the deadline
+it is an early retry (a violation), at or after it the client honoured the
+wait. The block's presence turns the checker on; remove it to turn it off.
+The block must be a mapping: `retry_after: {}` turns the checker on with
+every default. An empty value (`retry_after:` with nothing after it,
+`null` or `~`) counts as absent and leaves the checker off.
+
+```yaml
+retry_after:
+  proxies: []               # http proxy names; empty = every http proxy of the config
+  statuses: [429, 503]      # responses that arm a deadline (add 403 for GitHub's secondary rate limit)
+  source: any               # any | injected
+  key_headers: []           # up to 4 request header names that are part of the route key
+  key_client: false         # true: the client IP is part of the route key
+  tolerance_ms: 0           # a retry before (deadline - tolerance) is early
+  max_keys: 4096            # routes tracked at once, least recently used forgotten first
+  refault: false            # answer an early retry again with the armed status (needs source: injected)
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `proxies` | list | every `http` proxy | Names of `http` proxies of the config, unique. gRPC, Postgres and TCP proxies have no `Retry-After`. A proxy named here cannot be deleted or renamed while the block names it (`DELETE /v1/proxies/{name}` answers 422 with field `retry_after.proxies[i]`). |
+| `statuses` | list of int | `[429, 503]` | 1..16 distinct codes, each `300..599`, kept in the order written. |
+| `source` | string | `any` | `any`: every response the client receives can arm, the upstream's included. `injected`: only responses snag made up (`abort`, `rate_limit`). |
+| `key_headers` | list | `[]` | At most 4 distinct request header names (case-insensitive), at most 64 bytes each. A missing header is a value of its own. `Host` is the host the client sent (with its port), so it tells virtual hosts apart. |
+| `key_client` | bool | `false` | The client IP (without port) is part of the key. Useful for proxies with `allow_remote: true`. |
+| `tolerance_ms` | int | `0` | `0..60000`. A retry counts as early only when it arrives more than this before the deadline. |
+| `max_keys` | int | `4096` | `1..16384`. |
+| `refault` | bool | `false` | `true` needs `source: injected` (`retry_after.refault: requires source: injected`), so a misbehaving upstream can never make snag inject faults. |
+
+`GET /v1/config` shows the defaults filled in; `GET`→`PUT`→`GET` returns
+the same document. Changing the block never restarts a listener.
+
+**The route key.** Local clients all come from 127.0.0.1, so a client is
+not told apart by its address. The key is the proxy, the HTTP method and
+the URL path (without the query, first 2048 bytes), plus the values of
+`key_headers` and, with `key_client`, the client IP. Header values are
+hashed with a per-process random key and only the hash is kept: they never
+appear in events, logs, reports or statistics. Two clients that share a
+key share a deadline, so concurrent clients on one route can produce false
+violations (client A is told to wait, client B's first request on the route
+counts as A's early retry). Give such clients a distinguishing header in
+`key_headers` (an API key or a client ID, say), or set `key_client` when
+they come from different addresses.
+
+**What arms a deadline.** The final response the client receives, after
+`set_headers` and `remove_headers`, with a status in `statuses` and
+exactly one `Retry-After` field (a response with several is ignored).
+Spaces and tabs around the value are trimmed. Both value forms work:
+
+- delta-seconds (`Retry-After: 2`): the deadline is now plus that many
+  seconds. `0` arms a deadline of now. More than 10 digits or more than
+  86400 seconds count as one day.
+- an HTTP date (`Retry-After: Wed, 09 Dec 2026 10:00:00 GMT`): a date in
+  the past is ignored; more than a day ahead counts as one day.
+
+Anything else (a comma-joined list or `1.5`, say) is ignored, and the
+request's event gets the note
+`retry-after: unparseable value ignored` (the value itself is not shown).
+`abort` and `rate_limit` responses arm with both sources, upstream
+responses only with `source: any`. A response that never reaches the
+client (`drop`, or a client gone before the headers) does not arm. A
+retry answered with another armed status arms again.
+
+**What a check records.** Every request on a covered proxy is checked,
+whether or not a rule matches it. An early retry sets
+`retry_after: {violation, early_ms, armed_req_id}` on its event and the
+deadline stays, so every early retry counts. A retry at or after
+`deadline - tolerance_ms` sets `{honored, waited_ms, armed_req_id}` and
+the deadline is forgotten. The arming request's own event carries
+`retry_after.armed_ms`. A violation alone does not make an event a
+`fault`. Per-proxy totals are in `GET /v1/stats` (`retry_after`) and
+`/metrics` (`snag_retry_after_*_total`), and the `snag run` check
+`max_retry_after_violations` turns them into a verdict (see
+[expect](#expect)).
+
+**Refault.** With `refault: true`, an early retry is answered at once with
+the status that armed the deadline, the status text as the body
+(`Too Many Requests` for 429), `X-Snag-Simulated: true` and `Retry-After` set to the
+remaining seconds (rounded up, at least 1). No rule is evaluated and the
+upstream sees nothing. The event is a `fault` with
+`{rule: "_retry_after", action: "retry_after_refault"}`, the note
+`retry_after refault 429 (1.2s early)` (in milliseconds below one second,
+`(14ms early)`) and `retry_after.refaulted: true`.
+A refault does not move the deadline. Refaults happen only:
+
+- while the rule whose `abort` or `rate_limit` armed the deadline still
+  exists, unchanged and enabled: deleting it, disabling it, changing it in
+  any way or its `ttl` running out ends the refaults (early retries are
+  still counted);
+- within 300 seconds of the arming response, however long the wait was;
+- outside panic mode. Panic mode stops refaults but keeps counting and
+  arming.
+
+Refaults count in the proxy's `faults_by_action` (`retry_after_refault`)
+and under the rule name `_retry_after` in `GET /v1/stats`. `snag run`
+reports leave `_retry_after` out of their rule lists and JUnit, and
+`fail_unfired` never checks it.
+
+**Bounds.** At most `max_keys` routes are tracked (about 100 bytes each,
+1.6 MiB at 16384), the least recently used is forgotten first. A deadline
+more than an hour in the past is dropped the next time its route is seen.
+The table survives config changes that keep the block with the same
+`key_headers` and `key_client`, a lower `max_keys` trims it on the next
+arm, and `snag reset` empties it.
+
+**Determinism.** Whether a retry is early depends on timing, so the
+checker is outside the seed's promise of identical decisions (see
+[trigger](#trigger)). With `refault`, an early retry skips rule
+evaluation, so counters and random draws of later requests shift.
+
 ## expect
 
 The `expect` block says what a CI run must have seen. Only `snag run`
@@ -619,6 +741,7 @@ expect:
       max_fault_rate: 0.10     # http, grpc and pg; >= min_fault_rate
       max_latency:             # http and grpc
         - {quantile: 0.99, max_ms: 1000}
+      max_retry_after_violations: 0  # http; the proxy must be covered by retry_after
 ```
 
 | Field | Type | Default | Notes |
@@ -634,6 +757,7 @@ expect:
 | `proxies[].min_samples` | int | | `1..1,000,000,000`, overrides `min_samples`. |
 | `proxies[].max_error_rate` | float | | `0..1`. Share of requests that failed because of the upstream (see below). |
 | `proxies[].min_fault_rate`, `max_fault_rate` | float | | `0..1`, `max_fault_rate >= min_fault_rate`. Share of requests that got a fault. |
+| `proxies[].max_retry_after_violations` | int | | `0..2^53`. At most this many early retries (see [retry_after](#retry_after)). The proxy must be `http` and covered by the `retry_after` block of the file. |
 | `proxies[].max_latency` | list | | At most 4 entries `{quantile, max_ms}`: `quantile` `0.5..0.999` with at most 3 decimals, `max_ms` one of `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000`. Quantiles are unique per proxy. |
 
 Optional numbers keep an explicit `0` (`min_fired: 0` round-trips); no
@@ -657,6 +781,7 @@ during the run does not clear.
 | `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg` or `tcp`; proxy statistics overflowed |
 | `fault_rate` (`min_fault_rate`, `max_fault_rate`) | requests that got a fault / requests | inside / outside | requests `< min_samples`; the proxy is `tcp`; proxy statistics overflowed |
 | `latency` (`max_latency`) | latency histogram (below) | see below | observations `< min_samples`; the proxy is `pg` or `tcp`; the protocol is unknown (the proxy is in neither the start nor the final config); proxy statistics overflowed |
+| `retry_after_violations` (`max_retry_after_violations`) | early retries (`retry_after.violations`) | `<=` / `>` (an exact count: FAIL needs no `min_samples`) | not FAIL and no retry was ever checked (no honoured retry and no violation); the proxy is not `http`; proxy statistics overflowed |
 
 "Proxy statistics overflowed" means more than 4096 proxy names had
 traffic during the run, so the proxy's traffic was counted under `_other`
@@ -689,7 +814,13 @@ the fault rates need `http`, `grpc` or `pg`. For proxies of the file,
 an error, for example `expect.proxies[0].max_latency: only http and grpc
 proxies have this check (proxy "db" is pg)`. Proxies the command adds
 are only known at the end; there such a check is INCONCLUSIVE (`not
-measured for tcp proxies`), never FAIL.
+measured for tcp proxies`), never FAIL. `max_retry_after_violations` on a
+proxy of the file is an error unless the proxy is `http` and covered by
+`retry_after` (`proxy "api" is not covered by retry_after`).
+
+Retry-After violations are counted per route key, so concurrent clients
+that share a key can produce false violations; see
+[retry_after](#retry_after) for `key_headers` and `key_client`.
 
 A rule counts as fired whenever any of its actions took effect, also when
 only a `set_headers` or `remove_headers` action applied. For example, a
@@ -717,6 +848,10 @@ particular action: `{name: mutate-orders, action: json_mutate, min_fired: 1}`.
 | `expires_at` | when written by a change: at most 168h ahead; years 2000..9999 |
 | Timed panic mode (`snag panic on --ttl`) | 10ms..24h |
 | `retry_after_s` | 0..86,400 |
+| `retry_after.max_keys` | 1..16,384 (default 4096) |
+| `retry_after.statuses`, `key_headers` | 16 and 4 entries |
+| `retry_after.tolerance_ms` | 0..60,000 |
+| `Retry-After` value armed | one value, at most one day; refault window 300s |
 | `expect.rules` | 256 entries |
 | `expect.proxies` | 64 entries, 4 `max_latency` entries each |
 | `expect` counts (`min_fired`, `max_fired`, `min_requests`) | 0..2^53 |

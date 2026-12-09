@@ -82,6 +82,21 @@ type reqState struct {
 	// for the Before capture only; failures there are not upstream errors
 	// the client saw.
 	readingAhead bool
+
+	// Retry-After checker state; ra is nil when the proxy is not covered.
+	ra    *rules.RetryTracker
+	raKey uint64
+	// raInfo is the terminal event's retry_after field (nil: none).
+	raInfo *events.RetryAfterInfo
+	// raArmedMS is the wait the response sent to the client armed, in
+	// milliseconds (0: it armed nothing).
+	raArmedMS int64
+	// raNote is a Detail note about the response's Retry-After.
+	raNote string
+	// refaulting: the request is answered by a refault, which never arms.
+	refaulting bool
+	// abortRule is the rule whose abort or rate_limit answers the request.
+	abortRule string
 }
 
 type stateKey struct{}
@@ -154,6 +169,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if tr := st.rs.RetryAfter(h.env.Spec.Name); tr != nil && h.checkRetry(st, tr, w, r) {
+		return
+	}
+
 	facts := rules.Facts{
 		Proxy:    h.env.Spec.Name,
 		Protocol: rules.ProtocolHTTP,
@@ -191,6 +210,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.effective = true
 			s.note = "abort " + strconv.Itoa(a.Status)
+			st.abortRule = s.rule
 			h.writeAbort(st, w, a.Status, a.Body, a.ContentType, a.Headers, a.RetryAfterS)
 			return
 		case rules.KindRateLimit:
@@ -205,6 +225,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if body != "" {
 				body += "\n"
 			}
+			st.abortRule = s.rule
 			h.writeAbort(st, w, status, body, "", nil, a.RetryAfterS)
 			return
 		case rules.KindDrop:
@@ -355,6 +376,9 @@ func (h *handler) writeAbort(st *reqState, w http.ResponseWriter, status int, bo
 	}
 	if !noBody {
 		hdr.Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	if !st.refaulting {
+		st.noteRetryAfter(hdr.Values("Retry-After"), status, true, st.abortRule)
 	}
 	if status < 200 {
 		writeRawAbort(w, status, hdr)
@@ -558,6 +582,13 @@ func (h *handler) emitTerminal(st *reqState) {
 		ev.Kind = events.KindFault
 		ev.Rule = ev.Applied[0].Rule
 		ev.Action = ev.Applied[0].Action
+	}
+	if st.raArmedMS > 0 {
+		st.retryInfo().ArmedMS = st.raArmedMS
+	}
+	ev.RetryAfter = st.raInfo
+	if st.raNote != "" {
+		notes = append(notes, st.raNote)
 	}
 	switch {
 	case st.clientGone:

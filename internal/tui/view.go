@@ -650,6 +650,20 @@ func eventLine(e *client.Event) string {
 	if e.Bytes > 0 {
 		fmt.Fprintf(&b, "  %dB", e.Bytes)
 	}
+	if ra := e.RetryAfter; ra != nil {
+		switch {
+		case ra.Violation:
+			fmt.Fprintf(&b, "  early retry %s (armed by #%d)", fmtMS(float64(ra.EarlyMS)), ra.ArmedReqID)
+			if ra.Refaulted {
+				b.WriteString(", refaulted")
+			}
+		case ra.Honored:
+			b.WriteString("  retry ok after " + fmtMS(float64(ra.WaitedMS)))
+		}
+		if ra.ArmedMS > 0 {
+			b.WriteString("  retry-after " + fmtMS(float64(ra.ArmedMS)))
+		}
+	}
 	if e.Detail != "" {
 		b.WriteString("  " + clean(e.Detail))
 	}

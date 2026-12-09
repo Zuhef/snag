@@ -15,7 +15,8 @@ func NormalizeListen(addr string) string {
 // ApplyDefaults fills defaults in place: version 1, api.listen
 // DefaultAPIListen, log.max_body_bytes DefaultMaxBodyBytes, bare ":port"
 // listen addresses normalized to loopback, pg.client_tls "deny" for pg
-// proxies, scope "rule", and non-nil Proxies/Rules slices. It is idempotent
+// proxies, scope "rule", non-nil Proxies/Rules slices and the retry_after
+// defaults (see RetryAfterConfig.ApplyDefaults). It is idempotent
 // and does not touch Enabled (which only defaults to true on decode).
 // Validate still rejects listen addresses without a host, so callers that
 // skip ApplyDefaults fail closed.
@@ -45,6 +46,7 @@ func (c *Config) ApplyDefaults() {
 	for i := range c.Rules {
 		c.Rules[i].ApplyDefaults()
 	}
+	c.RetryAfter.ApplyDefaults()
 }
 
 // ApplyDefaults normalizes the listen address and sets pg.client_tls to

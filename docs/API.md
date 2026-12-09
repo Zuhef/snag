@@ -173,7 +173,7 @@ whole configs they are absolute (`rules[2].actions[0].abort.status`):
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
 | PUT | `/v1/proxies/{name}` | ProxySpec (JSON or YAML; `name` empty or equal) | ProxyView |
-| DELETE | `/v1/proxies/{name}` | | 204; 422 if rules still reference it |
+| DELETE | `/v1/proxies/{name}` | | 204; 422 if rules or `retry_after.proxies` still reference it |
 | GET | `/v1/rules` | | `[Rule]` in evaluation order |
 | POST | `/v1/rules` | Rule (JSON or YAML) | 201 Rule (appended); 409 if the name exists |
 | GET | `/v1/rules/{name}` | | Rule |
@@ -446,6 +446,7 @@ same event object:
 | `dur_ms` | Duration as seen by snag (request end to end, connection lifetime; for Postgres statements only the injected delay). |
 | `bytes` | Response body bytes (HTTP), response message bytes (gRPC), bytes relayed in both directions (`conn_close`). |
 | `upstream_error` | `true` on the terminal event of an HTTP request or gRPC call whose upstream could not be reached, failed in the middle of the response or answered with a malformed response (absent otherwise). It can be set on `pass` and `fault` events alike. An `abort` action, a refused `host` override, a body over the mutation cap and a request body the client sent malformed or short do not set it. |
+| `retry_after` | Retry-After checker result on the terminal event of an HTTP request on a proxy covered by the [`retry_after`](CONFIG.md#retry_after) block (absent otherwise): `armed_ms` (the wait this request's own response asked for, at least 1), `violation` with `early_ms` (the retry came this long before the deadline minus the tolerance), `honored` with `waited_ms` (time since the arming response), `armed_req_id` (the request whose response armed the deadline) and `refaulted` (snag answered the early retry again). A violation alone does not make the event a `fault`; a refault does, with `{"rule": "_retry_after", "action": "retry_after_refault"}`. Header values used in the route key never appear. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
 A `config` event records every change of the configuration or panic mode.
@@ -521,8 +522,11 @@ totals across resets for its report and its expectations. Per proxy: `requests`,
 always present), `conns_opened`, `conns_closed`, `conns_active`, `bytes`,
 `faults_by_action`, `latency` (`bounds_ms` 1, 5, 10, 25, 50, 100, 250, 500,
 1000, 2500, 5000, 10000; cumulative `counts` with a final +Inf entry;
-`sum_ms`; `count`) and `rates` (`requests`, `faults`, `errors` per second:
-counts of the last 60 seconds divided by 60). Per rule: `fired`,
+`sum_ms`; `count`), `rates` (`requests`, `faults`, `errors` per second:
+counts of the last 60 seconds divided by 60) and `retry_after`
+(`armed`, `honored`, `violations`, `refaulted`; absent while all four are
+0). Refaults also count in `faults_by_action` as `retry_after_refault` and
+under the rule `_retry_after`. Per rule: `fired`,
 `by_action` and `last_fired`. Each map holds at most 4096 keys; later keys
 are counted under `_other`.
 
@@ -534,7 +538,10 @@ names prefixed `snag_`: `snag_events_total`, `snag_sink_dropped_total`,
 `snag_connections_opened_total`, `snag_connections_closed_total`,
 `snag_connections_active`, `snag_bytes_total`,
 `snag_faults_by_action_total`, the histogram `snag_request_duration_ms`,
-`snag_rule_fired_total` and `snag_rule_last_fired_timestamp_seconds`.
+`snag_rule_fired_total`, `snag_rule_last_fired_timestamp_seconds`, and
+per proxy `snag_retry_after_armed_total`,
+`snag_retry_after_honored_total`, `snag_retry_after_violations_total` and
+`snag_retry_after_refaults_total`.
 After them come the standard process gauges: `go_goroutines`,
 `go_memstats_heap_inuse_bytes`, `process_start_time_seconds` and, on Linux
 only, `process_open_fds` and `process_resident_memory_bytes`. They are

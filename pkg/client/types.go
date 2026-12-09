@@ -51,6 +51,9 @@ type (
 	// LatencyExpect bounds a latency quantile of a proxy (MaxMS is one of
 	// the latency histogram bounds).
 	LatencyExpect = rules.LatencyExpect
+	// RetryAfterConfig is the config's retry_after block: the Retry-After
+	// compliance checker of http proxies.
+	RetryAfterConfig = rules.RetryAfterConfig
 	// Timestamp is a point in time that encodes as an RFC 3339 UTC string
 	// with millisecond precision, such as "2026-12-09T17:30:00.000Z". It
 	// is the type of Rule.ExpiresAt; Time returns its time.Time.
@@ -188,6 +191,12 @@ type (
 	Histogram = events.Histogram
 	// Rates are per-second averages over the last minute.
 	Rates = events.Rates
+	// RetryAfterInfo is what the Retry-After checker recorded for a
+	// request (Event.RetryAfter).
+	RetryAfterInfo = events.RetryAfterInfo
+	// RetryAfterStats counts the Retry-After checker's outcomes of a
+	// proxy (ProxyStats.RetryAfter).
+	RetryAfterStats = events.RetryAfterStats
 )
 
 // Event kinds.

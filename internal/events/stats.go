@@ -77,6 +77,45 @@ type ProxyStats struct {
 	FaultsByAction     map[string]uint64 `json:"faults_by_action"`
 	Latency            Histogram         `json:"latency"`
 	Rates              Rates             `json:"rates"`
+	// RetryAfter counts what the Retry-After checker saw (HTTP proxies
+	// covered by retry_after; omitted while all zero).
+	RetryAfter RetryAfterStats `json:"retry_after,omitzero"`
+}
+
+// RetryAfterStats counts terminal events by their RetryAfter field:
+// responses that armed a deadline, retries that honoured one, early
+// retries (violations) and early retries answered again (refaulted, also
+// counted as violations).
+type RetryAfterStats struct {
+	Armed      uint64 `json:"armed"`
+	Honored    uint64 `json:"honored"`
+	Violations uint64 `json:"violations"`
+	Refaulted  uint64 `json:"refaulted"`
+}
+
+func (r *RetryAfterStats) observe(i *RetryAfterInfo) {
+	if i == nil {
+		return
+	}
+	if i.ArmedMS > 0 {
+		r.Armed++
+	}
+	if i.Honored {
+		r.Honored++
+	}
+	if i.Violation {
+		r.Violations++
+	}
+	if i.Refaulted {
+		r.Refaulted++
+	}
+}
+
+func (r *RetryAfterStats) add(o RetryAfterStats) {
+	r.Armed += o.Armed
+	r.Honored += o.Honored
+	r.Violations += o.Violations
+	r.Refaulted += o.Refaulted
 }
 
 // Histogram is a cumulative latency histogram in milliseconds.
@@ -126,6 +165,7 @@ type proxyAgg struct {
 	histSum                                      float64
 	histCount                                    uint64
 	win                                          rateWindow
+	retry                                        RetryAfterStats
 }
 
 type ruleAgg struct {
@@ -296,6 +336,7 @@ func (st *statsState) observe(e *Event, now time.Time) {
 		if e.UpstreamError {
 			p.reqErrors++
 		}
+		p.retry.observe(e.RetryAfter)
 		p.win.slot(sec).req++
 	case KindFault:
 		p.faults++
@@ -311,6 +352,7 @@ func (st *statsState) observe(e *Event, now time.Time) {
 			if e.UpstreamError {
 				p.reqErrors++
 			}
+			p.retry.observe(e.RetryAfter)
 			s.req++
 		} else {
 			p.connFaults++
@@ -369,7 +411,8 @@ func (st *statsState) snapshot(now time.Time) Snapshot {
 				SumMS:    p.histSum,
 				Count:    p.histCount,
 			},
-			Rates: p.win.rates(sec),
+			Rates:      p.win.rates(sec),
+			RetryAfter: p.retry,
 		}
 		for k, v := range p.byAction {
 			ps.FaultsByAction[k] = v
@@ -440,6 +483,7 @@ func (st *statsState) fold(src *statsState, withActive bool) {
 		}
 		p.histSum += sp.histSum
 		p.histCount += sp.histCount
+		p.retry.add(sp.retry)
 	}
 	for name, sr := range src.rules {
 		k := foldKey(st.rules, name)

@@ -214,6 +214,9 @@ type Config struct {
 	// Expect is what "snag run" checks when the command exits. Everything
 	// else keeps and returns it unchanged without evaluating it.
 	Expect *Expect `yaml:"expect,omitempty" json:"expect,omitempty"`
+	// RetryAfter turns the Retry-After compliance checker on for http
+	// proxies when present (nil: off).
+	RetryAfter *RetryAfterConfig `yaml:"retry_after,omitempty" json:"retry_after,omitempty"`
 }
 
 // APIConfig configures the control API.

@@ -98,7 +98,8 @@ func (c *Client) PutProxyYAML(ctx context.Context, name string, doc []byte) (*Pr
 }
 
 // DeleteProxy removes a proxy (DELETE /v1/proxies/{name}). It is a
-// validation error while a rule still references the proxy.
+// validation error while a rule or retry_after.proxies still references
+// the proxy.
 func (c *Client) DeleteProxy(ctx context.Context, name string) error {
 	path, err := namePath("/v1/proxies", "proxy", name)
 	if err != nil {

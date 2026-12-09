@@ -134,6 +134,30 @@ export interface SnagEvent {
   applied?: Applied[];
   /** The exchange with the upstream failed (dial, reset, timeout, bad response). */
   upstream_error?: boolean;
+  /** Retry-After bookkeeping for proxies covered by the retry_after block. */
+  retry_after?: RetryAfterInfo;
+}
+
+export interface RetryAfterInfo {
+  /** The wait (at least 1) this response asked for. */
+  armed_ms?: number;
+  /** The request is a retry that came before the wait was over. */
+  violation?: boolean;
+  early_ms?: number;
+  /** The request is a retry that waited long enough. */
+  honored?: boolean;
+  waited_ms?: number;
+  /** The request whose response armed the wait. */
+  armed_req_id?: number;
+  /** The early retry was answered again with the armed status. */
+  refaulted?: boolean;
+}
+
+export interface RetryAfterStats {
+  armed: number;
+  honored: number;
+  violations: number;
+  refaulted: number;
 }
 
 export const EVENT_KINDS = ['fault', 'pass', 'error', 'conn_open', 'conn_close', 'config'] as const;
@@ -160,6 +184,8 @@ export interface ProxyStats {
   faults_by_action: Record<string, number>;
   latency: Histogram;
   rates: { requests: number; faults: number; errors: number };
+  /** Absent while every Retry-After counter is zero. */
+  retry_after?: RetryAfterStats;
 }
 
 export interface RuleStats {

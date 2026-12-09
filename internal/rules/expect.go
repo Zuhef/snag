@@ -91,6 +91,9 @@ type ProxyExpect struct {
 	MaxFaultRate *float64 `yaml:"max_fault_rate,omitempty" json:"max_fault_rate,omitempty"`
 	// MaxLatency bounds latency quantiles (http and grpc).
 	MaxLatency []LatencyExpect `yaml:"max_latency,omitempty" json:"max_latency,omitempty"`
+	// MaxRetryAfterViolations bounds the early retries the Retry-After
+	// checker counted (http proxies covered by the retry_after block).
+	MaxRetryAfterViolations *uint64 `yaml:"max_retry_after_violations,omitempty" json:"max_retry_after_violations,omitempty"`
 }
 
 // LatencyExpect requires the Quantile of request durations to be at most
@@ -155,6 +158,7 @@ func (e *Expect) DeepCopy() *Expect {
 			p.MaxErrorRate = clonePtr(p.MaxErrorRate)
 			p.MinFaultRate = clonePtr(p.MinFaultRate)
 			p.MaxFaultRate = clonePtr(p.MaxFaultRate)
+			p.MaxRetryAfterViolations = clonePtr(p.MaxRetryAfterViolations)
 			if p.MaxLatency != nil {
 				p.MaxLatency = append([]LatencyExpect(nil), p.MaxLatency...)
 			}
@@ -234,6 +238,7 @@ func validateExpect(e *Expect, errs *ValidationErrors) {
 		}
 		seenProxies[p.Name] = true
 		checkCount(errs, path+".min_requests", p.MinRequests)
+		checkCount(errs, path+".max_retry_after_violations", p.MaxRetryAfterViolations)
 		checkMinSamples(errs, path+".min_samples", p.MinSamples)
 		checkRate(errs, path+".max_error_rate", p.MaxErrorRate)
 		checkRate(errs, path+".min_fault_rate", p.MinFaultRate)
@@ -301,7 +306,9 @@ func latencyBoundsText() string {
 }
 
 // CheckExpectRefs checks the expect block against the proxies the config
-// declares: a check that a proxy's protocol cannot measure is an error.
+// declares: a check that a proxy's protocol cannot measure is an error, and
+// so is max_retry_after_violations on a proxy the retry_after block does
+// not cover.
 // Proxies that are not in the config are not checked (the command run
 // under snag run may add them). It returns nil when there is nothing to
 // report.
@@ -342,6 +349,14 @@ func CheckExpectRefs(c *Config) ValidationErrors {
 			}
 			if p.MaxFaultRate != nil {
 				errs.add(path+".max_fault_rate", msg)
+			}
+		}
+		if p.MaxRetryAfterViolations != nil {
+			switch {
+			case proto != ProtocolHTTP:
+				errs.addf(path+".max_retry_after_violations", "only http proxies have Retry-After (proxy %q is %s)", p.Name, proto)
+			case !c.RetryAfter.Covers(p.Name):
+				errs.addf(path+".max_retry_after_violations", "proxy %q is not covered by retry_after", p.Name)
 			}
 		}
 	}

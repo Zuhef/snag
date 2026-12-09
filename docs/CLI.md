@@ -189,8 +189,9 @@ The block is taken from the config file when the run starts: the command
 can replace the running config (`PUT /v1/config`, `snag import`) but not
 what it is checked against. Before the command starts, checks that a
 proxy of the config cannot measure (a latency or error rate check on a
-`pg` or `tcp` proxy, request counts on a `tcp` proxy) are a snag failure
-(125).
+`pg` or `tcp` proxy, request counts on a `tcp` proxy,
+`max_retry_after_violations` on a proxy that is not `http` or not covered
+by the config's `retry_after` block) are a snag failure (125).
 
 The checks read statistics of the whole run, which a statistics reset by
 the command (`snag reset`, `POST /v1/reset`) does not clear, and the set
@@ -244,8 +245,8 @@ The JSON report (`--report`):
 | `started_at`, `finished_at`, `duration_ms` | snag start to command exit. |
 | `command`, `exit_code` | The command line and `snag run`'s own exit status (which can be 121 or 122, see above). |
 | `command_exit_code` | The command's own exit status (128+N when it was killed by signal N). Omitted when the command never ran. |
-| `proxies` | Since the last statistics reset. Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `requests_with_errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`. |
-| `rules` | Since the last statistics reset. Every rule of the final config in order, then rules that fired but were removed before the end: `name`, `proxy`, `fired`, `by_action`. |
+| `proxies` | Since the last statistics reset. Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `requests_with_errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`, `retry_after` (when not all zero). |
+| `rules` | Since the last statistics reset. Every rule of the final config in order, then rules that fired but were removed before the end: `name`, `proxy`, `fired`, `by_action`. The Retry-After checker's `_retry_after` is not a rule and is left out (its refaults are in `proxies`). |
 | `events_dropped` | Events the `log.file` writer lost (statistics are unaffected). |
 | `lifetime` | The whole run, never reset: `resets` (statistics resets during the run) and `rules`, keyed by name: every rule enabled at any time during the run (with zero counts when it never fired) and every rule that fired, each with `fired`, `by_action` and `last_fired` (omitted when it never fired). |
 | `expectations` | Omitted when there was nothing to check. `verdict` (`PASS`, `FAIL` or `INCONCLUSIVE`), `inconclusive` (the policy, `fail` or `pass`) and `checks`. |
@@ -257,8 +258,8 @@ Each entry of `expectations.checks`:
 
 | Field | Meaning |
 |---|---|
-| `id` | `rule:<name>:fired` or `rule:<name>:<action>:fired`; `unfired:<name>`; `proxy:<name>:min_requests`, `max_error_rate`, `min_fault_rate`, `max_fault_rate`, or `max_latency:p<percent>` (`p99`, `p99.9`, `p50`). |
-| `kind` | `rule_fired`, `unfired`, `min_requests`, `error_rate`, `fault_rate` or `latency`. |
+| `id` | `rule:<name>:fired` or `rule:<name>:<action>:fired`; `unfired:<name>`; `proxy:<name>:min_requests`, `max_error_rate`, `min_fault_rate`, `max_fault_rate`, `max_retry_after_violations`, or `max_latency:p<percent>` (`p99`, `p99.9`, `p50`). |
+| `kind` | `rule_fired`, `unfired`, `min_requests`, `error_rate`, `fault_rate`, `latency` or `retry_after_violations`. |
 | `target`, `action` | The rule or proxy name; the action of a `rule_fired` check that counts one action. |
 | `verdict` | `PASS`, `FAIL` or `INCONCLUSIVE`. |
 | `observed` | What was measured (a count, a rate or a latency bucket bound in ms); `null` when unknown or above the largest latency bucket. |
@@ -378,7 +379,7 @@ db    pg        127.0.0.1:15432  127.0.0.1:5432  disabled   0
 ### snag proxy rm | enable | disable
 
 ```
-snag proxy rm NAME...        # aliases: remove, delete. Rules must not reference the proxy.
+snag proxy rm NAME...        # aliases: remove, delete. Rules and retry_after.proxies must not reference the proxy.
 snag proxy enable NAME...    # start listening
 snag proxy disable NAME...   # stop listening; connections are refused
 ```
@@ -608,6 +609,20 @@ $ snag log --kind fault --limit 1
 $ snag log --follow --json --limit 0 --kind fault
 ```
 
+On a proxy covered by a [`retry_after`](CONFIG.md#retry_after) block, the
+Retry-After checker adds `retry_after=early:1.2s` to an early retry (in
+milliseconds below one second, `retry_after=early:14ms`;
+`retry_after=early:1.2s,refaulted` when snag answered it again),
+`retry_after=honored` to a retry that waited long enough and
+`retry_after=armed:2s` to a response that armed a deadline, before the
+detail text. `--json` carries the `retry_after` object.
+
+```
+$ snag log --proxy api --kind fault --limit 2
+21:11:12.276 fault      api conn=1 req=1 [limit/abort] GET /v1/items status=429 dur=0.0ms retry_after=armed:2s abort 429
+21:11:12.585 fault      api conn=2 req=2 [_retry_after/retry_after_refault] GET /v1/items status=429 dur=0.0ms bytes=18 retry_after=early:1.7s,refaulted retry_after refault 429 (1.7s early)
+```
+
 ## snag export
 
 ```
@@ -695,6 +710,11 @@ shows `PANIC (auto-off 25s)` while timed panic mode is on. The editor shows
 `ttl: 10m` for a new deadline or `expires_at: null` to remove it. If the
 rule expires while it is being edited, the save fails with `rule expired
 while editing; the draft is kept`.
+
+On a proxy covered by a `retry_after` block, log lines show the
+Retry-After checker's result: `early retry 1.2s (armed by #41)` (with
+`, refaulted` when snag answered it again), `retry ok after 2.1s` and
+`retry-after 2s` on the response that armed a wait.
 
 ## snag version
 

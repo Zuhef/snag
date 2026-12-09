@@ -107,6 +107,14 @@ turns a green run that did not exercise the faults into a failure: rules
 that must have fired, minimum request counts, error and fault rates and
 latency bounds per proxy, checked over the whole run.
 
+**Retry-After checks.** With a `retry_after` block, snag notes every 429
+or 503 (or other chosen status) whose `Retry-After` it sends or passes on,
+and flags a client's next request on the same route when it comes before
+the wait is over. Early retries show in the log (`retry_after=early:1.2s`),
+the statistics and metrics, and `max_retry_after_violations` makes them
+fail a `snag run`. With `refault: true`, an early retry to a 429 that snag
+injected is answered with 429 again.
+
 **Deterministic decisions.** Each rule has its own random generator seeded
 from the global `seed` and the rule name. Per-request jitter and corruption
 and per-connection shaping are seeded from the seed and the request or
@@ -537,6 +545,30 @@ snag: expectations FAILED (1 of 5 checks)
   FAIL rule:api-errors:fired: fired >= 1, observed 0; rule never fired
 ```
 
+To check that the code under test honours `Retry-After`, add a
+`retry_after` block and a rule that sends one, and allow no early retry:
+
+```yaml
+retry_after:
+  proxies: [api]
+  statuses: [429]
+  source: injected        # only snag's own 429s arm a deadline
+  refault: true           # an early retry gets 429 again
+rules:
+  - name: api-rate-limit
+    proxy: api
+    trigger: { every_nth: 10 }
+    actions:
+      - abort: { status: 429, retry_after_s: 2 }
+expect:
+  proxies:
+    - {name: api, max_retry_after_violations: 0}
+```
+
+Routes are told apart by method and path. When several clients of the
+test share a route, add a header that tells them apart to `key_headers`
+(see [CONFIG.md](docs/CONFIG.md#retry_after)).
+
 `--fail-unfired` adds a check for every rule that was enabled at some time
 during the run, `--no-expect` skips the block. See
 [CONFIG.md](docs/CONFIG.md#expect) for every check and
@@ -909,7 +941,15 @@ loopback API instead.
   different requests between runs. Wall-clock features are outside this
   promise, like the `window` trigger: rule `ttl`/`expires_at` and panic
   `ttl` (which requests see a rule before it expires, or before timed
-  panic mode ends).
+  panic mode ends); the Retry-After checker (whether a retry is early
+  depends on timing, and with `refault` an early retry skips rule
+  evaluation, so later counters and random draws shift).
+- The Retry-After checker keys deadlines by route (method and path, plus
+  the `key_headers` and, with `key_client`, the client IP). Concurrent
+  clients that share a key share a deadline, so one client's first
+  request can count as another's early retry. It tracks at most
+  `max_keys` routes (default 4096, at most 16384) and arms only on a
+  single `Retry-After` value; waits longer than a day count as one day.
 - Rule deadlines are wall-clock times, so setting the system clock forward
   can end a rule early, and setting it back delays rules whose deadline
   was written as `expires_at`. A rule given its deadline by a `ttl` also

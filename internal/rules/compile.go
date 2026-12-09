@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -46,6 +47,10 @@ type RuleSet struct {
 	nGlob, nHdr int
 	// pool bounds the keyed state of all rules; it carries over with them.
 	pool *keyedPool
+	// retry is the Retry-After tracker (nil without a retry_after block)
+	// and retryProxies the proxies it covers.
+	retry        *RetryTracker
+	retryProxies map[string]bool
 }
 
 type headerGlob struct {
@@ -85,6 +90,8 @@ type compiledRule struct {
 
 	// dkey is the conn-phase decision key, see DecisionKey.
 	dkey uint64
+	// gen is the rule's generation, see RuleGen.
+	gen uint64
 }
 
 // Compile validates cfg exactly as given and compiles a private copy; cfg
@@ -97,7 +104,10 @@ type compiledRule struct {
 //
 // The optional prev is the RuleSet being replaced: state of surviving rules
 // (same name, trigger, scope and seed) carries over, and so does the panic
-// flag. Only the first prev is used. Pass no prev (or nil) to start fresh,
+// flag. A rule that is enabled and unchanged in both keeps its generation
+// (see RuleGen), and the Retry-After table carries over while the
+// retry_after block keeps its key_headers and key_client (prev itself is
+// not modified). Only the first prev is used. Pass no prev (or nil) to start fresh,
 // for example to reset all counters.
 func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	if cfg == nil {
@@ -152,6 +162,14 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 		if cr.st == nil {
 			cr.st = newRuleState(key, c.Seed, r.Name, now, rs.pool)
 		}
+		if p != nil {
+			if old, ok := p.byName[r.Name]; ok && old.enabled && r.Enabled && reflect.DeepEqual(old.rule, r) {
+				cr.gen = old.gen
+			}
+		}
+		if cr.gen == 0 {
+			cr.gen = ruleGens.Add(1)
+		}
 		rs.rules = append(rs.rules, cr)
 		rs.byName[r.Name] = cr
 		if cr.scope == ScopeConnection {
@@ -175,6 +193,7 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	}
 	sort.Strings(rs.wildHdrs)
 	rs.nGlob, rs.nHdr = len(globs.pairs), len(globs.hdrs)
+	rs.compileRetryAfter(c, p)
 	return rs, nil
 }
 

@@ -12,7 +12,11 @@
 // helpers in redact.go.
 package events
 
-import "time"
+import (
+	"math"
+	"strconv"
+	"time"
+)
 
 // Event kinds.
 const (
@@ -64,6 +68,49 @@ type Event struct {
 	// a failed read of the upstream body or a malformed upstream response.
 	// It is never set for snag's own decisions (faults and other notes).
 	UpstreamError bool `json:"upstream_error,omitempty"`
+	// RetryAfter is set on the terminal event of an HTTP request when the
+	// Retry-After checker looked at it: the request was checked against
+	// an earlier response that told the client to wait, or its own
+	// response armed a deadline, or both. Publish treats it as immutable.
+	RetryAfter *RetryAfterInfo `json:"retry_after,omitempty"`
+}
+
+// RetryAfterInfo is what the Retry-After checker recorded for a request.
+// A violation alone does not make the event a fault; a refault does.
+type RetryAfterInfo struct {
+	// ArmedMS is the wait (at least 1) the request's own response asked
+	// for, in milliseconds: it armed a deadline for the route.
+	ArmedMS int64 `json:"armed_ms,omitempty"`
+	// Violation: the request is a retry that came too early; EarlyMS is
+	// the deadline minus the tolerance minus its arrival time.
+	Violation bool    `json:"violation,omitempty"`
+	EarlyMS   float64 `json:"early_ms,omitempty"`
+	// Honored: the request is a retry that waited long enough; WaitedMS
+	// is the time since the response that armed the deadline.
+	Honored  bool    `json:"honored,omitempty"`
+	WaitedMS float64 `json:"waited_ms,omitempty"`
+	// ArmedReqID is the request whose response armed the deadline this
+	// request was checked against.
+	ArmedReqID uint64 `json:"armed_req_id,omitempty"`
+	// Refaulted: the early retry was answered again with the status that
+	// armed the deadline, without contacting the upstream.
+	Refaulted bool `json:"refaulted,omitempty"`
+}
+
+// FormatEarlyMS formats how early a retry came (RetryAfterInfo.EarlyMS)
+// for log lines and notes: seconds with one decimal from one second up,
+// whole milliseconds from 10ms, and up to microseconds below that, so an
+// early retry never reads as zero.
+func FormatEarlyMS(ms float64) string {
+	switch {
+	case math.IsNaN(ms) || ms <= 0:
+		return "0ms"
+	case ms >= 999.5:
+		return strconv.FormatFloat(ms/1000, 'f', 1, 64) + "s"
+	case ms >= 10:
+		return strconv.FormatFloat(ms, 'f', 0, 64) + "ms"
+	}
+	return strconv.FormatFloat(max(math.Round(ms*1000)/1000, 0.001), 'f', -1, 64) + "ms"
 }
 
 // MaxApplied bounds Event.Applied. A request can apply up to 1024 rules

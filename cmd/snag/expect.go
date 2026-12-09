@@ -28,6 +28,7 @@ const (
 	checkErrorRate   = "error_rate"
 	checkFaultRate   = "fault_rate"
 	checkLatency     = "latency"
+	checkRetryAfter  = "retry_after_violations"
 )
 
 // maxEverEnabled bounds the set of rule names snag run remembers as
@@ -370,7 +371,43 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 		}
 		out = append(out, c)
 	}
+	if pe.MaxRetryAfterViolations != nil {
+		out = append(out, retryAfterCheck(pe, ps, unknownStats, proto, protoKnown))
+	}
 	return out
+}
+
+// retryAfterCheck bounds the early retries of a proxy. The count is exact,
+// so a FAIL needs no sample floor; a PASS needs at least one checked retry
+// (honoured or early), else the check is INCONCLUSIVE.
+func retryAfterCheck(pe *rules.ProxyExpect, ps events.ProxyStats, unknownStats bool, proto rules.Protocol, protoKnown bool) expectCheck {
+	limit := *pe.MaxRetryAfterViolations
+	c := expectCheck{
+		ID: "proxy:" + pe.Name + ":max_retry_after_violations", Kind: checkRetryAfter, Target: pe.Name,
+		Limit: limit, Threshold: fmt.Sprintf("retry-after violations <= %d", limit),
+	}
+	ra := ps.RetryAfter
+	switch {
+	case unknownStats:
+		c.Verdict = verdictInconclusive
+		c.Detail = "proxy statistics overflowed: the traffic of this proxy was counted under _other"
+	case protoKnown && proto != rules.ProtocolHTTP:
+		c.Verdict = verdictInconclusive
+		c.Detail = fmt.Sprintf("not measured for %s proxies (only http)", proto)
+	case ra.Violations > limit:
+		c.Observed, c.Verdict = ra.Violations, verdictFail
+		word := "retries"
+		if ra.Violations == 1 {
+			word = "retry"
+		}
+		c.Detail = fmt.Sprintf("%d early %s, more than %d", ra.Violations, word, limit)
+	case ra.Honored+ra.Violations == 0:
+		c.Observed, c.Verdict = ra.Violations, verdictInconclusive
+		c.Detail = "no retry was checked: nothing armed a deadline, or no request came back to the route"
+	default:
+		c.Observed, c.Verdict = ra.Violations, verdictPass
+	}
+	return c
 }
 
 // latencyVerdict decides a latency check from the cumulative histogram:

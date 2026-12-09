@@ -26,7 +26,7 @@ func newProxyCmd(cf *clientFlags) *cobra.Command {
 		&cobra.Command{
 			Use:     "rm NAME...",
 			Aliases: []string{"remove", "delete"},
-			Short:   "Remove proxies (rules must not reference them)",
+			Short:   "Remove proxies (rules and retry_after must not reference them)",
 			Args:    minArgs(1),
 			RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
 				for _, name := range args {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/pkg/client"
 )
 
@@ -163,6 +164,20 @@ func formatEvent(e *client.Event) string {
 	}
 	if e.Bytes != 0 {
 		b.WriteString(" bytes=" + strconv.FormatInt(e.Bytes, 10))
+	}
+	if ra := e.RetryAfter; ra != nil {
+		switch {
+		case ra.Violation:
+			b.WriteString(" retry_after=early:" + events.FormatEarlyMS(ra.EarlyMS))
+			if ra.Refaulted {
+				b.WriteString(",refaulted")
+			}
+		case ra.Honored:
+			b.WriteString(" retry_after=honored")
+		}
+		if ra.ArmedMS > 0 {
+			b.WriteString(" retry_after=armed:" + strconv.FormatFloat(float64(ra.ArmedMS)/1000, 'f', -1, 64) + "s")
+		}
 	}
 	if e.Detail != "" {
 		b.WriteString(" " + e.Detail)

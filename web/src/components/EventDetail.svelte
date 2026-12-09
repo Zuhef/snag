@@ -58,6 +58,13 @@
     if (e.rule) r.push(['rule', e.rule]);
     if (e.action) r.push(['action', e.action]);
     if (e.detail) r.push(['detail', e.detail]);
+    const ra = e.retry_after;
+    if (ra?.violation) {
+      r.push(['early retry', `${fmtDur(ra.early_ms)} before the wait armed by request ${ra.armed_req_id ?? '?'} was over${ra.refaulted ? '; answered again with the armed status' : ''}`]);
+    } else if (ra?.honored) {
+      r.push(['retry honoured', `came ${fmtDur(ra.waited_ms)} after the response to request ${ra.armed_req_id ?? '?'} armed a wait`]);
+    }
+    if (ra?.armed_ms) r.push(['retry-after armed', fmtDur(ra.armed_ms)]);
     return r;
   });
 

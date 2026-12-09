@@ -37,6 +37,15 @@ proxies:
     upstream: 127.0.0.1:6379
     max_conns: 64
 
+# Flag clients of orders-api that retry before the Retry-After wait of a
+# 429 or 503 is over ("snag log" shows retry_after=early:1.2s). With
+# source: injected only snag's own answers (opt-in-503 below) arm a wait;
+# refault answers an early retry with the same status again.
+retry_after:
+  proxies: [orders-api]
+  source: injected
+  refault: true
+
 rules:
   # Every 4th order creation waits 3s before reaching the upstream.
   - name: slow-every-4th-order

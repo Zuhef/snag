@@ -126,7 +126,9 @@ func buildReport(in reportInput) *runReport {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(in.snapshot.Rules)) {
-		if !seen[name] {
+		// The Retry-After checker's own refaults are counted per proxy
+		// (faults_by_action, retry_after), not as a rule.
+		if !seen[name] && name != rules.RetryAfterRule {
 			rep.Rules = append(rep.Rules, ruleEntry(name, "", in.snapshot.Rules[name]))
 		}
 	}

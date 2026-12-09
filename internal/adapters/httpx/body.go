@@ -27,6 +27,19 @@ func (h *handler) modifyResponse(resp *http.Response) error {
 	if st == nil {
 		return nil
 	}
+	if err := h.shapeResponse(st, resp); err != nil {
+		return err
+	}
+	// Only now is this the response the client gets: the set_headers and
+	// remove_headers ops are applied and no error turns it into a 502.
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		st.noteRetryAfter(resp.Header.Values("Retry-After"), resp.StatusCode, false, "")
+	}
+	return nil
+}
+
+// shapeResponse applies the response actions of st to resp.
+func (h *handler) shapeResponse(st *reqState, resp *http.Response) error {
 	st.status = resp.StatusCode
 	applyRespHeaderOps(st, resp.Header)
 	if resp.StatusCode == http.StatusSwitchingProtocols {

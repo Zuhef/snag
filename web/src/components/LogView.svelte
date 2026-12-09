@@ -96,7 +96,7 @@
               <span class="mono st {statusClass(e)}">{e.sqlstate ? printable(e.sqlstate) : e.status ? e.status : ''}</span>
               <span class="mono num">{fmtDur(e.dur_ms)}</span>
               <span class="mono ell">{e.rule ? `${printable(e.rule)}${e.action ? ` · ${printable(e.action)}` : ''}` : ''}{(e.applied?.length ?? 0) > 1 ? ` +${(e.applied?.length ?? 1) - 1}` : ''}</span>
-              <span class="ell muted">{printable(e.detail)}</span>
+              <span class="ell muted">{#if e.retry_after?.violation}<span class="badge warn" title="Retry sent before the Retry-After wait was over">early retry {fmtDur(e.retry_after.early_ms)}{e.retry_after.refaulted ? ' · refaulted' : ''}</span> {/if}{printable(e.detail)}</span>
             </button>
           </li>
         {/each}

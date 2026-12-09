@@ -36,6 +36,13 @@ func FuzzLoad(f *testing.F) {
 		"expect: {fail_unfired: true, inconclusive: pass, min_samples: 1, rules: [{name: a, min_fired: 0, max_fired: 0}]}",
 		"expect: {proxies: [{name: p, max_latency: [{quantile: 0.999, max_ms: 10000}, {quantile: 0.5, max_ms: 1}], max_error_rate: -0, min_fault_rate: 1e-9}]}",
 		`{"expect": {"rules": [{"name": "a", "action": "abort", "max_fired": 9007199254740992}], "proxies": [{"name": "p", "min_requests": 0}]}}`,
+		"retry_after: {}",
+		"retry_after: {proxies: [], key_headers: []}",
+		evalProxies + "retry_after: {proxies: [web], statuses: [503, 429, 403], source: injected, key_headers: [Authorization], key_client: true, tolerance_ms: 250, max_keys: 16384, refault: true}\n" +
+			"expect: {proxies: [{name: web, max_retry_after_violations: 0}]}\n",
+		`{"retry_after": {"statuses": [], "source": "any", "max_keys": 0, "tolerance_ms": 60000}}`,
+		"retry_after: {refault: true}",
+		"retry_after: ~",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

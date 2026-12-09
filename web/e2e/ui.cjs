@@ -200,6 +200,7 @@ async function main() {
       '    protocol: http',
       `    listen: 127.0.0.1:${proxyPort}`,
       `    upstream: 127.0.0.1:${upPort}`,
+      'retry_after: { proxies: [web], statuses: [429], source: injected, refault: true }',
       'rules:',
       '  - name: slow-half',
       '    proxy: web',
@@ -224,6 +225,10 @@ async function main() {
       '    actions:',
       '      - delay: { ms: 10 }',
       '      - abort: { status: 503, body: busy, headers: { X-Why: test } }',
+      '  - name: limited',
+      '    proxy: web',
+      '    match: { path: "/v1/limited/*" }',
+      '    actions: [ { abort: { status: 429, headers: { Retry-After: "30" } } } ]',
       '  - name: everywhere',
       '    proxy: "*"',
       '    enabled: false',
@@ -813,6 +818,22 @@ async function main() {
   await shot('event-binary');
   await evDlg.getByRole('button', { name: 'Close dialog' }).click();
   await page.getByLabel('Kind').selectOption('');
+  // A retry inside the Retry-After wait is flagged in the log and the detail.
+  await hit(proxyPort, '/v1/limited/1');
+  await hit(proxyPort, '/v1/limited/1');
+  const earlyRow = page.locator('button.row', { hasText: 'early retry' }).first();
+  await earlyRow.waitFor();
+  assert((await earlyRow.locator('.badge.warn').textContent()).includes('refaulted'), 'early retry badge');
+  await earlyRow.click();
+  await evDlg.getByText('early retry', { exact: true }).waitFor();
+  const raText = await evDlg.locator('.fields').textContent();
+  assert(raText.includes('answered again with the armed status') && raText.includes('_retry_after'), `retry detail: ${raText}`);
+  await shot('event-retry-after');
+  await evDlg.getByRole('button', { name: 'Close dialog' }).click();
+  await evDlg.waitFor({ state: 'hidden' });
+  const raStats = (await api('GET', '/v1/stats')).proxies.web.retry_after;
+  assert(raStats && raStats.armed >= 1 && raStats.violations >= 1 && raStats.refaulted >= 1, `retry_after stats ${JSON.stringify(raStats)}`);
+  log('retry-after badge and detail ok');
   // Pause and resume.
   await page.getByRole('button', { name: 'Pause' }).click();
   await traffic(proxyPort, 10);
@@ -970,7 +991,7 @@ async function main() {
   const yamlPath = path.join(tmp, 'export.yaml');
   await download.saveAs(yamlPath);
   const yaml = fs.readFileSync(yamlPath, 'utf8');
-  assert(yaml.includes('name: slow-half') && yaml.includes(`seed: ${SEED}`) && yaml.includes('e2e-delay'), 'exported YAML');
+  assert(yaml.includes('name: slow-half') && yaml.includes(`seed: ${SEED}`) && yaml.includes('e2e-delay') && yaml.includes('retry_after:'), 'exported YAML');
   log('export ok');
   // Importing the exported file applies it unchanged (a new version).
   const v0 = (await api('GET', '/v1/state')).version;
@@ -980,6 +1001,8 @@ async function main() {
   await page.getByText(/^Imported export\.yaml/).waitFor();
   const afterImport = await api('GET', '/v1/state');
   assert(afterImport.version > v0 && afterImport.rules.some((r) => r.name === 'e2e-delay'), 'import applied');
+  const raCfg = (await api('GET', '/v1/config')).retry_after;
+  assert(raCfg && raCfg.refault === true && raCfg.statuses.join() === '429', `retry_after kept by the import: ${JSON.stringify(raCfg)}`);
   log('import of the exported YAML ok');
 
   // 11. Import an invalid config: field errors shown, nothing applied.
@@ -1053,6 +1076,17 @@ async function main() {
   for (const r of await api('GET', '/v1/rules')) await api('DELETE', `/v1/rules/${encodeURIComponent(r.name)}`);
   await page.getByText('No rules yet').waitFor();
   await shot('empty-rules');
+  // A proxy named by retry_after cannot be deleted until the block is gone.
+  let refused = '';
+  await api('DELETE', '/v1/proxies/web').catch((e) => (refused = String(e)));
+  assert(refused.includes('422') && refused.includes('retry_after.proxies[0]'), `delete of a retry_after proxy: ${refused}`);
+  // YAML, not JSON: the seed is above 2^53 and must survive the round trip.
+  const auth = { Authorization: `Bearer ${token}` };
+  const cfgYAML = await (await fetch(`${base}/v1/config`, { headers: { ...auth, Accept: 'application/yaml' } })).text();
+  const noRA = cfgYAML.replace(/^retry_after:\n(?:[ -].*\n)*/m, '');
+  assert(noRA !== cfgYAML && !noRA.includes('retry_after'), `retry_after block removed from:\n${cfgYAML}`);
+  const putRes = await fetch(`${base}/v1/config`, { method: 'PUT', headers: { ...auth, 'Content-Type': 'application/yaml' }, body: noRA });
+  assert(putRes.ok, `PUT config without retry_after: ${putRes.status} ${await putRes.text()}`);
   await api('DELETE', '/v1/proxies/web');
   await page.getByText('No proxies yet').first().waitFor();
   await shot('empty-proxies');

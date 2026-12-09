@@ -55,6 +55,14 @@ func (b *Bus) WritePrometheus(w io.Writer) error {
 			func(ps ProxyStats) string { return strconv.FormatInt(ps.ConnsActive, 10) }},
 		{"snag_bytes_total", "counter", "Bytes relayed by closed connections.",
 			func(ps ProxyStats) string { return strconv.FormatUint(ps.Bytes, 10) }},
+		{"snag_retry_after_armed_total", "counter", "Responses whose Retry-After armed a deadline for the route.",
+			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Armed, 10) }},
+		{"snag_retry_after_honored_total", "counter", "Retries that waited at least as long as Retry-After asked.",
+			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Honored, 10) }},
+		{"snag_retry_after_violations_total", "counter", "Retries that came earlier than Retry-After allowed.",
+			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Violations, 10) }},
+		{"snag_retry_after_refaults_total", "counter", "Early retries answered again with the status that armed the deadline.",
+			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Refaulted, 10) }},
 	}
 	for _, m := range perProxy {
 		p.family(m.name, m.typ, m.help)

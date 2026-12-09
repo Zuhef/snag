@@ -50,6 +50,29 @@
 // under .localhost (with or without a port and a trailing dot). Such a
 // request still emits an error event and a pass event with status 421.
 //
+// # Retry-After checker
+//
+// When the config has a retry_after block covering the proxy, every
+// request is checked before rules are evaluated, keyed by a hash of the
+// proxy, method, URL path (no query) and the configured key headers and
+// client IP. A request that comes before the deadline an earlier response
+// armed (minus tolerance_ms) is a violation; one that comes later is
+// honoured and clears the deadline. Both are recorded in the terminal
+// event's retry_after field. With refault, a violation whose deadline was
+// armed by a rule that is still enabled and unchanged, less than 300s ago
+// and outside panic mode, is answered at once with the same status, a
+// Retry-After of the time left and X-Snag-Simulated: true; the step is
+// recorded as rule _retry_after, action retry_after_refault.
+//
+// The response the client finally receives arms a deadline when its
+// status is tracked and its single Retry-After value is delta-seconds or
+// an HTTP-date (clamped to 24h): responses from abort and rate_limit
+// always, upstream responses only with source any. It arms just before
+// the headers are written, not when the body ends, so a retry sent while
+// the body still streams is checked. An unreadable value adds a Detail
+// note without echoing it. Responses that never reach the client (drop, a
+// 502 after an upstream failure) do not arm.
+//
 // # Faults
 //
 // For each request the Handler loads the RuleSet once, evaluates it with
