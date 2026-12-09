@@ -18,10 +18,10 @@ import (
 const maxYAMLExpandedBytes = MaxBodyBytes
 
 // checkYAMLExpansion refuses (400) a YAML body whose scalars, with every
-// alias expanded, exceed maxYAMLExpandedBytes. rules.DecodeYAML caps the
-// number of values after expansion but not their size, so a 100 KiB
-// scalar aliased a few thousand times would otherwise be expanded into
-// hundreds of megabytes, stored and served by every state read.
+// alias expanded, exceed maxYAMLExpandedBytes. rules.DecodeYAML has its
+// own expansion budget, but it is sized for config files (16 MiB), so
+// without this check a small aliased body could still expand to many
+// times MaxBodyBytes, be stored, and be served by every state read.
 //
 // The node graph is walked once with each node's expanded size memoized,
 // so the check is linear in the document. Syntax errors, alias cycles
