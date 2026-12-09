@@ -1,0 +1,67 @@
+// Package client is the Go client of snag's control API: the REST API
+// under /v1, the /v1/events WebSocket stream and /metrics. The snag CLI and
+// TUI use it, and so can integration tests that inject faults.
+//
+// # Connecting
+//
+// New takes the API base URL and token; FromEnv reads them from SNAG_API
+// (default http://127.0.0.1:8475) and SNAG_TOKEN, falling back to the token
+// file snag up writes (DefaultTokenPath). By default only plain http to a
+// loopback address is accepted, since the API listens on loopback and the
+// token must not cross the network; WithAllowRemote lifts that. A
+// "localhost" base URL connects to 127.0.0.1, the address snag binds for
+// that name, never to ::1. The client
+// ignores proxy environment variables, never follows redirects, bounds
+// every call with a timeout and every response body with a size limit, and
+// never includes the token in logs, errors or its String form.
+//
+// # Errors
+//
+// Every non-2xx response is an *APIError carrying the HTTP status, the
+// server's message, the offending field and, for 422 validation failures,
+// every problem. IsNotFound, IsConflict, IsValidation and IsUnauthorized
+// test for the common cases:
+//
+//	_, err := c.AddRule(ctx, rule)
+//	var ae *client.APIError
+//	if errors.As(err, &ae) && client.IsValidation(err) {
+//		for _, fe := range ae.Errors {
+//			fmt.Println(fe.Field, fe.Message)
+//		}
+//	}
+//
+// # Types
+//
+// Configuration, event and statistics types are aliases of the types the
+// server itself decodes (Rule, ProxySpec, Config, Action, Event,
+// Snapshot...), so requests match the wire format by construction and code
+// outside this module can build them. Rule and ProxySpec literals must set
+// Enabled explicitly: its zero value means disabled.
+//
+// # Event stream
+//
+// Events opens the WebSocket stream and returns a *Stream whose Frames
+// channel yields state, stats, event and dropped frames until the stream is
+// closed (Close, or cancellation of its context) or the connection ends
+// (Err says why; ErrServerClosed means the server shut down). Streams do
+// not reconnect by themselves. The filter given to Events is applied by
+// the server from the start of the stream; SetFilter changes it later
+// without a gap (see its documentation).
+//
+//	s, err := c.Events(ctx, client.Filter{Proxy: "pg-main", Kind: client.KindFault})
+//	if err != nil {
+//		return err
+//	}
+//	defer s.Close()
+//	for f := range s.Frames() {
+//		if f.Type == client.FrameEvent {
+//			fmt.Println(f.Event.Rule, f.Event.Action)
+//		}
+//	}
+//	return s.Err()
+//
+// # Tests
+//
+// WithFault, AddFault and MustFault add a rule for the duration of a test
+// and remove it afterwards.
+package client

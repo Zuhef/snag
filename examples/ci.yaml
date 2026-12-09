@@ -1,0 +1,60 @@
+# Example snag configuration for CI:
+#
+#   snag run -c examples/ci.yaml --report snag-report.json --junit snag-junit.xml -- go test ./...
+#
+# snag run starts these proxies and a private control API, runs the command
+# with SNAG_API and SNAG_TOKEN set, and reports which rules fired. Tests can
+# add their own faults on top (pkg/client: client.MustFault).
+#
+# The fixed seed makes the percent triggers reproducible: the same requests
+# in the same order get the same faults on every run.
+version: 1
+seed: 1234
+
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18080
+    upstream: 127.0.0.1:8080
+
+  - name: db
+    protocol: pg
+    listen: 127.0.0.1:15432
+    upstream: 127.0.0.1:5432
+
+rules:
+  # Retries must survive a flaky upstream.
+  - name: api-503
+    proxy: api
+    trigger: { percent: 10 }
+    actions:
+      - abort: { status: 503, body: "simulated outage" }
+
+  # Timeouts must be shorter than this.
+  - name: api-slow
+    proxy: api
+    trigger: { every_nth: 5 }
+    actions:
+      - delay: { ms: 1500 }
+
+  # Transactions must retry on serialization failures and deadlocks.
+  - name: db-serialization
+    proxy: db
+    match: { statement: '^\s*update\b' }
+    trigger: { every_nth: 3 }
+    scope: route
+    actions:
+      - pg_error: { preset: serialization_failure }
+
+  - name: db-deadlock
+    proxy: db
+    match: { statement: '^\s*(insert|delete)\b' }
+    trigger: { percent: 2 }
+    actions:
+      - pg_error: { preset: deadlock_detected }
+
+  # Every query is a little slower than in production.
+  - name: db-latency
+    proxy: db
+    actions:
+      - latency: { ms: 5, jitter_ms: 2 }

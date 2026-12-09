@@ -1,0 +1,93 @@
+# Example snag configuration: one proxy per protocol, a few realistic faults.
+#
+#   snag validate -c examples/snag.yaml
+#   snag up -c examples/snag.yaml
+#
+# Point your application at the "listen" addresses instead of the real
+# upstreams. Every rule can be changed live (snag rule set, the TUI or the
+# dashboard); "snag panic on" bypasses all of them at once.
+version: 1
+seed: 42                         # fixed seed: the same traffic gets the same faults
+api:
+  listen: 127.0.0.1:8475
+log:
+  capture_bodies: false
+  pg_statements: false
+
+proxies:
+  - name: orders-api             # HTTP/1.1 reverse proxy
+    protocol: http
+    listen: 127.0.0.1:18080
+    upstream: 127.0.0.1:8080
+
+  - name: inventory-grpc         # gRPC over h2c
+    protocol: grpc
+    listen: 127.0.0.1:19090
+    upstream: 127.0.0.1:9090
+
+  - name: pg-main                # Postgres wire protocol
+    protocol: pg
+    listen: 127.0.0.1:15432
+    upstream: 127.0.0.1:5432
+    pg: { client_tls: deny }
+
+  - name: cache                  # plain TCP (Redis, memcached, anything)
+    protocol: tcp
+    listen: 127.0.0.1:16379
+    upstream: 127.0.0.1:6379
+    max_conns: 64
+
+rules:
+  # Every 4th order creation waits 3s before reaching the upstream.
+  - name: slow-every-4th-order
+    proxy: orders-api
+    match: { method: POST, path: "/v1/orders*" }
+    trigger: { every_nth: 4 }
+    scope: route
+    actions:
+      - delay: { ms: 3000, jitter_ms: 200, dist: normal }
+
+  # 5% of responses come back with a few flipped bytes.
+  - name: corrupt-5pct
+    proxy: orders-api
+    match: { method: GET }
+    trigger: { percent: 5 }
+    actions:
+      - corrupt_body: { percent_bytes: 2 }
+
+  # Opt-in failures: requests carrying "x-snag-fault: abort=503" fail.
+  - name: opt-in-503
+    proxy: orders-api
+    trigger: { header: x-snag-fault }
+    actions:
+      - abort: { status: 503, body: "simulated outage", retry_after_s: 2 }
+
+  # The gRPC service behaves like it sits behind a 3G link.
+  - name: inventory-on-3g
+    proxy: inventory-grpc
+    actions:
+      - profile: { name: 3g }
+
+  # A few lookups exceed their deadline.
+  - name: inventory-deadline
+    proxy: inventory-grpc
+    match: { grpc_method: "Get*" }
+    trigger: { percent: 2 }
+    actions:
+      - deadline: { ms: 5000 }
+
+  # 5% of UPDATEs fail with a serialization failure (SQLSTATE 40001):
+  # does the application retry the transaction?
+  - name: pg-serialization-failure
+    proxy: pg-main
+    match: { statement: '^\s*update\b' }
+    trigger: { percent: 5 }
+    actions:
+      - pg_error: { preset: serialization_failure }
+
+  # Cache connections are reset after 10s, but only on demand.
+  - name: cache-resets
+    proxy: cache
+    enabled: false               # turn on with: snag rule on cache-resets
+    actions:
+      - reset_peer: { after_ms: 10000 }

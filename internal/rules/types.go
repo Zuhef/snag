@@ -1,0 +1,296 @@
+package rules
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Protocol is the application protocol a proxy speaks.
+type Protocol string
+
+// Supported protocols.
+const (
+	ProtocolTCP  Protocol = "tcp"
+	ProtocolHTTP Protocol = "http"
+	ProtocolGRPC Protocol = "grpc"
+	ProtocolPG   Protocol = "pg"
+)
+
+// Protocols lists every supported protocol.
+var Protocols = []Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG}
+
+// Phase is the point in a connection's life at which rules are evaluated.
+type Phase string
+
+// Evaluation phases.
+const (
+	// PhaseConn is evaluated once per accepted connection (L4 shaping).
+	PhaseConn Phase = "conn"
+	// PhaseRequest is evaluated once per HTTP request or gRPC call.
+	PhaseRequest Phase = "request"
+	// PhaseStatement is evaluated once per Postgres statement (simple Query or Parse).
+	PhaseStatement Phase = "statement"
+	// PhaseStartup is evaluated once per Postgres startup, before AuthenticationOk.
+	PhaseStartup Phase = "startup"
+)
+
+// Scope selects which counter a counting trigger (every_nth, first_n,
+// after_n) and a rate_limit bucket use.
+type Scope string
+
+// Counter scopes.
+const (
+	// ScopeRule shares one counter across all traffic the rule sees.
+	ScopeRule Scope = "rule"
+	// ScopeRoute keeps one counter per route: "METHOD /path" for HTTP, the
+	// full method "/pkg.Service/Method" for gRPC and the statement
+	// fingerprint for Postgres.
+	ScopeRoute Scope = "route"
+	// ScopeConnection keeps one counter per client connection.
+	ScopeConnection Scope = "connection"
+)
+
+// Direction selects which half of a connection an L4 action affects.
+type Direction string
+
+// Stream directions. Up is client->upstream, down is upstream->client.
+const (
+	DirectionUp   Direction = "up"
+	DirectionDown Direction = "down"
+	DirectionBoth Direction = "both"
+)
+
+// Distribution selects how jitter is sampled.
+type Distribution string
+
+// Jitter distributions.
+const (
+	DistUniform Distribution = "uniform"
+	DistNormal  Distribution = "normal"
+)
+
+// Postgres client TLS handling modes.
+const (
+	// ClientTLSDeny answers SSLRequest/GSSENCRequest with 'N'.
+	ClientTLSDeny = "deny"
+	// ClientTLSPassthrough relays TLS untouched; only L4 actions apply.
+	ClientTLSPassthrough = "passthrough"
+)
+
+// Postgres error severities accepted by pg_error.
+const (
+	SeverityError = "ERROR"
+	SeverityFatal = "FATAL"
+)
+
+// DefaultAPIListen is the control API address used when api.listen is empty.
+const DefaultAPIListen = "127.0.0.1:8475"
+
+// DefaultMaxBodyBytes is log.max_body_bytes when unset.
+const DefaultMaxBodyBytes = 4096
+
+// Duration is a time.Duration that encodes as a Go duration string ("30s",
+// "1m30s") in both YAML and JSON.
+type Duration time.Duration
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// String formats the duration like time.Duration.String.
+func (d Duration) String() string { return time.Duration(d).String() }
+
+// MarshalJSON encodes the duration as a string.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+// UnmarshalJSON decodes a duration string such as "30s".
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string like \"30s\"")
+	}
+	v, err := parseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// MarshalYAML encodes the duration as a string.
+func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
+
+// UnmarshalYAML decodes a duration string such as "30s".
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error { return decodeYAMLInto(n, d) }
+
+func parseDuration(s string) (time.Duration, error) {
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q (use a Go duration like \"500ms\" or \"30s\")", s)
+	}
+	return v, nil
+}
+
+// Config is the root of snag.yaml.
+type Config struct {
+	Version int         `yaml:"version" json:"version"`
+	Seed    uint64      `yaml:"seed,omitempty" json:"seed,omitempty"`
+	API     APIConfig   `yaml:"api,omitempty" json:"api,omitzero"`
+	Log     LogConfig   `yaml:"log,omitempty" json:"log,omitzero"`
+	Proxies []ProxySpec `yaml:"proxies,omitempty" json:"proxies"`
+	Rules   []Rule      `yaml:"rules,omitempty" json:"rules"`
+}
+
+// APIConfig configures the control API.
+type APIConfig struct {
+	Listen string `yaml:"listen,omitempty" json:"listen,omitempty"`
+}
+
+// LogConfig configures decision logging.
+type LogConfig struct {
+	CaptureBodies bool   `yaml:"capture_bodies,omitempty" json:"capture_bodies,omitempty"`
+	MaxBodyBytes  int    `yaml:"max_body_bytes,omitempty" json:"max_body_bytes,omitempty"`
+	PGStatements  bool   `yaml:"pg_statements,omitempty" json:"pg_statements,omitempty"`
+	File          string `yaml:"file,omitempty" json:"file,omitempty"`
+}
+
+// ProxySpec declares one listener and its upstream.
+//
+// Enabled defaults to true when decoded from YAML or JSON; a ProxySpec
+// built as a Go literal must set it explicitly.
+type ProxySpec struct {
+	Name        string     `yaml:"name" json:"name"`
+	Protocol    Protocol   `yaml:"protocol" json:"protocol"`
+	Listen      string     `yaml:"listen" json:"listen"`
+	Upstream    string     `yaml:"upstream" json:"upstream"`
+	AllowRemote bool       `yaml:"allow_remote,omitempty" json:"allow_remote,omitempty"`
+	MaxConns    int        `yaml:"max_conns,omitempty" json:"max_conns,omitempty"`
+	Enabled     bool       `yaml:"enabled" json:"enabled"`
+	TLS         *TLSSpec   `yaml:"tls,omitempty" json:"tls,omitempty"`
+	PG          *PGOptions `yaml:"pg,omitempty" json:"pg,omitempty"`
+}
+
+// TLSSpec configures TLS from snag to the upstream. Client-side TLS is not
+// terminated by snag.
+type TLSSpec struct {
+	Upstream           bool   `yaml:"upstream,omitempty" json:"upstream,omitempty"`
+	ServerName         string `yaml:"server_name,omitempty" json:"server_name,omitempty"`
+	CAFile             string `yaml:"ca_file,omitempty" json:"ca_file,omitempty"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
+}
+
+// PGOptions holds Postgres-specific proxy options.
+type PGOptions struct {
+	// ClientTLS is ClientTLSDeny (default) or ClientTLSPassthrough.
+	ClientTLS string `yaml:"client_tls,omitempty" json:"client_tls,omitempty"`
+}
+
+// Rule is one fault rule.
+//
+// Enabled defaults to true when decoded from YAML or JSON; a Rule built as
+// a Go literal must set it explicitly.
+type Rule struct {
+	Name    string   `yaml:"name" json:"name"`
+	Proxy   string   `yaml:"proxy" json:"proxy"`
+	Enabled bool     `yaml:"enabled" json:"enabled"`
+	Match   Match    `yaml:"match,omitempty" json:"match,omitzero"`
+	Trigger Trigger  `yaml:"trigger,omitempty" json:"trigger,omitzero"`
+	Scope   Scope    `yaml:"scope,omitempty" json:"scope,omitempty"`
+	Actions []Action `yaml:"actions" json:"actions"`
+}
+
+// Match restricts which traffic a rule sees. All set fields must match.
+type Match struct {
+	// Method is an HTTP method, compared case-insensitively.
+	Method string `yaml:"method,omitempty" json:"method,omitempty"`
+	// Path is a glob on the HTTP URL path (no query string).
+	Path string `yaml:"path,omitempty" json:"path,omitempty"`
+	// Host is a case-insensitive glob on the HTTP Host header.
+	Host string `yaml:"host,omitempty" json:"host,omitempty"`
+	// Headers maps header name to a glob on its value (HTTP and gRPC).
+	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	// GRPCService is a glob on "pkg.Service" from "/pkg.Service/Method".
+	GRPCService string `yaml:"grpc_service,omitempty" json:"grpc_service,omitempty"`
+	// GRPCMethod is a glob on "Method" from "/pkg.Service/Method".
+	GRPCMethod string `yaml:"grpc_method,omitempty" json:"grpc_method,omitempty"`
+	// Statement is a case-insensitive RE2 regexp on Postgres query text.
+	Statement string `yaml:"statement,omitempty" json:"statement,omitempty"`
+	// Direction, for conn-phase rules, is the default direction of
+	// directional actions (latency, bandwidth, limit_data, corrupt_bytes)
+	// that do not set their own. Facts carry no direction, so it never
+	// filters evaluation.
+	Direction Direction `yaml:"direction,omitempty" json:"direction,omitempty"`
+}
+
+// Window is a time-based duty cycle measured from rule creation.
+type Window struct {
+	On  Duration `yaml:"on" json:"on"`
+	Off Duration `yaml:"off" json:"off"`
+}
+
+// Trigger decides whether a matching event fires the rule. At most one
+// field may be set; none means always. Header names a custom request
+// header; protocol headers (Host, Content-Length, Transfer-Encoding,
+// Content-Type, hop-by-hop headers and grpc-*) are rejected because
+// adapters strip trigger headers from every forwarded request.
+type Trigger struct {
+	Always   *bool    `yaml:"always,omitempty" json:"always,omitempty"`
+	Percent  *float64 `yaml:"percent,omitempty" json:"percent,omitempty"`
+	EveryNth *int64   `yaml:"every_nth,omitempty" json:"every_nth,omitempty"`
+	FirstN   *int64   `yaml:"first_n,omitempty" json:"first_n,omitempty"`
+	AfterN   *int64   `yaml:"after_n,omitempty" json:"after_n,omitempty"`
+	Header   *string  `yaml:"header,omitempty" json:"header,omitempty"`
+	Window   *Window  `yaml:"window,omitempty" json:"window,omitempty"`
+}
+
+// TriggerKind names the kind of a Trigger.
+type TriggerKind string
+
+// Trigger kinds.
+const (
+	TriggerAlways   TriggerKind = "always"
+	TriggerPercent  TriggerKind = "percent"
+	TriggerEveryNth TriggerKind = "every_nth"
+	TriggerFirstN   TriggerKind = "first_n"
+	TriggerAfterN   TriggerKind = "after_n"
+	TriggerHeader   TriggerKind = "header"
+	TriggerWindow   TriggerKind = "window"
+)
+
+// Kind returns the trigger kind. An empty trigger is TriggerAlways. If more
+// than one field is set (an invalid trigger), the first in declaration
+// order wins.
+func (t Trigger) Kind() TriggerKind {
+	switch {
+	case t.Always != nil:
+		return TriggerAlways
+	case t.Percent != nil:
+		return TriggerPercent
+	case t.EveryNth != nil:
+		return TriggerEveryNth
+	case t.FirstN != nil:
+		return TriggerFirstN
+	case t.AfterN != nil:
+		return TriggerAfterN
+	case t.Header != nil:
+		return TriggerHeader
+	case t.Window != nil:
+		return TriggerWindow
+	}
+	return TriggerAlways
+}
+
+func (t Trigger) setCount() int {
+	n := 0
+	for _, set := range []bool{t.Always != nil, t.Percent != nil, t.EveryNth != nil, t.FirstN != nil,
+		t.AfterN != nil, t.Header != nil, t.Window != nil} {
+		if set {
+			n++
+		}
+	}
+	return n
+}

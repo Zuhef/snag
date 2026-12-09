@@ -1,0 +1,47 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/zuhef/snag/internal/rules"
+)
+
+// The --name default described by help matches what rules.PresetRule
+// does: the preset name with "_" replaced by "-".
+func TestPresetNameHelp(t *testing.T) {
+	r, err := rules.PresetRule("too_many_connections", "*", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Name != "too-many-connections" {
+		t.Fatalf("PresetRule name %q", r.Name)
+	}
+	for _, args := range [][]string{{"preset", "apply", "--help"}, {"rule", "add", "--help"}} {
+		out := mustCLI(t, args...)
+		var line string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.Contains(l, "--name string") {
+				line = l
+				break
+			}
+		}
+		if !strings.Contains(line, `"_" replaced by "-"`) {
+			t.Errorf("snag %s: --name line %q does not say how the default is derived", strings.Join(args, " "), line)
+		}
+	}
+}
+
+// snag run --help states every exit status the command can return.
+func TestRunHelpExitCodes(t *testing.T) {
+	out := mustCLI(t, "run", "--help")
+	flat := strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"the command's own status", "128+N", "killed by signal N", "125 when snag itself failed"} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("run --help does not mention %q:\n%s", want, out)
+		}
+	}
+	if codeRunFailure != 125 {
+		t.Errorf("codeRunFailure = %d, help says 125", codeRunFailure)
+	}
+}

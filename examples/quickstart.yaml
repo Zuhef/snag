@@ -1,0 +1,39 @@
+# The README quick start as a config file: one HTTP proxy in front of
+# "python3 -m http.server 8000 --bind 127.0.0.1" and the three headline
+# faults.
+#
+#   snag up -c examples/quickstart.yaml
+#   curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:18000/
+#
+# mobile-3g starts disabled so that the other two are easy to observe; turn
+# it on with "snag rule on mobile-3g".
+version: 1
+seed: 7                          # fixed seed: the same traffic gets the same faults
+
+proxies:
+  - name: web
+    protocol: http
+    listen: 127.0.0.1:18000
+    upstream: 127.0.0.1:8000
+
+rules:
+  # Delay every 4th request by 3 seconds.
+  - name: slow-every-4th
+    proxy: web
+    trigger: { every_nth: 4 }
+    actions:
+      - delay: { ms: 3000 }
+
+  # Corrupt 5% of payloads: 5% of responses get 1% of their bytes flipped.
+  - name: corrupt-5pct
+    proxy: web
+    trigger: { percent: 5 }
+    actions:
+      - corrupt_body: { percent_bytes: 1 }
+
+  # Simulate a 3G connection (150 ms RTT, 1600 Kbps down, 768 Kbps up).
+  - name: mobile-3g
+    proxy: web
+    enabled: false
+    actions:
+      - profile: { name: 3g }

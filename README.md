@@ -1,1 +1,1024 @@
 # snag
+
+snag is a reverse proxy that you put between a service and the things it
+depends on (an HTTP API, a gRPC service, a Postgres database, any TCP
+server) on your own machine or in CI. It forwards traffic unchanged until a
+rule tells it to inject a fault: latency, a bandwidth cap, a reset
+connection, an HTTP 503, a gRPC `UNAVAILABLE`, a corrupted body, a Postgres
+`40001 serialization_failure`. Rules are matched per protocol (HTTP method
+and path, gRPC service and method, SQL statement text) and can be changed
+while traffic flows, from the CLI, a terminal UI, a web dashboard, a REST
+API or a Go client. The point is to find out, before production does,
+whether your retries, timeouts, pools and error handling behave the way you
+think they do.
+
+- [Features](#features)
+- [Build from source](#build-from-source)
+- [Quick start](#quick-start-5-minutes)
+- [The three headline examples](#the-three-headline-examples)
+- [Pointing an application at snag](#pointing-an-application-at-snag)
+- [CI: snag run](#ci-snag-run)
+- [Go client in tests](#go-client-in-tests)
+- [Security model](#security-model)
+- [Limitations](#limitations)
+- [Project layout](#project-layout)
+- Reference: [docs/CONFIG.md](docs/CONFIG.md), [docs/CLI.md](docs/CLI.md), [docs/API.md](docs/API.md)
+
+## Features
+
+**Protocols.** One proxy per upstream, each with its own listen address:
+
+| Protocol | Client side | Upstream side |
+|---|---|---|
+| `http` | HTTP/1.x, plaintext | HTTP/1.1, plaintext or TLS |
+| `grpc` | HTTP/2 cleartext (h2c, prior knowledge) | h2c, or HTTP/2 over TLS |
+| `pg` | Postgres wire protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
+| `tcp` | any TCP stream | plaintext or TLS |
+
+**Faults.** Every action is listed with all its parameters in
+[docs/CONFIG.md](docs/CONFIG.md#actions).
+
+| Layer | Protocols | Actions |
+|---|---|---|
+| Connection (L4) | all | `latency` (with jitter, uniform or normal), `bandwidth`, `slicer`, `stall`, `reset_peer`, `slow_close`, `limit_data`, `corrupt_bytes`, `refuse`, `accept_delay`, `profile` (network preset); per proxy also `max_conns` and `enabled: false` (connections refused) |
+| HTTP | `http` | `delay`, `abort` (status, body, headers, `Retry-After`), `rate_limit` (token bucket), `delay_body`, `truncate`, `corrupt_body`, `json_mutate`, `set_headers`, `remove_headers`, `drop` |
+| gRPC | `grpc` | `delay`, `abort` (gRPC status code and message), `deadline` (`DEADLINE_EXCEEDED` after the call's own `grpc-timeout`), `reset_stream`, `set_headers`, `remove_headers` |
+| Postgres | `pg` | `pg_error` (any SQLSTATE, at startup or per statement, ERROR or FATAL), `pg_delay`, `pg_terminate` |
+
+**Matching.** HTTP method, path glob, host glob and header globs; gRPC
+service and method globs and metadata globs; Postgres statement regexp
+(RE2, case-insensitive). A rule targets one proxy or every proxy (`"*"`).
+
+**Triggers.** `always`, `percent`, `every_nth`, `first_n`, `after_n`,
+`window` (on/off duty cycle) and `header` (opt-in per request; the header
+value can override the status or delay, as in `x-snag-fault: abort=503`).
+
+**Counter scopes.** `every_nth`, `first_n`, `after_n` and `rate_limit`
+count per rule, per route (HTTP method and path, gRPC method, or SQL
+statement fingerprint) or per client connection.
+
+**Presets.** Run `snag preset ls` for the full table.
+
+- Network profiles (RTT, down/up Kbps): `2g`, `edge`, `3gslow`, `3g`,
+  `3gfast`, `slow-4g`, `4g`, `lte`, `dsl`, `cable`. The figures come from
+  `@sitespeed.io/throttle`, and `slow-4g` from Lighthouse's mobile preset.
+- HTTP: `http-500`, `http-503-burst`, `http-429-retry-after`,
+  `http-slow-response`, `openai-429`, `anthropic-529-overloaded`,
+  `anthropic-429-rate-limit`, `github-403-secondary-rate-limit`. All but
+  `http-slow-response` (a delay of 3 s +/- 500 ms) answer with a simulated
+  response marked with an `X-Snag-Simulated: true` header.
+- Postgres SQLSTATE: `serialization_failure` (40001), `deadlock_detected`
+  (40P01), `query_canceled` (57014), `lock_not_available` (55P03),
+  `read_only_sql_transaction` (25006), `unique_violation` (23505),
+  `disk_full` (53100), `too_many_connections` (53300, startup),
+  `cannot_connect_now` (57P03, startup), `admin_shutdown` (57P01),
+  `idle_in_transaction_session_timeout` (25P03), `connection_failure`
+  (08006).
+
+**Live control.** Every change goes through one control API and is applied
+atomically. A rule change never touches a listener or drops a connection.
+A proxy change restarts only that proxy's listener, and its in-flight
+connections get 2 seconds to finish. Changing a connection-level rule
+(`latency`, `profile`, ...) also reshapes connections that are already open,
+so pooled connections see it too.
+
+- CLI: `snag rule add|set|on|off|rm`, `snag preset apply`, `snag panic`, ...
+- Terminal UI: `snag tui`
+- Web dashboard, embedded in the binary and served by `snag up`
+- REST API under `/v1` and a WebSocket event stream: [docs/API.md](docs/API.md)
+- Go client: `github.com/zuhef/snag/pkg/client`
+- Panic switch: `snag panic on` bypasses every rule at once, including the
+  shaping of open connections.
+
+**CI mode.** `snag run -c ci.yaml -- go test ./...` starts the proxies,
+runs your command with `SNAG_API` and `SNAG_TOKEN` set, writes a JSON
+and/or JUnit XML report of which rules fired, and exits with the
+command's status.
+
+**Deterministic decisions.** Each rule has its own random generator seeded
+from the global `seed` and the rule name. Per-request jitter and corruption
+and per-connection shaping are seeded from the seed and the request or
+connection ID. With a fixed seed, the same traffic in the same order gets
+the same faults. `snag up` prints the seed, and `snag run` records it in
+its report.
+
+**Observability.** Every HTTP request, gRPC call and inspected Postgres
+statement produces exactly one decision event (`pass` or `fault`, naming
+the rules and actions that took effect). Connections produce
+`conn_open`/`conn_close` events, proxy problems produce `error` events, and
+configuration changes produce `config` events. Events are kept in a
+10,000-entry ring buffer (`snag log`, `GET /v1/log`), streamed over
+WebSocket and optionally appended to a JSONL file (`log.file`). Prometheus
+metrics are served at `/metrics` (with the same token authentication as the
+rest of the API).
+
+## Build from source
+
+Requirements: the Go 1.27.5 toolchain. Node.js is only needed if you change
+the dashboard.
+
+```sh
+export GOTOOLCHAIN=go1.27.5
+go build -o snag ./cmd/snag
+./snag version
+```
+
+The built dashboard lives in `internal/webui/dist` and is embedded with
+`go:embed`, so a plain `go build` includes it. Rebuild it with
+`bash scripts/build-web.sh` (runs `npm ci` and `npm run build` in `web/`)
+only when you change the code under `web/`, then run `go build` again.
+
+For dashboard work, `npm run dev` in `web/` starts the Vite dev server on
+`http://127.0.0.1:5173` and proxies the API to `SNAG_DEV_API` (default
+`http://127.0.0.1:8475`). Open `http://127.0.0.1:5173/auth?t=<token>` once
+to log in. The dev proxy presents only requests from its own page as
+same-origin to the API. Mutations and WebSocket upgrades from any other
+origin, such as a page on another local port, keep their `Origin` and the
+API refuses them with 403. The dev server only vouches for a loopback
+`Host` (`127.0.0.1`, `localhost`, `[::1]`) on the port it listens on.
+
+`SNAG_BIN=/path/to/snag npm run e2e` in `web/` drives every dashboard
+screen in Chromium (Playwright) against a real snag. Its screenshots go
+to `SNAG_E2E_SHOTS` if set, used as given; otherwise each run makes a new
+private directory with mkdtemp (`$TMPDIR/snag-e2e-shots-XXXXXX`, mode
+0700), never a fixed name in a shared `/tmp` that another local user
+could create first. The run prints the directory and keeps it.
+
+`snag version` reports `dev` unless the version is set at link time:
+
+```sh
+go build -ldflags "-X main.version=v0.1.0 -X main.commit=$(git rev-parse HEAD) -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o snag ./cmd/snag
+```
+
+Without `-X main.commit`, the commit comes from the VCS information Go
+records in the binary, or `unknown`.
+
+## Quick start (5 minutes)
+
+This walk-through uses Python's built-in web server as the upstream and
+`curl` as the client. The commands are for Linux (`sha256sum`, GNU
+`base64`). Put the `snag` binary on your `PATH` first.
+
+**1. Start an upstream** that serves a file of about 400 KB:
+
+```sh
+mkdir snag-demo && cd snag-demo
+head -c 300000 /dev/urandom | base64 > payload.txt
+python3 -m http.server 8000 --bind 127.0.0.1 &
+```
+
+**2. Write a config** with one HTTP proxy, listening on port 18000 and
+forwarding to port 8000. The fixed seed makes the random decisions
+repeatable.
+
+```sh
+cat > snag.yaml <<'EOF'
+version: 1
+seed: 7
+proxies:
+  - name: web
+    protocol: http
+    listen: 127.0.0.1:18000
+    upstream: 127.0.0.1:8000
+EOF
+snag validate -c snag.yaml
+```
+
+```
+snag.yaml: ok (1 proxies, 0 rules)
+```
+
+**3. Start snag** in a second terminal (same directory):
+
+```sh
+snag up -c snag.yaml
+```
+
+```
+Dashboard: http://127.0.0.1:8475/auth?t=<token>
+PROXY  PROTOCOL  LISTEN           UPSTREAM        STATUS
+web    http      127.0.0.1:18000  127.0.0.1:8000  listening
+Seed: 7
+```
+
+The `Dashboard:` URL contains the API token, so do not paste it anywhere
+public. snag's own log lines go to stderr, including the path of the token
+file the client commands read. Keep this terminal open. The remaining
+commands run in the first terminal.
+
+**4. Send a request through the proxy:**
+
+```sh
+curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:18000/payload.txt
+```
+
+```
+200 0.010600s
+```
+
+**5. Delay every 4th request by 3 seconds:**
+
+```sh
+snag rule add --name slow-4th --proxy web --trigger every_nth=4 --action delay.ms=3000
+for i in 1 2 3 4 5 6 7 8; do
+  curl -s -o /dev/null -w "request $i: %{http_code} %{time_total}s\n" http://127.0.0.1:18000/payload.txt
+done
+```
+
+```
+added rule slow-4th on web: on, trigger every_nth=4, actions delay
+request 1: 200 0.002024s
+request 2: 200 0.001900s
+request 3: 200 0.001830s
+request 4: 200 3.001861s
+request 5: 200 0.001756s
+request 6: 200 0.001339s
+request 7: 200 0.001218s
+request 8: 200 3.002174s
+```
+
+Change the delay while traffic flows with
+`snag rule set slow-4th 'actions[0].delay.ms=1500'`. Then turn the rule off:
+
+```sh
+snag rule off slow-4th
+```
+
+**6. Corrupt 5% of payloads.** The rule fires on 5% of responses, and in a
+response it fires on it flips each byte with a probability of 1%:
+
+```sh
+snag rule add --name corrupt-5pct --proxy web --trigger percent=5 --action corrupt_body.percent_bytes=1
+GOOD=$(sha256sum < payload.txt)
+bad=0
+for i in $(seq 1 100); do
+  [ "$(curl -s http://127.0.0.1:18000/payload.txt | sha256sum)" = "$GOOD" ] || bad=$((bad+1))
+done
+echo "corrupted responses: $bad of 100"
+snag log --kind fault --limit 3
+```
+
+You will see a count close to 5. Each corrupted response is one `fault`
+event naming the rule, the action and the number of bytes changed;
+`--limit 3` prints at most three of them:
+
+```
+corrupted responses: 4 of 100
+23:59:27.841 fault      web conn=37 req=37 [corrupt-5pct/corrupt_body] GET /payload.txt status=200 dur=2.7ms bytes=405264 corrupt_body 4067 bytes
+...
+```
+
+```sh
+snag rule off corrupt-5pct
+```
+
+**7. Simulate a 3G connection.** The `3g` profile adds 75 ms of latency in
+each direction (150 ms RTT) and caps the bandwidth at 1600 Kbps down and
+768 Kbps up:
+
+```sh
+snag preset apply 3g --proxy web
+curl -s -o /dev/null -w '%{http_code} %{size_download} bytes %{time_total}s\n' http://127.0.0.1:18000/payload.txt
+```
+
+```
+added rule 3g on web: on, trigger always, actions profile
+200 405264 bytes 2.181462s
+```
+
+**8. Open the dashboard.** Open the `Dashboard:` URL that `snag up`
+printed in a browser. It exchanges the token for a session cookie and
+redirects to `/`. The dashboard shows the proxies and their rules, lets you
+toggle rules, adjust their values and add rules from presets, and shows
+live statistics and the decision log. It uses the same API as the CLI, so
+changes made in one appear in the other.
+
+**9. Open the terminal UI** in another terminal:
+
+```sh
+snag tui
+```
+
+It shows the proxies, the rules of the selected proxy with a slider for the
+selected rule's values, live statistics and the decision log. Press `?` for
+the key list. The main keys are: `space` toggles a rule, `-` and `+` move
+the slider (`_` and `>` move it ten steps), `tab` selects the next value,
+`P` toggles panic mode, `n` adds a rule from a preset, `e` edits the rule
+as YAML in `$VISUAL` or `$EDITOR`, `s` exports the config, `/` filters the
+log and `q` quits.
+
+**10. Panic.** Bypass every rule at once, then resume:
+
+```sh
+snag panic on
+curl -s -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:18000/payload.txt
+snag panic off
+```
+
+```
+panic: on
+200 0.001611s
+panic: off
+```
+
+**11. Export** the running configuration, including the rules added from
+the CLI, as YAML that `snag up -c` or `snag import -f` accepts:
+
+```sh
+snag export -o snag-live.yaml
+```
+
+```
+exported configuration to snag-live.yaml
+```
+
+Stop snag with Ctrl-C in its terminal, and stop the Python server with
+`kill %1`.
+
+## The three headline examples
+
+The quick start built these from the CLI. As config, for an HTTP proxy named
+`web`:
+
+```yaml
+rules:
+  # Delay every 4th request by 3 seconds.
+  - name: slow-every-4th
+    proxy: web
+    trigger: { every_nth: 4 }
+    actions:
+      - delay: { ms: 3000 }
+
+  # Corrupt 5% of payloads: 5% of responses get 1% of their bytes flipped.
+  - name: corrupt-5pct
+    proxy: web
+    trigger: { percent: 5 }
+    actions:
+      - corrupt_body: { percent_bytes: 1 }
+
+  # Simulate a 3G connection.
+  - name: mobile-3g
+    proxy: web
+    actions:
+      - profile: { name: 3g }
+```
+
+The same rules from the CLI, against a running `snag up`. Rule names are
+unique per configuration, so after the quick start run
+`snag rule rm corrupt-5pct` first, or the second command fails with
+`409 rule already exists`:
+
+```sh
+snag rule add --name slow-every-4th --proxy web --trigger every_nth=4 --action delay.ms=3000
+snag rule add --name corrupt-5pct --proxy web --trigger percent=5 --action corrupt_body.percent_bytes=1
+snag preset apply 3g --proxy web --name mobile-3g
+```
+
+[examples/quickstart.yaml](examples/quickstart.yaml) holds the quick-start
+proxy with these three rules (`mobile-3g` starts disabled there). Variations:
+
+- "Every 4th" counts all requests the rule matches. Add `scope: route` to
+  count each method and path separately, or `scope: connection` to count
+  per client connection. Narrow the rule with `match`, for example
+  `match: { method: POST, path: "/v1/orders*" }`.
+- For gRPC use `delay` the same way. For Postgres use
+  `pg_delay: { ms: 3000 }`, which delays every 4th statement.
+- `corrupt_body` is HTTP only. On any protocol,
+  `corrupt_bytes: { percent: 5 }` flips one byte in 5% of the chunks read
+  from the connection. Against TLS streams that only produces handshake or
+  record errors.
+- `profile` works on every protocol and also slows down connections that
+  are already open.
+
+## Pointing an application at snag
+
+snag is a reverse proxy: you change the address your application uses for a
+dependency to snag's `listen` address. Use `127.0.0.1` or `localhost`.
+An `http` proxy answers `421` to requests whose `Host` is another name
+(see [Security model](#security-model)). To reach it by another name,
+such as an `/etc/hosts` entry or `host.docker.internal`, set
+`allow_remote: true` on that proxy. Clients that connect over a Unix socket
+bypass snag.
+
+| Protocol | What the application connects to |
+|---|---|
+| `http` | Base URL `http://127.0.0.1:18080`. The client always speaks plain HTTP to snag. If the real upstream is HTTPS, set `tls: { upstream: true }` and snag makes the TLS connection. The `Host` header sent upstream is the upstream address from the config. |
+| `grpc` | Target `127.0.0.1:19090` with plaintext (insecure) transport credentials. snag speaks h2c with prior knowledge to the client. Upstream TLS is set with `tls: { upstream: true }`. |
+| `pg` | DSN `postgres://user:password@127.0.0.1:15432/dbname?sslmode=disable`. See below for TLS. |
+| `tcp` | `127.0.0.1:16379` (or whatever `listen` says) wherever the client takes a host and port. |
+
+A gRPC client in Go (grpc-go):
+
+```go
+conn, err := grpc.NewClient("127.0.0.1:19090",
+	grpc.WithTransportCredentials(insecure.NewCredentials()))
+```
+
+**Postgres and TLS.** With the default `pg: { client_tls: deny }`, snag
+answers the client's SSL request with "no", so the session continues in
+plaintext between the client and snag and every statement can be
+inspected. `sslmode=disable`, `allow` and `prefer` (libpq's default) work.
+`sslmode=require` and `verify-*` fail:
+
+```
+psql: error: connection to server at "127.0.0.1", port 15432 failed: server does not support SSL, but SSL was required
+```
+
+Authentication (cleartext, MD5, SCRAM-SHA-256 without channel binding) is
+relayed untouched. For TLS between snag and the database, set
+`tls: { upstream: true }`. snag then requires the server to accept TLS and
+verifies its certificate. With `pg: { client_tls: passthrough }` the
+client's TLS session is relayed byte for byte to the server. Only
+connection-level actions can apply then, and rules with Postgres actions on
+such a proxy are rejected. `passthrough` cannot be combined with
+`tls.upstream`.
+
+Drivers tested against the pg proxy: pgx (Go), psycopg 3 (Python),
+node-postgres and pgJDBC. gRPC has been tested with grpc-go clients only.
+
+## CI: snag run
+
+`snag run` starts the proxies of a config and a private control API
+(127.0.0.1, random port, token never written to disk, no dashboard). It runs
+your command with `SNAG_API` and `SNAG_TOKEN` set and forwards SIGINT and
+SIGTERM to it. When the command exits, snag writes the reports and exits
+with the command's status.
+
+```sh
+snag run -c ci.yaml --report snag-report.json --junit snag-junit.xml -- go test ./...
+```
+
+Exit status of `snag run`:
+
+| Status | Meaning |
+|---|---|
+| the command's status | the command ran; snag passes its exit code through |
+| 128+N | the command was killed by signal N (for example 143 for SIGTERM) |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run), invalid config, a listen port in use, command not found, a report that could not be written |
+
+The JSON report has the snag version, seed, start and finish times, the
+command, its exit code, per-proxy statistics (requests, passes, faults,
+errors, connections, latency histogram, faults by action) and, for every
+rule, how often it fired by action. The JUnit report is one `testsuite`
+named `snag` with a `command` test case (failed when the command exited
+non-zero) and one test case per rule (skipped when the rule never fired).
+To replay a failing run, pass the reported seed with `--seed`.
+
+[examples/ci.yaml](examples/ci.yaml) is a starting point. A GitHub Actions
+job that builds snag from source and runs the tests through it:
+
+```yaml
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: zuhef/snag   # where your copy of snag lives
+          path: snag-src
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+      - name: Build snag
+        run: cd snag-src && go build -o "$RUNNER_TEMP/snag" ./cmd/snag
+      - name: Tests under chaos
+        run: |
+          "$RUNNER_TEMP/snag" run -c ci.yaml \
+            --report snag-report.json --junit snag-junit.xml \
+            -- go test ./...
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snag-reports
+          path: |
+            snag-report.json
+            snag-junit.xml
+```
+
+## Go client in tests
+
+`pkg/client` talks to the control API. `client.FromEnv` reads `SNAG_API`
+(default `http://127.0.0.1:8475`) and `SNAG_TOKEN`, falling back to the
+token file of `snag up`. `client.WithFault` adds a rule (always enabled)
+and returns a function that removes it again. `client.MustFault(t, c, rule)`
+does the same and registers the removal with `t.Cleanup`.
+
+```go
+package checkout_test
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/zuhef/snag/pkg/client"
+)
+
+func TestClientTimesOutOnSlowUpstream(t *testing.T) {
+	c, err := client.FromEnv() // SNAG_API and SNAG_TOKEN, set by snag run
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	remove, err := client.WithFault(context.Background(), c, client.Rule{
+		Name:    "slow-web",
+		Proxy:   "web",
+		Actions: []client.Action{{Delay: &client.DelayAction{MS: 2000}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove()
+
+	hc := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := hc.Get("http://127.0.0.1:18000/")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("request succeeded; want a client timeout")
+	}
+}
+```
+
+`client.Rule` and the other config types are aliases of the server's own
+types, so every field in [docs/CONFIG.md](docs/CONFIG.md) is available.
+Set `Enabled: true` on `Rule` literals you pass to `AddRule` (the zero
+value means disabled). `WithFault` and `MustFault` enable the rule
+themselves. Run `go doc github.com/zuhef/snag/pkg/client` for the full API,
+including `PatchRule`, `SetPanic`, `Stats`, `Log` and the `Events` stream.
+
+## Security model
+
+snag can reconfigure itself to open listeners and forward to arbitrary
+hosts, so its control API is locked to the local user by default.
+
+- **Loopback only.** The control API listens on `127.0.0.1:8475` unless
+  `api.listen` or `--api` says otherwise. A non-loopback address is refused
+  unless `snag up --allow-remote-api` is given, in which case a warning is
+  logged. Proxy listeners must also be loopback addresses unless the proxy
+  sets `allow_remote: true`; a proxy listener that still ends up on a
+  non-loopback address is refused. A bare `:port` always means
+  `127.0.0.1:port`. `localhost` binds `127.0.0.1` only (proxy listeners
+  bind it without resolving the name, so a hosts file or DNS answer
+  cannot move them to another address), and the CLI, TUI
+  and Go client connect to `127.0.0.1` when the API host is `localhost`
+  instead of resolving it. On dual-stack hosts `localhost` resolves to
+  `::1` first, where another local user could listen on snag's port and
+  collect the token.
+- **Token.** `snag up` uses `SNAG_TOKEN` if it is set (that token is not
+  written anywhere). Otherwise it generates 32 random bytes (43 base64url
+  characters) and writes them to `$XDG_STATE_HOME/snag/token`, or
+  `~/.local/state/snag/token` when `XDG_STATE_HOME` is unset. The directory
+  is created with mode 0700 and the file is written atomically with mode
+  0600. snag refuses a token directory that is a symlink, owned by another
+  user or writable by group or others. The file is written only after the
+  API port is bound. A `snag up` that fails to start (for example because
+  snag already runs on that port) leaves the running instance's token file
+  alone. The last instance to start owns the file. Client commands refuse a token file
+  whose permissions are looser than 0600. Tokens are compared in constant time and
+  never logged. The only place the token is printed is the `Dashboard:`
+  line of `snag up` on stdout.
+- **Requests.** Every endpoint except `GET /auth` needs
+  `Authorization: Bearer <token>` or a dashboard session cookie. The `Host`
+  header must be `127.0.0.1`, `localhost` or `[::1]` with the API port,
+  otherwise the response is 421. This blocks DNS rebinding. State-changing
+  requests and WebSocket upgrades with an `Origin` header other than
+  `http://<that host>` get 403. Request bodies are limited to 1 MiB,
+  headers to 64 KiB, and every response carries a strict
+  Content-Security-Policy and `X-Frame-Options: DENY`. Wrong tokens are
+  rate limited (429).
+- **Dashboard login.** `GET /auth?t=<token>` checks the token, sets the
+  cookie `snag_session` (random 256-bit session ID; `HttpOnly`,
+  `SameSite=Strict`, `Path=/`, no expiry, so it ends with the browser
+  session) and answers `303` to `/`, so the token leaves the address bar.
+  Browsers send cookies to every port of a host, so any other service on
+  `127.0.0.1` that the browser visits receives `snag_session`. The cookie
+  alone therefore only loads the dashboard page. The API (`/v1`,
+  `/metrics` and the event stream) also needs a second random value, the
+  session key, which `/auth` puts only in the redirect's fragment
+  (`/#session_key=...`, never sent to any server). The dashboard keeps it
+  in `localStorage`, which browsers scope by port, removes it from the
+  address bar and sends it with every request (`X-Snag-Session-Key`, or
+  the `session_key` query parameter of the WebSocket upgrade). Requests
+  authenticated by cookie must also send `X-Snag-CSRF: 1` to change
+  anything. The dashboard does both. `/auth` refuses requests that
+  a browser marks as subresource loads (images, scripts, fetches), so other
+  pages cannot use it to guess tokens or to exhaust the login rate limit.
+- **Dashboard origin.** The dashboard's origin, `http://127.0.0.1:<port>`,
+  also belongs to whatever listened on that port before snag, for example
+  another local user's server while snag was down. Such a page could leave
+  long-lived cache entries (asset names are predictable) or a service
+  worker that would run inside the real dashboard. Three measures handle
+  this:
+  - A successful login (`/auth`) and dashboard 401s send
+    `Clear-Site-Data: "cache", "storage"`, which drops the origin's cached
+    responses and service workers. It does not clear cookies. 401s for
+    requests the browser marks as coming from another site or another
+    local port (`Sec-Fetch-Site: cross-site` or `same-site`) do not send
+    it: the session cookie is never sent on those, so any web page could
+    otherwise wipe the dashboard's session key and sign it out.
+  - Service worker script fetches get a 404 with the same header. That
+    removes a worker at its next update check, which browsers run when
+    the worker handles a page load.
+  - `index.html` loads its scripts and stylesheets with Subresource
+    Integrity.
+- **Logging and redaction.** Events never record `Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` or any header
+  whose name contains `token`, `secret`, `key`, `auth` or `password`. Paths
+  are logged without their query string. For Postgres, only the `user` and
+  `database` startup parameters are recorded, password and SASL messages
+  are never inspected, and statement text is recorded only with
+  `log.pg_statements: true` (normalized: literals replaced by `?`, at most
+  200 characters).
+- **Body capture is off by default.** With `log.capture_bodies: true`, HTTP
+  responses changed by a body action record the body before and after the
+  change, each capped at `log.max_body_bytes` (default 4096). Bodies are not
+  redacted. They can contain credentials or personal data, and they go to
+  the event log, the WebSocket stream and `log.file`. The JSONL file is
+  created with mode 0600.
+- **Event log file.** `log.file` is created with mode 0600 and an existing
+  file is narrowed to 0600. On Unix snag opens it without following a
+  symbolic link and without waiting on a FIFO, and refuses to start when
+  the path is a symlink, a FIFO, socket or device (other than
+  `/dev/null`), a file owned by another user, or a file with more than one
+  hard link. This stops another local user who can write to the
+  directory from redirecting, reading or blocking the event log. Symlinks
+  such as `/dev/stdout` are refused too; use `snag log --follow --json` to stream
+  events instead.
+- **Exported configuration.** `snag export -o FILE` and the TUI's `s`
+  export write the running configuration unredacted, including
+  `set_headers` values such as an injected `Authorization` header. A new
+  file is created with mode 0600. Replacing an existing file keeps that
+  file's permissions, so a file you restricted is never loosened (and one
+  that was already world-readable stays so). The `snag run` reports
+  (`--report`, `--junit`) are created with mode 0644 minus your umask, and
+  also keep the permissions of a file they replace.
+- **Terminal output.** Rule and proxy fields, preset text and captured
+  traffic can contain terminal control characters. The CLI replaces
+  control and format characters with `?` in tables and text lines, the
+  TUI strips them, YAML output (`rule get`, `export`) escapes control
+  characters, and `--json` output (`rule ls`, `rule get`, `proxy ls`,
+  `preset ls`, `log`) writes DEL, the C1 controls U+0080-U+009F (8-bit CSI
+  and OSC) and format characters such as bidi overrides as `\uXXXX`
+  escapes, so printing it cannot send escape sequences to the terminal.
+  Tools that decode the JSON, such as `jq -r`, print the decoded
+  characters again, and the `snag run --report` file, which is written
+  for other programs, keeps them as they are.
+- **HTTP proxy Host check.** An `http` proxy answers `421 Misdirected
+  Request` and does not contact the upstream when the request's `Host` is
+  not an IP address, `localhost` or a name under `.localhost` (with any
+  port). Without this check, a web page that rebinds its own DNS name to
+  `127.0.0.1` could read upstream responses through the proxy: snag sends
+  the upstream its own address as `Host`, which defeats Host allowlists
+  such as Vite's or webpack-dev-server's, and would expose upstreams that
+  only your machine can reach (VPN, TLS-only). `allow_remote: true` on a
+  proxy turns the check off for that proxy. Refused requests produce an
+  `error` event.
+- **Upstream TLS** verifies certificates by default (system roots, or
+  `ca_file`). `insecure_skip_verify: true` must be set explicitly and logs a
+  warning. `ca_file` must be a regular file (a symbolic link to one is
+  fine); it is opened without waiting on a FIFO, so a FIFO there is
+  refused instead of hanging config changes, panic mode and shutdown.
+- **Statement regexp cost.** Postgres `statement` patterns are RE2, so they
+  never backtrack, but their cost is the statement length times the size
+  of the compiled program, and counted repetitions such as `[^z]{1000}`
+  expand into that many instructions. snag bounds both: the distinct
+  statement patterns of a config may compile to at most 8192 instructions
+  together (sized before anything is compiled, so a small hostile config
+  cannot exhaust memory; identical patterns, such as a YAML alias reused by
+  many rules, are parsed, compiled and matched once), and only the first
+  16 KiB of a statement are matched. Case-insensitive parsing walks every
+  code point of a character-class range, so the distinct patterns are also
+  limited to 32 KiB and 64 ranges with an escaped or non-ASCII upper end,
+  checked on the text before parsing. In the worst case, a config at those
+  limits costs one to two seconds of CPU per statement and about a second
+  to validate and compile (`POST /v1/panic` waits for an apply in progress
+  to finish); ordinary patterns cost microseconds.
+- **Glob cost.** Literal, prefix (`/v1/*`), suffix (`*.json`) and `*`
+  globs are plain string comparisons. Other globs, and every `host` glob,
+  run an automaton whose cost is the value length times one word per 64
+  pattern characters, and paths and header values can be up to 1 MiB. So
+  that a small hostile config cannot pin a core per request, the distinct
+  automaton globs of a config may use at most 4096 words together
+  (counted once per field; identical globs on the same field, such as a
+  YAML alias or header names that differ only in case, are matched once
+  per request, and each header is looked up once), they are matched only
+  against values of at most 64 KiB, and a rule may list at most 64
+  `match.headers`. A config at those limits costs up to about one to
+  two seconds of CPU per request (measured: 0.25 to 1 s); ordinary globs
+  cost microseconds. The
+  `scope: route` key, which for Postgres fingerprints the whole statement,
+  is computed once per request or statement, not once per rule.
+
+**`--allow-remote-api`.** This flag exposes the control API on a
+non-loopback address over plain HTTP. Anyone who can reach the port and
+read the token, which travels unencrypted, can add proxies that listen on
+your machine and forward to any host it can reach, and can read the
+decision log. The Host check still refuses DNS names, but accepts any IP
+literal on the API port. Do not use the flag on networks you do not
+control. To reach snag on another machine, use an SSH tunnel to its
+loopback API instead.
+
+## Limitations
+
+**General**
+
+- snag proxies at the application level and terminates TCP. There is no
+  packet loss: dropping bytes in a userspace proxy would corrupt the stream.
+  Use `stall`, `latency`, `limit_data` or `reset_peer` to approximate a bad
+  link, or kernel tools (tc netem) for real loss.
+- `tcp` proxies forward an abort as an abort. When the client or the
+  upstream connection fails (for example with a TCP reset), snag first
+  delivers the bytes it already read from that side, with the same
+  shaping as before an end of stream, and then resets both connections
+  (a TLS upstream gets no `close_notify` first), so the other peer sees
+  `ECONNRESET` and never a clean end of a truncated stream. Bytes still in snag's own socket send buffer when it
+  sends the reset can be lost, as with any reset. If a write to the other
+  peer fails, or a fault such as `limit_data` fires, while those bytes are
+  delivered, the connection ends at once, still with a reset; so does a
+  failed write to the aborting side that snag sees before the failed read.
+  The http, grpc and postgres proxies handle a client abort at their
+  protocol level instead.
+- `corrupt_bytes` on a TLS stream only causes handshake or record errors.
+  Corrupt at the HTTP level (`corrupt_body`) instead.
+- Decisions are deterministic for a given seed and *arrival order*.
+  Concurrent clients change the order, so `percent` decisions can land on
+  different requests between runs.
+- Only run configs you trust. `log.file` is an output path chosen by the
+  config: a config that names one of your own files, such as
+  `~/.bashrc`, makes snag append JSON event lines to it (and narrow it to
+  mode 0600). Event text includes values that clients and upstreams
+  control (paths, upstream host names in error details), so appending to
+  a shell startup file can run commands. snag cannot tell such a path
+  from a log file you meant to use.
+- Captured bodies are bounded in total, not only per event. The ring
+  buffer keeps at most 128 MiB of captured bodies, each WebSocket
+  subscriber 16 MiB (32 MiB more while a filter change is pending) and
+  the `log.file` queue 64 MiB; each of these may hold one body larger than
+  its budget when it holds no other. Over budget, older events keep
+  `body: {"truncated": true}` without `before` and `after`. These budgets
+  are never reached at the default `log.max_body_bytes` (4096). With the
+  maximum cap (64 MiB per side) and 64 WebSocket clients, snag can still
+  hold a few GiB of bodies, so raise the cap only as far as you need.
+- An event lists at most 64 applied `{rule, action}` entries. A request
+  that matches more (up to 1024 rules of 8 actions each) keeps the first
+  64 in `applied` and counts the rest in `applied_omitted`; this keeps a
+  config with many matching rules from filling memory with event data.
+  Rule statistics and `/metrics` still count every action, but a log or
+  stream filter on a rule only matches it among the kept entries (or
+  `rule`, the first one). `snag log` and the TUI show the omitted count as
+  `+N more`; the dashboard lists only the kept entries.
+- `GET /v1/log` (the dashboard and TUI backlog, `snag log`) answers at
+  most 32 MiB of JSON. JSON escaping makes some bodies up to six times
+  longer (each `<`, `>`, `&` or control character becomes `\u003c` and
+  the like), so a log with large captured bodies can exceed that. The
+  oldest events of such an answer then show `body: {"truncated": true}`
+  although the ring still holds their bodies (`snag log --follow` and
+  the dashboard's live stream show each body as it arrives), and if the
+  events do not fit even without bodies, the oldest ones are left out
+  (with `since_seq`, the newest ones, which the next page returns).
+- `log.file` and `api.listen` are read once at start. `snag import` and
+  `PUT /v1/config` accept new values and store them in the running config,
+  but they take effect only when snag is started again with a config that
+  contains them (snag does not write its config to disk; use
+  `snag export -o FILE` first).
+- A proxy that is not running although its spec did not change (for
+  example one that could not be restarted after a failed apply) is not
+  retried by later applies. Disable and enable it
+  (`snag proxy disable NAME && snag proxy enable NAME`).
+- The rates in `/v1/stats` (and the TUI and dashboard) are counts over the
+  last 60 seconds divided by 60, also during the first minute after start
+  or reset.
+- A glob that needs the automaton (one with `?`, a `*` inside the
+  pattern or at both ends, or any `host` glob) does not match a path,
+  host or header value longer than 64 KiB, even one it would otherwise
+  match. Literal, prefix, suffix and `*` globs match values of any
+  length.
+- Seeds are unsigned 64-bit integers. Generated seeds are usually above
+  2^53, which JavaScript's `JSON.parse` cannot represent exactly. The
+  dashboard reads the exact value from the raw response (and marks the
+  value with `≈` where it cannot); other JavaScript consumers of the API
+  may see a rounded seed. Set a smaller seed if that matters.
+
+**HTTP**
+
+- Clients must speak plain HTTP/1.x to snag (no TLS, no HTTP/2). snag makes
+  the TLS connection to the upstream, which it speaks HTTP/1.1 to.
+- `json_mutate` re-encodes the document: object keys come out sorted and
+  whitespace is lost. Bodies with a `Content-Encoding` other than identity,
+  and bodies that are not valid JSON, are passed through unmodified with an
+  `error` event.
+- `corrupt_body` flips each byte independently with probability
+  `percent_bytes/100`, so the number of changed bytes varies.
+- Actions that buffer the body (`json_mutate`, and `truncate` by
+  `fraction` when the length is unknown) are limited to 8 MiB. Larger
+  bodies pass through unmodified with an `error` event. `json_mutate`
+  also passes through, with an `error` event, documents with more than
+  262,144 values (counted as opening brackets, commas and colons, so a
+  key and its value count twice): decoding JSON costs far more memory than
+  its size. Mutating one document can still take about 65 MiB of memory
+  (its buffer, the decoded tree and the re-encoded copy). At most 4
+  documents with 16,384 or more values, or of 1 MiB or more, are decoded
+  at once across all proxies; others wait, and the wait counts towards the response time.
+  The CPU cost of one `json_mutate` is about linear in the document and
+  its number of paths (many deletes from one array do not copy the array
+  each time), and a long list of paths is abandoned when the client goes
+  away.
+  Every buffered response holds up to 8 MiB while it is processed, and
+  there is no global limit on that apart from `max_conns`. Streaming actions
+  (`truncate` by `bytes` or on a known length, `corrupt_body`,
+  `delay_body`) have no limit.
+- Body changes keep validators such as `ETag` unchanged.
+- The `Host` check of `http` proxies only stops pages that use DNS
+  rebinding from reading responses. A web page can still send blind
+  cross-origin requests to `http://127.0.0.1:<port>` (like any local
+  service), and `grpc`, `pg` and `tcp` proxies check nothing. Proxies with
+  `allow_remote: true` accept any `Host`.
+- Requests that Go's HTTP server rejects before snag's handler runs
+  (malformed requests, request headers over 1 MiB) get a 400 or 431 from
+  the server and produce no event.
+
+**gRPC**
+
+- Clients connect with h2c only (no TLS, no HTTP/1.1 upgrade).
+- Faults apply when a call starts, before anything is forwarded. There are
+  no faults between messages of a streaming call. Connection-level actions
+  still shape the stream throughout.
+- `reset_stream` sends RST_STREAM with INTERNAL_ERROR. grpc-go reports
+  `codes.Internal`.
+- `set_headers` and `remove_headers` do not edit response trailers.
+- Request metadata is limited to 64 KiB and 100 fields per call
+  (HTTP/2 counts name, value and 32 bytes per field, and the
+  pseudo-headers such as `:path` count as fields). snag advertises the
+  byte limit in its HTTP/2 settings, so most gRPC clients fail a call
+  over it themselves (grpc-go reports `codes.Internal`). Otherwise, and
+  for a call over the field limit, Go's HTTP/2 server answers with HTTP
+  431 (grpc-go reports `codes.Unknown`), or closes the connection with
+  PROTOCOL_ERROR when the block is far over the limit. Such calls never
+  reach rules or the upstream and produce no event. The names declared in
+  a `trailer` field and the request trailers are limited the same way,
+  each on its own (oversized trailers reset the stream).
+- Memory per call is bounded by HTTP/2 flow control and the metadata
+  limits, not by a global limit. When a client reads slowly or not at
+  all, the upstream can send at most 64 KiB ahead per call, which snag
+  holds along with a 32 KiB copy buffer. Each call also holds its request
+  metadata for its whole life: measured about 100 KiB per call at the
+  limit, and about 300 KiB when the client also declares and sends
+  request trailers at the limit. While a call's request stream is open
+  (client or bidirectional streaming), Go's HTTP/2 client also holds a
+  buffer of up to 512 KiB per call, sized by the upstream's advertised
+  frame size; a Go net/http upstream advertises 1 MiB frames, so measured
+  about 500 KiB per call. A client connection may have 1000 calls open,
+  so one connection can make snag hold about 400 MiB, or about 900 MiB
+  with open request streams to such an upstream. Response headers and
+  trailers from the upstream may each be up to 1 MiB per call.
+  `max_conns` is the only limit on the total.
+- The 64 KiB per-call window also limits each call's download rate to
+  about 64 KiB per round trip to the upstream (no limit worth noting on
+  loopback; about 1.3 MB/s at 50 ms).
+
+**Postgres**
+
+- snag never fakes transaction state. To inject an error, it replaces the
+  statement with a substitute that makes the real server fail at the same
+  point (a Simple Query becomes a syntax error on a nonce identifier, an
+  extended-protocol Execute targets a nonexistent portal, a simple COMMIT
+  becomes `ROLLBACK` followed by a failing cast), then swaps that error for
+  the injected one. As a result, the server log shows one error naming a
+  `snag_...` nonce for each injected error.
+- A COMMIT sent with the extended protocol (pgJDBC does this) is faulted
+  like any statement: the client sees the error and the transaction stays
+  failed (`E`) on both sides instead of ending. The client's next ROLLBACK
+  ends it.
+- With SQL-level `PREPARE` and `EXECUTE`, rules see the text of those
+  statements (`EXECUTE p`), not the text of the prepared statement, so a
+  `statement` match on the prepared SQL does not match its executions.
+- `statement` patterns see only the first 16 KiB of a statement. Text after
+  that never matches, and on longer statements `$`, `\z` and `\b` treat the
+  cut as the end of the text. The distinct `statement` patterns of a config
+  may total at most 32 KiB, contain at most 64 `-` characters followed by
+  `\` or a non-ASCII character, and compile to at most 8192 RE2
+  instructions together (`.{0,200}` is about 400, `[^z]{1000}` about 1000);
+  write bounded repetitions sparingly. Once one limit is exceeded, later
+  distinct patterns are not checked, so fix that error and validate again.
+  A statement already being matched finishes matching even if panic mode
+  is turned on or the rule is deleted meanwhile (bounded by these limits to
+  one to two seconds of CPU in the worst case).
+- Query or Parse messages over 16 MiB, statements evicted from the relay's
+  bounded tracking maps, and statements sent while 1024 substitutions are
+  already waiting for the server are executed without consulting the rules
+  and produce no event.
+- Nothing is injected in the middle of a COPY or between row-limited
+  fetches of one portal.
+- Statement-phase FATAL errors and `pg_terminate` are written to the
+  client immediately, ahead of responses still in flight.
+- `dur_ms` of a statement event is only the delay snag injected. snag does
+  not time the server's answer.
+- Startup faults produce one `fault` event without a request ID. Startups
+  that pass produce no event.
+- With `client_tls: passthrough`, only connection-level actions apply.
+
+**Control API and dashboard**
+
+- A service worker that another server registered on the API port before
+  snag started (see *Dashboard origin* under
+  [Security model](#security-model)) still sees the first dashboard login
+  after snag starts, including the `/auth?t=<token>` URL. That login's
+  `Clear-Site-Data` (or snag's answer to the worker's update check) then
+  removes the worker. That page may stay blank or show the other server's
+  content; open the `Dashboard:` URL again. The token of that run must be
+  considered leaked: restart snag to get a new one. Browsers without
+  `Clear-Site-Data` support keep such workers and cache entries.
+  Subresource Integrity still blocks poisoned assets, but not a cached
+  `/` page. If you suspect this, clear the site data of
+  `127.0.0.1:<port>` in the browser.
+- Each successful `snag up` with a generated token replaces the token file.
+  When two instances run, clients that read the file reach only the last
+  one started. Use `SNAG_TOKEN`, or the token in the other instance's
+  `Dashboard:` URL, for the other one.
+- Browsers do not scope cookies by port. Every other service on
+  `127.0.0.1` that the browser visits receives the `snag_session` cookie.
+  On its own it only loads the (public) dashboard page; the API also
+  needs the session key, which stays in the dashboard origin's
+  `localStorage` (see *Dashboard login*). A page served from another
+  local port can still overwrite the cookie, which logs the dashboard out
+  (open the `Dashboard:` URL again). Two snag instances on one host share
+  the cookie name, so logging in to one logs out the other.
+- The session key stays in the browser's `localStorage` for
+  `http://127.0.0.1:<port>` after the session ends. It is worthless then
+  (sessions end when snag stops), and a later login replaces it. Another
+  local user who serves that port while snag is down can read it, but
+  not use it.
+- Wrong Bearer tokens drain one process-wide bucket (30 attempts, refilled
+  at 10 per second). A local process that sends wrong tokens can make CLI
+  calls get 429 for a short time. Web pages cannot, because browsers do not
+  send an `Authorization` header cross-origin without a CORS preflight,
+  which the API never grants.
+- Requests that Go's HTTP server rejects before snag's handler runs
+  (malformed requests, headers over 64 KiB) get a plain 400 or 431 without
+  snag's security headers.
+- `PUT /v1/config` and `snag import` cannot change `api.listen` or
+  `log.file` of a running snag.
+- Clients do not authenticate the API server; they send the token to
+  whatever listens on the API address. Another local user who holds that
+  port while snag is down (the TUI keeps reconnecting, or `SNAG_API`
+  points at a stopped instance) receives the token and can answer with
+  anything, for example the YAML that `snag export -o` writes. A token
+  generated by `snag up` is useless once that instance has exited, but a
+  fixed `SNAG_TOKEN` stays valid across restarts: on shared machines,
+  prefer generated tokens, or rotate `SNAG_TOKEN` if snag was down while
+  clients were still using it. The token file is not removed at shutdown.
+- snag's own clients connect to `127.0.0.1` for `localhost`, but other
+  HTTP clients (curl, browsers, client libraries in other languages) may
+  try `::1` first, where another local user can listen on the same port.
+  Use `http://127.0.0.1:<port>` (as printed in the `Dashboard:` line)
+  with such clients, and `[::1]` only for an API bound to `::1`. Go
+  clients built with `client.WithHTTPClient` use their own dialer and do
+  not get this mapping.
+
+**Terminal UI.** Tested in tmux and in a pseudo-terminal with
+`TERM=xterm-256color` only.
+
+**Not implemented.** snag does not terminate client TLS (no local CA or
+HTTPS interception), has no scenario timelines that chain rules over time
+(only the per-rule `window` trigger), no record and replay, no
+frame-level WebSocket or SSE faults, no per-message faults inside gRPC
+streams, no OpenTelemetry export and no kernel-level packet loss.
+
+## Project layout
+
+```
+cmd/snag/                 CLI (cobra); wires the packages together
+internal/rules/           config schema, strict decoding, validation, compiled RuleSet, triggers, seeded RNG
+internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE presets (data only)
+internal/events/          events, ring buffer, pub/sub, JSONL sink, statistics, Prometheus output, redaction
+internal/l4/              connection shaping: latency, bandwidth, slicer, stall, reset, limit, corrupt
+internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS
+internal/adapter/         interface between the proxy manager and the protocol adapters
+internal/adapters/httpx/  HTTP/1.1 reverse proxy and HTTP faults
+internal/adapters/grpcx/  gRPC proxy (h2c in; h2c or TLS out) and gRPC faults
+internal/adapters/pg/     Postgres wire-protocol relay and error injection
+internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres fault bridge
+internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
+internal/webui/           embedded dashboard build (dist/)
+internal/tui/             terminal UI; talks only to pkg/client
+pkg/client/               public Go client for the control API
+web/                      dashboard source (Svelte, TypeScript, Vite)
+scripts/                  build-web.sh, pg-test-server.sh, integration.sh, bench.sh
+test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, TCP,
+                          snag run, security, determinism, soak, benchmark) and Postgres driver
+                          checks (psycopg, node-postgres, pgJDBC)
+examples/                 example configs
+docs/                     reference documentation
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

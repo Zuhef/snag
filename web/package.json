@@ -1,0 +1,23 @@
+{
+  "name": "snag-dashboard",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Web dashboard for snag, embedded into the snag binary",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p tsconfig.json --noEmit",
+    "e2e": "node e2e/ui.cjs"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "svelte": "5.60.2",
+    "svelte-check": "4.7.9",
+    "typescript": "6.0.3",
+    "vite": "8.4.2"
+  }
+}

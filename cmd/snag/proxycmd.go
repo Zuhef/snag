@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/spf13/cobra"
+
+	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/pkg/client"
+)
+
+// newProxyCmd builds "snag proxy" and its subcommands.
+func newProxyCmd(cf *clientFlags) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "proxy",
+		Short: "Manage proxies of a running snag",
+		Args:  noArgs,
+		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
+	addClientFlags(cmd, cf)
+	cmd.AddCommand(
+		newProxyAddCmd(cf),
+		newProxyLsCmd(cf),
+		&cobra.Command{
+			Use:     "rm NAME...",
+			Aliases: []string{"remove", "delete"},
+			Short:   "Remove proxies (rules must not reference them)",
+			Args:    minArgs(1),
+			RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
+				for _, name := range args {
+					if err := c.DeleteProxy(ctx, name); err != nil {
+						return fmt.Errorf("remove proxy %s: %w", name, err)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "removed proxy %s\n", name)
+				}
+				return nil
+			}),
+		},
+		newProxyEnableCmd(cf, true),
+		newProxyEnableCmd(cf, false),
+	)
+	return cmd
+}
+
+// proxyAddOptions holds the flags of snag proxy add.
+type proxyAddOptions struct {
+	name, protocol, listen, upstream string
+	allowRemote, disabled            bool
+	maxConns                         int
+	tlsUpstream, tlsInsecure         bool
+	tlsServerName, tlsCAFile         string
+	pgClientTLS                      string
+}
+
+// spec builds the ProxySpec the flags describe.
+func (o *proxyAddOptions) spec() rules.ProxySpec {
+	p := rules.ProxySpec{
+		Name:        o.name,
+		Protocol:    rules.Protocol(o.protocol),
+		Listen:      o.listen,
+		Upstream:    o.upstream,
+		AllowRemote: o.allowRemote,
+		MaxConns:    o.maxConns,
+		Enabled:     !o.disabled,
+	}
+	if o.tlsUpstream || o.tlsInsecure || o.tlsServerName != "" || o.tlsCAFile != "" {
+		p.TLS = &rules.TLSSpec{
+			Upstream:           o.tlsUpstream,
+			ServerName:         o.tlsServerName,
+			CAFile:             o.tlsCAFile,
+			InsecureSkipVerify: o.tlsInsecure,
+		}
+	}
+	if o.pgClientTLS != "" {
+		p.PG = &rules.PGOptions{ClientTLS: o.pgClientTLS}
+	}
+	return p
+}
+
+// newProxyAddCmd builds "snag proxy add".
+func newProxyAddCmd(cf *clientFlags) *cobra.Command {
+	o := &proxyAddOptions{}
+	cmd := &cobra.Command{
+		Use:   "add --name NAME --protocol tcp|http|grpc|pg --listen ADDR --upstream HOST:PORT",
+		Short: "Add a proxy and start its listener",
+		Example: `  snag proxy add --name pg-main --protocol pg --listen :15432 --upstream 127.0.0.1:5432
+  snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream`,
+		Args: noArgs,
+		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
+			v, err := c.AddProxy(ctx, o.spec())
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "added proxy %s (%s) %s -> %s [%s]\n",
+				clean(v.Name), v.Protocol, clean(listenAddr(v.Listen, viewStatus(v))), clean(upstreamLabel(v.ProxySpec)), clean(viewStatus(v).label(v.Enabled)))
+			return nil
+		}),
+	}
+	f := cmd.Flags()
+	f.StringVar(&o.name, "name", "", "proxy name ([a-z0-9][a-z0-9-]{0,62})")
+	f.StringVar(&o.protocol, "protocol", string(rules.ProtocolTCP), "protocol: tcp, http, grpc or pg")
+	f.StringVar(&o.listen, "listen", "", "listen address; a bare :port means 127.0.0.1:port")
+	f.StringVar(&o.upstream, "upstream", "", "upstream host:port")
+	f.BoolVar(&o.allowRemote, "allow-remote", false, "allow a non-loopback listen address")
+	f.IntVar(&o.maxConns, "max-conns", 0, "maximum concurrent client connections (0 = unlimited)")
+	f.BoolVar(&o.disabled, "disabled", false, "create the proxy disabled (connections refused)")
+	f.BoolVar(&o.tlsUpstream, "tls-upstream", false, "connect to the upstream with TLS")
+	f.StringVar(&o.tlsServerName, "tls-server-name", "", "server name to verify on the upstream certificate")
+	f.StringVar(&o.tlsCAFile, "tls-ca-file", "", "PEM file of CA certificates for the upstream")
+	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
+	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default) or passthrough")
+	for _, name := range []string{"name", "listen", "upstream"} {
+		_ = cmd.MarkFlagRequired(name)
+	}
+	return cmd
+}
+
+// viewStatus converts the API status of a proxy.
+func viewStatus(v *client.ProxyView) statusInfo {
+	return statusInfo{listening: v.Status.Listening, addr: v.Status.Addr, err: v.Status.Error, conns: v.Status.ActiveConns}
+}
+
+// newProxyLsCmd builds "snag proxy ls".
+func newProxyLsCmd(cf *clientFlags) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:     "ls",
+		Aliases: []string{"list"},
+		Short:   "List proxies with their status",
+		Args:    noArgs,
+		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
+			ps, err := c.Proxies(ctx)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), ps)
+			}
+			t := newTable(cmd.OutOrStdout(), "NAME", "PROTOCOL", "LISTEN", "UPSTREAM", "STATUS", "CONNS")
+			for i := range ps {
+				st := viewStatus(&ps[i])
+				t.row(ps[i].Name, string(ps[i].Protocol), listenAddr(ps[i].Listen, st), upstreamLabel(ps[i].ProxySpec), st.label(ps[i].Enabled), itoa(st.conns))
+			}
+			return t.flush()
+		}),
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	return cmd
+}
+
+// newProxyEnableCmd builds "snag proxy enable" (on) or "snag proxy disable".
+func newProxyEnableCmd(cf *clientFlags, on bool) *cobra.Command {
+	use, short := "enable NAME...", "Enable proxies (start listening)"
+	if !on {
+		use, short = "disable NAME...", "Disable proxies (stop listening; connections are refused)"
+	}
+	return &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  minArgs(1),
+		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
+			for _, name := range args {
+				v, err := c.Proxy(ctx, name)
+				if err != nil {
+					return fmt.Errorf("proxy %s: %w", name, err)
+				}
+				spec := v.ProxySpec
+				if spec.Enabled != on {
+					spec.Enabled = on
+					if v, err = c.PutProxy(ctx, name, spec); err != nil {
+						return fmt.Errorf("proxy %s: %w", name, err)
+					}
+				}
+				st := viewStatus(v)
+				if on && !st.listening {
+					return errors.New("proxy " + name + " is enabled but not listening: " + clean(st.err))
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "proxy %s %s\n", name, st.label(v.Enabled))
+			}
+			return nil
+		}),
+	}
+}

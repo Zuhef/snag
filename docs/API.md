@@ -1,0 +1,471 @@
+# Control API reference
+
+`snag up` and `snag run` serve a control API over plain HTTP on a loopback
+address (default `127.0.0.1:8475`). The CLI, the terminal UI, the web
+dashboard and the Go client (`pkg/client`) all use it. This reference
+follows `internal/api` (`doc.go` and the handlers). The schema of proxies,
+rules and configs is in [CONFIG.md](CONFIG.md).
+
+- [Authentication](#authentication)
+- [Request rules and errors](#request-rules-and-errors)
+- [Endpoints](#endpoints)
+- [Examples](#examples)
+- [Events](#events)
+- [WebSocket stream](#websocket-stream)
+- [Statistics and metrics](#statistics-and-metrics)
+
+## Authentication
+
+Every endpoint except `GET /auth` needs one of:
+
+- `Authorization: Bearer <token>`. Only the `Bearer` scheme counts. Other
+  schemes are ignored (they neither authenticate nor replace a cookie).
+- The `snag_session` cookie issued by `GET /auth?t=<token>` (the
+  dashboard's login), plus, outside the dashboard pages, that session's
+  key (see *Session key* below).
+
+The token is `SNAG_TOKEN` when `snag up` was started with it. Otherwise
+`snag up` generates one and writes it to `$XDG_STATE_HOME/snag/token`, or
+`~/.local/state/snag/token` (directory 0700, file 0600), once the API port
+is bound. A `snag up` that fails to start (for example because the port is
+in use by a running snag) leaves the file alone. The last instance to start
+owns the file. In a shell:
+
+```sh
+TOKEN=$(cat "${XDG_STATE_HOME:-$HOME/.local/state}/snag/token")
+API=http://127.0.0.1:8475
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/state
+```
+
+`snag run` passes its own token to the command it runs as `SNAG_TOKEN`, and
+the API address as `SNAG_API`. That token is never written to disk.
+
+**Dashboard login.** `GET /auth?t=<token>` (also `HEAD`) checks the token,
+sets `snag_session=<random 256-bit id>; Path=/; HttpOnly; SameSite=Strict`
+(no expiry: it ends with the browser session) and answers
+`303 See Other` with `Location: /#session_key=<key>`:
+
+```
+$ curl -s -i "$API/auth?t=$TOKEN" | grep -iE '^(HTTP|location|set-cookie|clear-site-data)'
+HTTP/1.1 303 See Other
+Clear-Site-Data: "cache", "storage"
+Location: /#session_key=<key>
+Set-Cookie: snag_session=<id>; Path=/; HttpOnly; SameSite=Strict
+```
+
+**Session key.** Browsers send cookies to every port of a host, so every
+other service on `127.0.0.1` that the browser visits receives
+`snag_session`. The cookie alone therefore authenticates only the
+dashboard pages (`/`, `/assets/*`). Requests to `/v1` and `/metrics`
+authenticated by cookie, of any method, also need the session key: a
+second random 256-bit value that `/auth` sends only in the redirect's
+fragment, which the browser never sends to a server. Send it as
+`X-Snag-Session-Key: <key>`, or, on the WebSocket upgrade of `/v1/events`
+(browsers cannot set headers there), as the query parameter
+`session_key=<key>`, which the server removes before it reads the filter
+(given twice, it counts as missing). A missing or wrong key is 401. The
+dashboard keeps the key in its origin's `localStorage`, which browsers
+scope by port, and removes it from the address bar. Bearer requests need
+no key.
+
+The `Clear-Site-Data` header makes the browser drop cached responses and
+service workers of the dashboard origin before it follows the redirect.
+That origin (`http://127.0.0.1:<port>`) also belongs to whatever served the
+port before snag. Dashboard pages answered with 401 carry the same header,
+unless the browser marks the request as coming from another site or port
+(`Sec-Fetch-Site: cross-site` or `same-site`): the session cookie is never
+sent on those, and clearing the origin's storage there would let any page
+sign the dashboard out.
+
+Requests a browser marks as subresource loads (`Sec-Fetch-Dest` other than
+`document`, or `Sec-Fetch-Mode` other than `navigate`) are refused with 403
+before the token is checked. Cookie-authenticated requests that change
+state must also send `X-Snag-CSRF: 1` (403 otherwise). At most 1024
+sessions are kept; when full, the oldest is dropped. Sessions do not
+survive a restart.
+
+**Rate limiting.** Wrong tokens drain a token bucket (30 attempts, refilled
+at 10 per second). There is one bucket for `Authorization: Bearer` and one
+for `/auth?t=`. While a bucket is empty, requests that present a token on
+that channel get 429 with `Retry-After` and the token is not checked.
+Session cookies are not rate limited.
+
+## Request rules and errors
+
+These checks run on every request, in this order:
+
+| Check | Failure |
+|---|---|
+| `Host` is `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>` with the API's port (brackets only around IPv6). With `--allow-remote-api`, any IP literal on that port is also accepted; DNS names never are. | 421 |
+| No `Service-Worker` header: snag serves no service worker, so a worker script fetch is refused (with `Clear-Site-Data: "cache", "storage"`, which also drops a worker registered earlier by another server on that port). | 404 |
+| On `POST`, `PUT`, `PATCH`, `DELETE` and WebSocket upgrades: `Origin`, when present, equals `http://<Host>`. | 403 |
+| Credentials (see above; cookie requests outside the dashboard pages also need the session key). | 401 (with `WWW-Authenticate: Bearer realm="snag"`), 429 |
+| Cookie-authenticated mutations carry `X-Snag-CSRF: 1`. | 403 |
+
+Other limits: request bodies at most 1 MiB (413); a YAML body whose keys
+and values exceed 1 MiB once its aliases are expanded is refused with 400
+`document too large (more than 1048576 bytes after alias expansion)`
+(`/v1/validate` answers `ok: false` with that error); request headers at most
+64 KiB, `ReadHeaderTimeout` 5s, `ReadTimeout` and `WriteTimeout` 30s (none
+on the WebSocket), `IdleTimeout` 120s.
+
+Request bodies: JSON bodies need `Content-Type: application/json` (a body
+sent without any Content-Type is treated as JSON). Where YAML is accepted,
+`application/yaml`, `application/x-yaml`, `text/yaml` and `text/x-yaml`
+select it. Any other type is 415. Note that `curl -d` sends
+`application/x-www-form-urlencoded`, so pass `-H 'Content-Type: application/json'`.
+Decoding is strict: unknown fields are errors.
+
+Every response carries:
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+X-Frame-Options: DENY
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+```
+
+and `Cache-Control: no-store` on `/v1`, `/auth` and `/metrics`. The
+dashboard's `index.html` loads its scripts and stylesheets with Subresource
+Integrity (`integrity="sha384-..."`, added when it is served), so a cache
+entry planted under an asset's name by an earlier server on the port is not
+used.
+
+**Errors** are JSON:
+
+```json
+{"error": "message", "field": "path.of.the.field"}
+```
+
+| Status | When |
+|---|---|
+| 400 | Malformed body, unknown field or wrong type (`field` names it), YAML body over 1 MiB after alias expansion, bad query parameter. |
+| 401 | Missing or wrong credentials. |
+| 403 | Foreign `Origin`, missing `X-Snag-CSRF`, `/auth` subresource request. |
+| 404 | Unknown proxy or rule name, unknown `/v1` path, service worker script fetch. |
+| 405 | Method not allowed on that path. |
+| 409 | Name already in use, or a listener could not be bound (the reason is in `error`). |
+| 413 | Body over 1 MiB. |
+| 415 | Unsupported Content-Type (for example YAML on PATCH). |
+| 421 | `Host` not allowed. |
+| 422 | The document decoded but failed validation. |
+| 426 | `/v1/events` requested without a WebSocket upgrade. |
+| 429 | Failed-authentication limit reached. |
+
+A 422 lists every problem. `field` repeats the first one. For endpoints
+that address one proxy or rule, paths are relative to that object; for
+whole configs they are absolute (`rules[2].actions[0].abort.status`):
+
+```json
+{"error":"validation failed","field":"actions[0].abort.status","errors":[{"field":"actions[0].abort.status","error":"must be 100..599"}]}
+```
+
+## Endpoints
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/state` | | `{version, seed, panic, proxies: [ProxyView], rules: [Rule]}` |
+| GET | `/v1/proxies` | | `[ProxyView]` |
+| POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
+| GET | `/v1/proxies/{name}` | | ProxyView |
+| PUT | `/v1/proxies/{name}` | ProxySpec (JSON or YAML; `name` empty or equal) | ProxyView |
+| DELETE | `/v1/proxies/{name}` | | 204; 422 if rules still reference it |
+| GET | `/v1/rules` | | `[Rule]` in evaluation order |
+| POST | `/v1/rules` | Rule (JSON or YAML) | 201 Rule (appended); 409 if the name exists |
+| GET | `/v1/rules/{name}` | | Rule |
+| PUT | `/v1/rules/{name}` | Rule (JSON or YAML; `name` empty or equal) | Rule, position kept |
+| PATCH | `/v1/rules/{name}` | RFC 7396 merge patch (JSON only) | Rule |
+| DELETE | `/v1/rules/{name}` | | 204 |
+| POST | `/v1/rules/{name}/enable` | | Rule |
+| POST | `/v1/rules/{name}/disable` | | Rule |
+| POST | `/v1/panic` | `{"on": true}` | `{panic, version}` |
+| POST | `/v1/reset` | | `{version}`: every rule disabled, counters and statistics reset, proxies kept |
+| GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
+| PUT | `/v1/config` | Config (YAML or JSON) | `{version}`: the whole config replaced in one step |
+| POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
+| GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...]}` |
+| GET | `/v1/stats` | | statistics snapshot (see below) |
+| GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `since_seq` |
+| GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind` |
+| GET | `/metrics` | | Prometheus text format 0.0.4 |
+| GET | `/auth?t=<token>` | | 303 to `/#session_key=<key>` with the session cookie |
+| GET | `/`, `/assets/*` | | dashboard (not with `--no-ui` or under `snag run`); unknown non-API paths serve the dashboard's `index.html` |
+
+`ProxyView` is a ProxySpec plus its runtime status:
+
+```json
+{"name":"web","protocol":"http","listen":"127.0.0.1:18000","upstream":"127.0.0.1:8000","enabled":true,
+ "status":{"listening":true,"addr":"127.0.0.1:18000","active_conns":0,"error":""}}
+```
+
+Every successful change records one `config` event and increases the
+rule-set `version` (`/v1/panic` does not change the version). Changes are
+atomic: a change that fails validation or cannot bind a listener leaves
+everything as it was.
+
+**PATCH** follows RFC 7396. Objects merge, `null` deletes a member, and
+arrays, such as `actions`, are replaced whole, so send the complete
+`actions` list. Because members merge, switching the trigger kind needs the
+old kind set to `null`: `{"trigger":{"every_nth":null,"percent":5}}`.
+Otherwise the result has two kinds and fails validation. The name cannot
+change. Content-Type `application/merge-patch+json` or `application/json`.
+YAML gets 415. (`snag rule set` builds these patches for you, including
+index-addressed list edits.)
+
+**PUT /v1/config** replaces everything in one step. Proxies whose spec did
+not change keep running with their connections. A seed of `0` keeps the
+current seed. `api.listen` and `log.file` are stored but take effect only
+after a restart.
+
+**POST /v1/validate** decides what it got by shape: an object with a
+top-level `actions` key is a rule, one with `protocol`, `upstream` or
+`listen` is a proxy, anything else is a whole config. A rule or proxy is
+validated inside a copy of the current config (replacing the one with the
+same name, else appended), so references to proxies resolve. Nothing is
+applied. Decoding errors are listed up to 1 MiB of field paths and
+messages; a last entry with an empty `field` counts the rest
+(`N more errors not shown ...`).
+
+**GET /v1/log** returns events from the 10,000-entry ring buffer, oldest
+first. `limit` defaults to 200 (at most 10,000). `since_seq=N` returns only
+events with `seq > N`. `proxy`, `rule` and `kind` filter (each at most 128
+bytes). Without `since_seq` the newest `limit` matching events are
+returned, with it the oldest `limit` after `N`.
+
+The encoded answer is at most 32 MiB. JSON escaping makes some captured
+bodies up to six times longer (`<` becomes `\u003c`), so with large bodies
+(a raised `log.max_body_bytes`) the answer can exceed that. Then the oldest
+events of the answer carry `body: {"truncated": true}` instead of their
+bodies (the ring keeps them, and the WebSocket stream sends each body as it
+arrives), and if the events do not fit even without bodies, the oldest are
+left out; with `since_seq`, the newest are left out instead, so the next
+page (`since_seq` = the last `seq` received) continues without a gap.
+
+## Examples
+
+All examples assume `TOKEN` and `API` as set above and a proxy named `web`.
+
+Add a rule (JSON):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"slow-4th","proxy":"web","trigger":{"every_nth":4},"actions":[{"delay":{"ms":3000}}]}' \
+  $API/v1/rules
+```
+
+```json
+{"name":"slow-4th","proxy":"web","enabled":true,"trigger":{"every_nth":4},"scope":"rule","actions":[{"delay":{"ms":3000}}]}
+```
+
+Add a rule (YAML file):
+
+```sh
+cat > rule.yaml <<'EOF'
+name: corrupt-5pct
+proxy: web
+trigger: { percent: 5 }
+actions:
+  - corrupt_body: { percent_bytes: 1 }
+EOF
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/yaml" \
+  --data-binary @rule.yaml $API/v1/rules
+```
+
+Change the delay (send the whole `actions` list):
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/merge-patch+json" \
+  -d '{"actions":[{"delay":{"ms":1500}}]}' $API/v1/rules/slow-4th
+```
+
+Switch the trigger from `every_nth` to `percent`:
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/merge-patch+json" \
+  -d '{"trigger":{"every_nth":null,"percent":25}}' $API/v1/rules/slow-4th
+```
+
+```json
+{"name":"slow-4th","proxy":"web","enabled":true,"trigger":{"percent":25},"scope":"rule","actions":[{"delay":{"ms":1500}}]}
+```
+
+Disable a rule, panic on and off, reset:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/rules/slow-4th/disable
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"on":true}' $API/v1/panic
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"on":false}' $API/v1/panic
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/reset
+```
+
+Output, run after the examples above (`version` counts configuration
+changes, so the numbers depend on what came before; panic does not change
+it):
+
+```json
+{"name":"slow-4th","proxy":"web","enabled":false,"trigger":{"percent":25},"scope":"rule","actions":[{"delay":{"ms":1500}}]}
+{"panic":true,"version":6}
+{"panic":false,"version":6}
+{"version":7}
+```
+
+Export and replace the config:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Accept: application/yaml" $API/v1/config > snag-live.yaml
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/yaml" \
+  --data-binary @snag-live.yaml $API/v1/config
+```
+
+Validate without applying:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"bad","proxy":"web","actions":[{"abort":{"status":700}}]}' $API/v1/validate
+```
+
+```json
+{"ok":false,"kind":"rule","errors":[{"field":"actions[0].abort.status","error":"must be 100..599"}]}
+```
+
+Errors:
+
+```
+$ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d '{"name":"bad","proxy":"web","actions":[{"abort":{"stauts":500}}]}' $API/v1/rules
+{"error":"unknown field (known fields: status, body, content_type, headers, retry_after_s, code, message)","field":"actions[0].abort.stauts"}      # 400
+$ curl -s $API/v1/state
+{"error":"unauthorized: send Authorization: Bearer \u003ctoken\u003e or open the dashboard URL printed by snag up"}      # 401
+$ curl -s -H "Authorization: Bearer $TOKEN" -H "Host: snag.example:8475" $API/v1/state
+{"error":"unexpected Host header; use 127.0.0.1, localhost or [::1] with the API port"}      # 421
+```
+
+Recent faults:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/log?limit=20&kind=fault"
+```
+
+With a session cookie instead of the token (as the dashboard does):
+
+```sh
+curl -s -c cookies.txt -o /dev/null "$API/auth?t=$TOKEN"
+curl -s -b cookies.txt -H "X-Snag-CSRF: 1" -H "Content-Type: application/json" \
+  -d '{"on":false}' $API/v1/panic
+```
+
+## Events
+
+`/v1/log`, the WebSocket stream, `snag log --json` and `log.file` use the
+same event object:
+
+| Field | Meaning |
+|---|---|
+| `seq` | Monotonic sequence number. |
+| `time` | When the event was published (RFC 3339). |
+| `kind` | `fault`, `pass`, `conn_open`, `conn_close`, `error` or `config`. |
+| `proxy`, `protocol`, `conn_id` | Where it happened. |
+| `req_id` | Set on HTTP request, gRPC call and Postgres statement events. Absent on connection-level events. |
+| `rule`, `action` | The first rule and action that took effect (mirrors `applied[0]`). |
+| `applied` | Every `{rule, action}` that took effect, in order, up to 64 entries. |
+| `applied_omitted` | Number of further entries left out of `applied` (absent when none). Statistics still count them; `rule` filters only match the entries kept. |
+| `detail` | Redacted detail text, at most 512 bytes. |
+| `method`, `path` | HTTP method and path without query string; for gRPC `method` is `grpc` and `path` is `/pkg.Service/Method`. |
+| `status` | HTTP status or gRPC code sent to the client. |
+| `sqlstate` | SQLSTATE of an injected Postgres error. |
+| `dur_ms` | Duration as seen by snag (request end to end, connection lifetime; for Postgres statements only the injected delay). |
+| `bytes` | Response body bytes (HTTP), response message bytes (gRPC), bytes relayed in both directions (`conn_close`). |
+| `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
+
+Every HTTP request, gRPC call and inspected Postgres statement produces
+exactly one terminal event: `fault` if at least one action took effect,
+otherwise `pass`. Connection-level faults produce `fault` events without
+`req_id`. Proxy errors (upstream unreachable, body over the mutation cap,
+protocol violations) produce `error` events.
+
+```json
+{"seq":13,"time":"2026-12-09T00:02:30.735966069Z","kind":"fault","proxy":"raw","protocol":"tcp","conn_id":4,"rule":"raw-lat","action":"latency","detail":"latency up","applied":[{"rule":"raw-lat","action":"latency"}]}
+```
+
+## WebSocket stream
+
+`GET /v1/events?proxy=&rule=&kind=` upgrades to a WebSocket. It needs the
+same authentication as the rest of the API and a matching `Origin` if one
+is sent. The query parameters set the initial filter: each is optional,
+appears at most once and is at most 128 bytes, and an empty value matches
+anything. Any other parameter, or an invalid value, is answered 400 before
+the upgrade. Without an upgrade the answer is 426. The server subscribes
+before completing the upgrade, so no matching event published after the
+handshake is missed. At most 64 streams can be open at once.
+
+Server-to-client text frames:
+
+| Frame | When |
+|---|---|
+| `{"type":"event","event":{...}}` | Each event matching the filter. |
+| `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot). |
+| `{"type":"state","version":N,"panic":B}` | At connect, and when the rule-set version or panic mode changes. |
+| `{"type":"dropped","n":N}` | The client was too slow and N events were lost. |
+
+The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"..."}`
+at any time to replace the filter. The server subscribes with the new
+filter before it drops the old one, so around the switch events matching
+either filter can arrive, each exactly once and in `seq` order. Clients
+must still filter locally. Client messages are limited to 4 KiB. The
+server pings every 20 seconds and closes with 1001 ("going away") on
+shutdown.
+
+Command-line equivalent: `snag log --follow --json`. From Node.js 22
+(whose built-in `WebSocket` accepts a `headers` option):
+
+```js
+const ws = new WebSocket(`${process.env.API.replace("http", "ws")}/v1/events?kind=pass`, {
+  headers: { Authorization: `Bearer ${process.env.TOKEN}` },
+});
+ws.onmessage = (m) => {
+  const f = JSON.parse(m.data);
+  if (f.type === "event") console.log(f.event.kind, f.event.method, f.event.path);
+};
+```
+
+From Go, `client.Events` returns the same frames (see `go doc
+github.com/zuhef/snag/pkg/client Client.Events`).
+
+## Statistics and metrics
+
+`GET /v1/stats` returns `{time, since, seq, sink_dropped, sink_errors,
+proxies, rules}`. `since` is the start or the last reset. Per proxy:
+`requests`, `passes`, `faults`, `conn_faults` (connection-level faults),
+`errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`,
+`faults_by_action`, `latency` (`bounds_ms` 1, 5, 10, 25, 50, 100, 250, 500,
+1000, 2500, 5000, 10000; cumulative `counts` with a final +Inf entry;
+`sum_ms`; `count`) and `rates` (`requests`, `faults`, `errors` per second:
+counts of the last 60 seconds divided by 60). Per rule: `fired`,
+`by_action` and `last_fired`. Each map holds at most 4096 keys; later keys
+are counted under `_other`.
+
+`GET /metrics` serves the same data in Prometheus text format 0.0.4, with
+names prefixed `snag_`: `snag_events_total`, `snag_sink_dropped_total`,
+`snag_sink_errors_total`, `snag_requests_total`, `snag_passes_total`,
+`snag_faults_total`, `snag_conn_faults_total`, `snag_errors_total`,
+`snag_connections_opened_total`, `snag_connections_closed_total`,
+`snag_connections_active`, `snag_bytes_total`,
+`snag_faults_by_action_total`, the histogram `snag_request_duration_ms`,
+`snag_rule_fired_total` and `snag_rule_last_fired_timestamp_seconds`.
+After them come the standard process gauges: `go_goroutines`,
+`go_memstats_heap_inuse_bytes`, `process_start_time_seconds` and, on Linux
+only, `process_open_fds` and `process_resident_memory_bytes`. They are
+cheap to collect (no stop-the-world, two small `/proc` reads) and a value
+that cannot be read is left out rather than reported as 0.
+
+```
+$ curl -s -H "Authorization: Bearer $TOKEN" $API/metrics | grep snag_requests_total
+# HELP snag_requests_total Terminal requests (HTTP/gRPC requests and Postgres statements), passed or faulted.
+# TYPE snag_requests_total counter
+snag_requests_total{proxy="web"} 5
+```
+
+`/metrics` needs the token like every other endpoint. A Prometheus scrape
+job can send it with `authorization: { credentials_file: <token file> }`.

@@ -1,0 +1,207 @@
+// Wire types of the snag control API (internal/api, internal/rules,
+// internal/events). Fields the server omits when zero are optional.
+
+export type Protocol = 'tcp' | 'http' | 'grpc' | 'pg';
+export const PROTOCOLS: readonly Protocol[] = ['tcp', 'http', 'grpc', 'pg'];
+
+export interface TLSSpec {
+  upstream?: boolean;
+  server_name?: string;
+  ca_file?: string;
+  insecure_skip_verify?: boolean;
+}
+
+export interface ProxySpec {
+  name: string;
+  protocol: Protocol;
+  listen: string;
+  upstream: string;
+  allow_remote?: boolean;
+  max_conns?: number;
+  enabled: boolean;
+  tls?: TLSSpec;
+  pg?: { client_tls?: string };
+}
+
+export interface ProxyStatus {
+  listening: boolean;
+  addr: string;
+  active_conns: number;
+  error: string;
+}
+
+export interface ProxyView extends ProxySpec {
+  status: ProxyStatus;
+}
+
+export interface Match {
+  method?: string;
+  path?: string;
+  host?: string;
+  headers?: Record<string, string>;
+  grpc_service?: string;
+  grpc_method?: string;
+  statement?: string;
+  direction?: string;
+}
+
+export interface Trigger {
+  always?: boolean;
+  percent?: number;
+  every_nth?: number;
+  first_n?: number;
+  after_n?: number;
+  header?: string;
+  window?: { on: string; off: string };
+}
+
+export type ActionParams = Record<string, unknown>;
+/** A single-key object: {"<kind>": {params}}. */
+export type Action = Record<string, ActionParams>;
+
+export interface Rule {
+  name: string;
+  proxy: string;
+  enabled: boolean;
+  match?: Match;
+  trigger?: Trigger;
+  scope?: string;
+  actions: Action[];
+}
+
+/** GET /v1/state. seed is kept as the exact decimal text (uint64). */
+export interface State {
+  version: number;
+  seed: string;
+  seedExact: boolean;
+  panic: boolean;
+  proxies: ProxyView[];
+  rules: Rule[];
+}
+
+export interface FieldError {
+  field: string;
+  error: string;
+}
+
+export interface ValidateResult {
+  ok: boolean;
+  kind: string;
+  errors: FieldError[];
+}
+
+export interface BodyDiff {
+  encoding?: string;
+  before?: string;
+  after?: string;
+  truncated?: boolean;
+}
+
+export interface Applied {
+  rule: string;
+  action: string;
+}
+
+export interface SnagEvent {
+  seq: number;
+  time: string;
+  kind: string;
+  proxy: string;
+  protocol: string;
+  conn_id: number;
+  req_id?: number;
+  rule?: string;
+  action?: string;
+  detail?: string;
+  method?: string;
+  path?: string;
+  status?: number;
+  sqlstate?: string;
+  dur_ms?: number;
+  bytes?: number;
+  body?: BodyDiff;
+  applied?: Applied[];
+}
+
+export const EVENT_KINDS = ['fault', 'pass', 'error', 'conn_open', 'conn_close', 'config'] as const;
+
+export interface Histogram {
+  bounds_ms: number[];
+  counts: number[];
+  sum_ms: number;
+  count: number;
+}
+
+export interface ProxyStats {
+  requests: number;
+  passes: number;
+  faults: number;
+  conn_faults: number;
+  errors: number;
+  conns_opened: number;
+  conns_closed: number;
+  conns_active: number;
+  bytes: number;
+  faults_by_action: Record<string, number>;
+  latency: Histogram;
+  rates: { requests: number; faults: number; errors: number };
+}
+
+export interface RuleStats {
+  fired: number;
+  by_action: Record<string, number>;
+  last_fired: string;
+}
+
+export interface Snapshot {
+  time: string;
+  since: string;
+  seq: number;
+  sink_dropped: number;
+  sink_errors: number;
+  proxies: Record<string, ProxyStats>;
+  rules: Record<string, RuleStats>;
+}
+
+export interface NetworkProfile {
+  name: string;
+  rtt_ms: number;
+  down_kbps: number;
+  up_kbps: number;
+  source: string;
+  note?: string;
+}
+
+export interface HTTPPreset {
+  name: string;
+  description: string;
+  trigger?: Trigger;
+  actions: Action[];
+}
+
+export interface PGPreset {
+  name: string;
+  sqlstate: string;
+  phase: string;
+  severity: string;
+  message: string;
+  description: string;
+}
+
+export interface PresetCatalog {
+  network: NetworkProfile[];
+  http: HTTPPreset[];
+  pg: PGPreset[];
+}
+
+export interface EventFilter {
+  proxy: string;
+  rule: string;
+  kind: string;
+}
+
+export type ServerFrame =
+  | { type: 'event'; event: SnagEvent }
+  | { type: 'stats'; stats: Snapshot }
+  | { type: 'state'; version: number; panic: boolean }
+  | { type: 'dropped'; n: number };

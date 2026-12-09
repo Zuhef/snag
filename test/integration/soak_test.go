@@ -1,0 +1,505 @@
+//go:build integration
+
+package integration
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// procSample is a resource snapshot of a process, read from /proc.
+type procSample struct {
+	Label   string
+	Threads int
+	FDs     int
+	RSSKiB  int
+	Active  float64 // snag_connections_active summed over proxies; -1 = not read
+}
+
+func (s procSample) String() string {
+	str := fmt.Sprintf("%-8s threads=%d fds=%d rss=%.1fMiB", s.Label, s.Threads, s.FDs, float64(s.RSSKiB)/1024)
+	if s.Active >= 0 {
+		str += fmt.Sprintf(" active_conns=%g", s.Active)
+	}
+	return str
+}
+
+// sampleProc is readProc that fails the test on error. Call it only from
+// the test goroutine.
+func sampleProc(t testing.TB, pid int, label string) procSample {
+	t.Helper()
+	s, err := readProc(pid, label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// readProc reads Threads and VmRSS from /proc/PID/status and counts
+// /proc/PID/fd.
+func readProc(pid int, label string) (procSample, error) {
+	s := procSample{Label: label}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return s, fmt.Errorf("read /proc status: %w", err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(v)
+		if len(f) == 0 {
+			continue
+		}
+		switch k {
+		case "Threads":
+			s.Threads, _ = strconv.Atoi(f[0])
+		case "VmRSS":
+			s.RSSKiB, _ = strconv.Atoi(f[0])
+		}
+	}
+	ents, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	if err != nil {
+		return s, fmt.Errorf("read /proc fd: %w", err)
+	}
+	s.FDs = len(ents)
+	return s, nil
+}
+
+// activeConns sums snag_connections_active from /metrics.
+func activeConns(t testing.TB, p *snagProc) float64 {
+	t.Helper()
+	b, err := p.Client.Metrics(ctxFor(t, 10*time.Second))
+	if err != nil {
+		t.Fatalf("metrics: %v", err)
+	}
+	return sumMetric(b, "snag_connections_active")
+}
+
+// sumMetric sums every sample of a metric family in Prometheus text.
+func sumMetric(text []byte, name string) float64 {
+	var sum float64
+	sc := bufio.NewScanner(bytes.NewReader(text))
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, name) {
+			continue
+		}
+		rest := line[len(name):]
+		if rest == "" || (rest[0] != '{' && rest[0] != ' ') {
+			continue
+		}
+		f := strings.Fields(line)
+		v, err := strconv.ParseFloat(f[len(f)-1], 64)
+		if err == nil {
+			sum += v
+		}
+	}
+	return sum
+}
+
+// soakCounters counts what the traffic workers saw.
+type soakCounters struct {
+	httpOK, httpFault, httpErr atomic.Int64
+	tcpOK, tcpErr              atomic.Int64
+	// tcpErrUnexpected counts TCP errors that raw-reset cannot explain:
+	// dial failures, and errors while the rule was off (with a grace
+	// period after it was switched off).
+	tcpErrUnexpected     atomic.Int64
+	resetOn              atomic.Bool
+	resetGraceUntil      atomic.Int64 // unix nanoseconds
+	pgOK, pgFault, pgErr atomic.Int64
+}
+
+func (c *soakCounters) String() string {
+	return fmt.Sprintf("http ok=%d fault=%d err=%d | tcp echo ok=%d err=%d (unexplained by raw-reset %d) | pg ok=%d fault=%d err=%d",
+		c.httpOK.Load(), c.httpFault.Load(), c.httpErr.Load(), c.tcpOK.Load(), c.tcpErr.Load(), c.tcpErrUnexpected.Load(),
+		c.pgOK.Load(), c.pgFault.Load(), c.pgErr.Load())
+}
+
+// tcpError records a TCP echo error and whether raw-reset explains it.
+func (c *soakCounters) tcpError(t *testing.T, err error) {
+	c.tcpErr.Add(1)
+	if c.resetOn.Load() || time.Now().UnixNano() < c.resetGraceUntil.Load() {
+		return
+	}
+	if n := c.tcpErrUnexpected.Add(1); n <= 5 {
+		t.Logf("tcp echo error while raw-reset was off: %v", err)
+	}
+}
+
+// soakTraffic runs mixed HTTP, TCP and Postgres traffic until ctx ends and
+// closes every client connection before returning.
+func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.ConnConfig, cnt *soakCounters) {
+	var wg sync.WaitGroup
+	webAddr, rawAddr := snag.Addr("web"), snag.Addr("raw")
+	tr := &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 8, DisableCompression: true}
+	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; ctx.Err() == nil; i++ {
+				path := "/s"
+				if i%5 == 0 {
+					path = "/big?n=20000"
+				}
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+webAddr+path, nil)
+				resp, err := hc.Do(req)
+				if err != nil {
+					if ctx.Err() == nil {
+						cnt.httpErr.Add(1)
+					}
+					continue
+				}
+				_, err = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				switch {
+				case err != nil && ctx.Err() == nil:
+					cnt.httpErr.Add(1)
+				case resp.StatusCode == 200:
+					cnt.httpOK.Add(1)
+				default:
+					cnt.httpFault.Add(1)
+				}
+			}
+		}(w)
+	}
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			msg := bytes.Repeat([]byte("soak"), 256)
+			buf := make([]byte, len(msg))
+			for ctx.Err() == nil {
+				d := net.Dialer{Timeout: 5 * time.Second}
+				c, err := d.DialContext(ctx, "tcp", rawAddr)
+				if err != nil {
+					if ctx.Err() == nil {
+						cnt.tcpErr.Add(1)
+						if cnt.tcpErrUnexpected.Add(1) <= 5 {
+							t.Logf("tcp dial: %v", err)
+						}
+					}
+					continue
+				}
+				stop := context.AfterFunc(ctx, func() { c.Close() })
+				for i := 0; i < 20 && ctx.Err() == nil; i++ {
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					if _, err := c.Write(msg); err != nil {
+						if ctx.Err() == nil {
+							cnt.tcpError(t, err)
+						}
+						break
+					}
+					if _, err := io.ReadFull(c, buf); err != nil {
+						if ctx.Err() == nil {
+							cnt.tcpError(t, err)
+						}
+						break
+					}
+					if !bytes.Equal(buf, msg) {
+						cnt.tcpError(t, fmt.Errorf("echo mismatch"))
+						break
+					}
+					cnt.tcpOK.Add(1)
+				}
+				stop()
+				c.Close()
+			}
+		}()
+	}
+	if pgCfg != nil {
+		for w := 0; w < 2; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ctx.Err() == nil {
+					c, err := pgx.ConnectConfig(ctx, pgCfg)
+					if err != nil {
+						if ctx.Err() == nil {
+							cnt.pgErr.Add(1)
+						}
+						time.Sleep(50 * time.Millisecond)
+						continue
+					}
+					for i := 0; i < 50 && ctx.Err() == nil && !c.IsClosed(); i++ {
+						var v int
+						err := c.QueryRow(ctx, "SELECT $1::int AS snag_soak", i).Scan(&v)
+						switch {
+						case err == nil && v == i:
+							cnt.pgOK.Add(1)
+						case sqlState(err) == "40001":
+							cnt.pgFault.Add(1)
+						case ctx.Err() == nil:
+							cnt.pgErr.Add(1)
+						}
+					}
+					cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = c.Close(cctx)
+					cancel()
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	tr.CloseIdleConnections()
+}
+
+// quiesce waits until snag reports no open client connection.
+func quiesce(t *testing.T, snag *snagProc) float64 {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	var a float64
+	for time.Now().Before(deadline) {
+		if a = activeConns(t, snag); a == 0 {
+			// Let closed connections finish their teardown.
+			time.Sleep(500 * time.Millisecond)
+			return activeConns(t, snag)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return a
+}
+
+// TestSoak runs mixed traffic for SNAG_SOAK (a Go duration such as "2m")
+// while rules toggle and sliders move every second, and checks that the
+// snag process does not leak file descriptors, threads or memory.
+func TestSoak(t *testing.T) {
+	durStr := os.Getenv("SNAG_SOAK")
+	if durStr == "" {
+		t.Skip("set SNAG_SOAK to a duration (e.g. 2m) to run the soak test")
+	}
+	dur, err := time.ParseDuration(durStr)
+	if err != nil || dur < 10*time.Second {
+		t.Fatalf("SNAG_SOAK=%q: want a duration of at least 10s", durStr)
+	}
+	up := startHTTPUpstream(t)
+	echo := startEcho(t)
+	var pgCfg *pgx.ConnConfig
+	pgProxy, pgRules := "", ""
+	if dsn := os.Getenv("SNAG_TEST_PG_DSN"); dsn != "" {
+		pgCfg, err = pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pgProxy = yamlf("  - { name: db, protocol: pg, listen: \"127.0.0.1:0\", upstream: \"%s\" }\n",
+			net.JoinHostPort(pgCfg.Host, strconv.Itoa(int(pgCfg.Port))))
+		pgRules = `
+  - name: db-err
+    proxy: db
+    match: { statement: snag_soak }
+    trigger: { percent: 10 }
+    actions:
+      - pg_error: { preset: serialization_failure }
+  - name: db-delay
+    proxy: db
+    trigger: { percent: 20 }
+    actions:
+      - pg_delay: { ms: 2 }
+`
+	} else {
+		t.Log("SNAG_TEST_PG_DSN not set: soak runs without Postgres traffic")
+	}
+	snag := startSnag(t, yamlf(`version: 1
+seed: 2024
+proxies:
+  - { name: web, protocol: http, listen: "127.0.0.1:0", upstream: "%s" }
+  - { name: raw, protocol: tcp, listen: "127.0.0.1:0", upstream: "%s" }
+%srules:
+  - name: web-delay
+    proxy: web
+    trigger: { percent: 20 }
+    actions:
+      - delay: { ms: 5 }
+  - name: web-abort
+    proxy: web
+    trigger: { percent: 5 }
+    actions:
+      - abort: { status: 503 }
+  - name: web-trunc
+    proxy: web
+    match: { path: "/big*" }
+    trigger: { percent: 10 }
+    actions:
+      - truncate: { fraction: 0.5, fix_length: true }
+  - name: raw-lat
+    proxy: raw
+    actions:
+      - latency: { ms: 1 }
+  - name: raw-reset
+    proxy: raw
+    enabled: false
+    actions:
+      - reset_peer: { after_ms: 200 }
+%s`, up.Addr(), echo.Addr(), pgProxy, pgRules))
+	if pgCfg != nil {
+		host, port, _ := net.SplitHostPort(snag.Addr("db"))
+		p, _ := strconv.Atoi(port)
+		pgCfg.Host, pgCfg.Port = host, uint16(p)
+		pgCfg.ConnectTimeout = 5 * time.Second
+	}
+	cnt := &soakCounters{}
+
+	// Warm up, then take the baseline with no client connection open.
+	warm, cancelWarm := context.WithTimeout(context.Background(), 10*time.Second)
+	soakTraffic(warm, t, snag, pgCfg, cnt)
+	cancelWarm()
+	if a := quiesce(t, snag); a != 0 {
+		t.Fatalf("after warmup snag still reports %g active connections", a)
+	}
+	base := sampleProc(t, snag.PID, "baseline")
+	base.Active = 0
+	t.Log(base)
+
+	// Main phase: traffic plus a controller that toggles rules and moves
+	// sliders every second.
+	ctx, cancel := context.WithTimeout(context.Background(), dur)
+	defer cancel()
+	var ctlWG sync.WaitGroup
+	var patches, toggles, ctlErrs atomic.Int64
+	var mid procSample
+	ctlWG.Add(1)
+	go func() {
+		defer ctlWG.Done()
+		rng := rand.New(rand.NewPCG(1, 2))
+		toggleable := []string{"web-abort", "web-trunc", "raw-reset"}
+		if pgCfg != nil {
+			toggleable = append(toggleable, "db-err")
+		}
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		half := time.After(dur / 2)
+		for i := 0; ; i++ {
+			select {
+			case <-ctx.Done():
+				return
+			case <-half:
+				var err error
+				if mid, err = readProc(snag.PID, "middle"); err == nil {
+					mid.Active = -1
+				} else {
+					ctlErrs.Add(1)
+					t.Logf("middle sample: %v", err)
+				}
+				continue
+			case <-tick.C:
+			}
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			name := toggleable[i%len(toggleable)]
+			var err error
+			if (i/len(toggleable))%2 == 0 {
+				_, err = snag.Client.DisableRule(cctx, name)
+				if name == "raw-reset" && err == nil {
+					// Connections that were already being reset may
+					// still fail for a moment.
+					cnt.resetGraceUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
+					cnt.resetOn.Store(false)
+				}
+			} else {
+				if name == "raw-reset" {
+					cnt.resetOn.Store(true)
+				}
+				_, err = snag.Client.EnableRule(cctx, name)
+			}
+			if err != nil {
+				ctlErrs.Add(1)
+				t.Logf("toggle %s: %v", name, err)
+			} else {
+				toggles.Add(1)
+			}
+			for _, pt := range []struct {
+				rule  string
+				patch string
+			}{
+				{"web-delay", fmt.Sprintf(`{"actions":[{"delay":{"ms":%d}}]}`, 1+rng.IntN(20))},
+				{"raw-lat", fmt.Sprintf(`{"actions":[{"latency":{"ms":%d}}]}`, 1+rng.IntN(5))},
+				{"web-abort", fmt.Sprintf(`{"trigger":{"percent":%d}}`, 1+rng.IntN(10))},
+			} {
+				var patch map[string]any
+				if err := json.Unmarshal([]byte(pt.patch), &patch); err != nil {
+					t.Error(err)
+					continue
+				}
+				if _, err := snag.Client.PatchRule(cctx, pt.rule, patch); err != nil {
+					ctlErrs.Add(1)
+					t.Logf("patch %s: %v", pt.rule, err)
+				} else {
+					patches.Add(1)
+				}
+			}
+			ccancel()
+		}
+	}()
+	soakTraffic(ctx, t, snag, pgCfg, cnt)
+	ctlWG.Wait()
+	if mid.Label != "" {
+		// Taken while traffic runs: open client connections hold fds, so
+		// the bound is loose; it still catches runaway growth.
+		t.Log(mid)
+		if mid.FDs > base.FDs+256 {
+			t.Errorf("middle: fd count %d (baseline %d) with at most ~16 client connections open", mid.FDs, base.FDs)
+		}
+		if mid.RSSKiB-base.RSSKiB > 128*1024 {
+			t.Errorf("middle: RSS grew by %.1f MiB", float64(mid.RSSKiB-base.RSSKiB)/1024)
+		}
+	} else {
+		t.Errorf("no middle sample was taken")
+	}
+
+	a := quiesce(t, snag)
+	end := sampleProc(t, snag.PID, "end")
+	end.Active = a
+	t.Log(end)
+	t.Logf("traffic: %s", cnt)
+	t.Logf("controller: %d toggles, %d slider PATCHes, %d errors", toggles.Load(), patches.Load(), ctlErrs.Load())
+
+	if a != 0 {
+		t.Errorf("snag reports %g active connections after all clients closed", a)
+	}
+	if ctlErrs.Load() != 0 {
+		t.Errorf("%d control API calls failed", ctlErrs.Load())
+	}
+	if cnt.httpOK.Load() == 0 || cnt.tcpOK.Load() == 0 || (pgCfg != nil && cnt.pgOK.Load() == 0) {
+		t.Errorf("a traffic class made no progress: %s", cnt)
+	}
+	if cnt.httpErr.Load() != 0 {
+		t.Errorf("%d HTTP transport errors (faults are 503s and truncated bodies, never transport errors)", cnt.httpErr.Load())
+	}
+	if cnt.tcpErrUnexpected.Load() != 0 {
+		t.Errorf("%d TCP echo errors happened while raw-reset was off (or were dial failures)", cnt.tcpErrUnexpected.Load())
+	}
+	if cnt.pgErr.Load() != 0 {
+		t.Errorf("%d unexpected Postgres errors", cnt.pgErr.Load())
+	}
+	if d := end.FDs - base.FDs; d > 4 {
+		t.Errorf("fd count grew from %d to %d", base.FDs, end.FDs)
+	}
+	if d := end.Threads - base.Threads; d > 8 {
+		t.Errorf("thread count grew from %d to %d", base.Threads, end.Threads)
+	}
+	if d := end.RSSKiB - base.RSSKiB; d > 64*1024 {
+		t.Errorf("RSS grew by %.1f MiB (from %.1f to %.1f MiB)", float64(d)/1024, float64(base.RSSKiB)/1024, float64(end.RSSKiB)/1024)
+	}
+	// snag still answers.
+	if _, err := snag.Client.State(ctxFor(t, 10*time.Second)); err != nil {
+		t.Errorf("state after soak: %v", err)
+	}
+}

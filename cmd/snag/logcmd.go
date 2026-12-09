@@ -1,0 +1,171 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/zuhef/snag/pkg/client"
+)
+
+// logOptions holds the flags of snag log.
+type logOptions struct {
+	follow, asJSON    bool
+	proxy, rule, kind string
+	limit             int
+}
+
+// newLogCmd builds "snag log".
+func newLogCmd(cf *clientFlags) *cobra.Command {
+	o := &logOptions{}
+	cmd := &cobra.Command{
+		Use:   "log [--follow] [--json]",
+		Short: "Print the decision log (recent events, or follow live)",
+		Long: `Print recent events from snag's decision log, oldest first. With --follow,
+keep printing new events until interrupted. --json prints one JSON object per
+line. --limit N prints the N most recent events first (the server caps N at
+the size of its event buffer); --limit 0 prints no backlog and only makes
+sense with --follow.`,
+		Args: noArgs,
+		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
+			if o.limit < 0 {
+				return usageError(errors.New("--limit must not be negative"))
+			}
+			if o.limit == 0 && !o.follow {
+				return usageError(errors.New("--limit 0 prints no backlog, so it needs --follow"))
+			}
+			return runLog(ctx, cmd, c, o)
+		}),
+	}
+	f := cmd.Flags()
+	f.BoolVarP(&o.follow, "follow", "f", false, "keep printing new events")
+	f.BoolVar(&o.asJSON, "json", false, "print one JSON object per line")
+	f.StringVar(&o.proxy, "proxy", "", "only events of this proxy")
+	f.StringVar(&o.rule, "rule", "", "only events of this rule")
+	f.StringVar(&o.kind, "kind", "", "only events of this kind: fault, pass, conn_open, conn_close, error or config")
+	f.IntVar(&o.limit, "limit", 50, "number of recent events to print first; 0 prints no backlog (with --follow only)")
+	addClientFlags(cmd, cf)
+	return cmd
+}
+
+// runLog prints the backlog and, with --follow, the live stream. When
+// following, the stream is opened first (it returns once the server has
+// subscribed), then the backlog is read, so an event published in between
+// is in both and printed once (by sequence number) instead of falling into
+// a gap. With --proxy, --rule or --kind the server applies the filter
+// shortly after it subscribed, so that guarantee holds for unfiltered
+// streams.
+func runLog(ctx context.Context, cmd *cobra.Command, c *client.Client, o *logOptions) error {
+	out := cmd.OutOrStdout()
+	filter := client.Filter{Proxy: o.proxy, Rule: o.rule, Kind: o.kind}
+	var s *client.Stream
+	if o.follow {
+		var err error
+		if s, err = c.Events(ctx, filter); err != nil {
+			return err
+		}
+		defer s.Close()
+	}
+	var last uint64
+	if o.limit > 0 {
+		evs, err := c.Log(ctx, client.LogQuery{Limit: o.limit, Proxy: o.proxy, Rule: o.rule, Kind: o.kind})
+		if err != nil {
+			return err
+		}
+		for i := range evs {
+			if err := printEvent(out, &evs[i], o.asJSON); err != nil {
+				return err
+			}
+			last = max(last, evs[i].Seq)
+		}
+	}
+	if !o.follow {
+		return nil
+	}
+	for f := range s.Frames() {
+		switch f.Type {
+		case client.FrameEvent:
+			if f.Event == nil || f.Event.Seq <= last {
+				continue
+			}
+			last = f.Event.Seq
+			if err := printEvent(out, f.Event, o.asJSON); err != nil {
+				return err
+			}
+		case client.FrameDropped:
+			fmt.Fprintf(cmd.ErrOrStderr(), "snag: %d event(s) dropped (output too slow)\n", f.N)
+		}
+	}
+	if err := s.Err(); err != nil {
+		if errors.Is(err, client.ErrServerClosed) {
+			return errors.New("snag shut down; event stream closed")
+		}
+		return err
+	}
+	return nil
+}
+
+// printEvent prints one event as a text line or a JSON line.
+func printEvent(w io.Writer, e *client.Event, asJSON bool) error {
+	if asJSON {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(append(escapeJSONControls(b), '\n'))
+		return err
+	}
+	_, err := io.WriteString(w, formatEvent(e)+"\n")
+	return err
+}
+
+// formatEvent renders an event as one human-readable line. Every value
+// that comes from traffic is cleaned of terminal control characters.
+func formatEvent(e *client.Event) string {
+	var b strings.Builder
+	b.WriteString(e.Time.Local().Format("15:04:05.000"))
+	fmt.Fprintf(&b, " %-10s %s", e.Kind, e.Proxy)
+	if e.ConnID != 0 {
+		fmt.Fprintf(&b, " conn=%d", e.ConnID)
+	}
+	if e.ReqID != 0 {
+		fmt.Fprintf(&b, " req=%d", e.ReqID)
+	}
+	if len(e.Applied) > 0 {
+		parts := make([]string, len(e.Applied))
+		for i, a := range e.Applied {
+			parts[i] = a.Rule + "/" + a.Action
+		}
+		if e.AppliedOmitted > 0 {
+			parts = append(parts, fmt.Sprintf("+%d more", e.AppliedOmitted))
+		}
+		b.WriteString(" [" + strings.Join(parts, " ") + "]")
+	} else if e.Rule != "" || e.Action != "" {
+		b.WriteString(" [" + e.Rule + "/" + e.Action + "]")
+	}
+	if e.Method != "" || e.Path != "" {
+		b.WriteString(" " + strings.TrimSpace(e.Method+" "+e.Path))
+	}
+	if e.Status != 0 {
+		b.WriteString(" status=" + strconv.Itoa(e.Status))
+	}
+	if e.SQLState != "" {
+		b.WriteString(" sqlstate=" + e.SQLState)
+	}
+	if e.DurMS != 0 {
+		b.WriteString(" dur=" + strconv.FormatFloat(e.DurMS, 'f', 1, 64) + "ms")
+	}
+	if e.Bytes != 0 {
+		b.WriteString(" bytes=" + strconv.FormatInt(e.Bytes, 10))
+	}
+	if e.Detail != "" {
+		b.WriteString(" " + e.Detail)
+	}
+	return clean(b.String())
+}

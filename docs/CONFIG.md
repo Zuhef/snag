@@ -1,0 +1,535 @@
+# Configuration reference (`snag.yaml`)
+
+This reference is written from the schema in `internal/rules/types.go`,
+`internal/rules/action.go` and the checks in `internal/rules/validate.go`.
+The same document is accepted as YAML (`snag up -c`, `snag import`,
+`PUT /v1/config`) and as JSON (`snag import`, the REST API). Keys are
+snake_case in both.
+
+Check a file without starting anything:
+
+```sh
+snag validate -c snag.yaml
+```
+
+It prints `snag.yaml: ok (N proxies, M rules)` and exits 0, or prints every
+problem as `field.path: message` and exits 1:
+
+```
+proxies[0].name: must match [a-z0-9][a-z0-9-]{0,62}
+proxies[0].listen: "0.0.0.0" is not a loopback address; set allow_remote: true to listen on it
+proxies[0].upstream: must be host:port
+rules[0].proxy: unknown proxy "web"
+rules[0].actions[0].abort.status: must be 100..599
+snag: bad.yaml: 5 problem(s)
+```
+
+`POST /v1/validate` does the same over the API (see [API.md](API.md)).
+
+- [Decoding rules](#decoding-rules)
+- [Top level](#top-level)
+- [api](#api)
+- [log](#log)
+- [proxies](#proxies)
+- [rules](#rules)
+- [match](#match)
+- [trigger](#trigger)
+- [scope](#scope)
+- [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions)
+- [Presets](#presets)
+- [Limits](#limits)
+
+## Decoding rules
+
+- Decoding is strict. Unknown keys, wrong types and malformed actions are
+  errors that name the field path, for example
+  `rules[2].actions[0].abort.stauts: unknown field (known fields: status, body, ...)`.
+- Durations are strings in Go syntax: `500ms`, `30s`, `1m30s`.
+- YAML tags are only accepted when they are core tags matching the field:
+  `!!str` on strings, durations and keys, `!!int` or `!!float` on numbers,
+  `!!bool` on booleans, `!!null` where a value may be omitted, `!!map` on
+  mappings and `!!seq` on lists. Any other tag (`!!binary`, `!!timestamp`,
+  `!!set`, `!local`, `!!python/...`), a mismatched tag (`name: !!int 8`) or a
+  value its tag cannot hold (`!!int n8`) is an error naming the field.
+- `enabled` on proxies and rules defaults to `true` when omitted.
+- A listen address written as a bare `:port` is rewritten to
+  `127.0.0.1:port`. Any other listen address needs an explicit host.
+- A document is at most 8 MiB, at most 200,000 values and 16 MiB of keys
+  and values after YAML alias expansion (`document too large after alias
+  expansion`), and nested at most 64 levels deep. Sent through the control
+  API (`snag import`, `PUT /v1/config`) it is also limited to the 1 MiB
+  request body, and its keys and values may not exceed 1 MiB once aliases
+  are expanded.
+- Decoding errors are reported up to 1 MiB of field paths and messages, in
+  document order. Any further errors are only counted, in a last entry
+  without a field: `N more errors not shown (error output is limited to
+  1048576 bytes)`.
+- `snag export` and `GET /v1/config` write the config back with defaults
+  filled in (`version`, `seed`, `api.listen`, `log.max_body_bytes`, `scope`,
+  `enabled`, `pg.client_tls`). The output loads again unchanged.
+
+## Top level
+
+```yaml
+version: 1
+seed: 42
+api: { listen: 127.0.0.1:8475 }
+log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, file: "" }
+proxies: []     # see proxies below
+rules: []       # see rules below
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `version` | int | `1` | Must be `1`. |
+| `seed` | uint64 | random | Global seed of all fault decisions. `0` or absent: snag picks a random non-zero seed at start and reports it (`snag up` prints it, `GET /v1/state` and `snag export` include it). `snag up --seed N` and `snag run --seed N` override the file. When a config is replaced at runtime (`snag import`, `PUT /v1/config`), a seed of 0 keeps the current seed. |
+| `api` | object | | See [api](#api). |
+| `log` | object | | See [log](#log). |
+| `proxies` | list | `[]` | At most 256. |
+| `rules` | list | `[]` | At most 1024. Evaluated in list order. |
+
+How the seed is used: every rule has its own random generator seeded with
+`fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
+jitter and body corruption use a generator seeded from the seed and the
+request ID, and connection shaping uses one seeded from the seed and the
+connection ID. With the same seed, the same traffic in the same order gets
+the same decisions.
+
+## api
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `listen` | host:port | `127.0.0.1:8475` | Control API address. Port `0` picks a free port. `localhost` binds `127.0.0.1` only (not `::1`); the client commands connect to `127.0.0.1` for `localhost` too. A non-loopback host is refused at start unless `snag up --allow-remote-api` is given. `snag up --api` overrides it. `snag run` ignores it and uses its own `--api` (default `127.0.0.1:0`). Read once at start. |
+
+## log
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `capture_bodies` | bool | `false` | HTTP only: when a body action (`truncate`, `corrupt_body`, `json_mutate`) changed a response body, the event records the body before and after (`body.before`, `body.after`). Bodies are not redacted. |
+| `max_body_bytes` | int | `4096` | Cap for each captured side, in bytes. `0..67108864` (64 MiB). `0` means the default. Retained bodies are also bounded in total (see README, Limitations): with a raised cap, older events may carry `body: {"truncated": true}` with no `before`/`after`. `GET /v1/log` answers (dashboard, TUI, `snag log`) are also limited to 32 MiB of JSON, in which bodies can take up to six times their size, so there too older events may show the placeholder. |
+| `pg_statements` | bool | `false` | Record Postgres statement text in the event `detail`, normalized: string and numeric literals become `?`, comments are dropped, whitespace is collapsed, at most 200 characters. |
+| `file` | path | `""` | Append every event as one JSON object per line to this file (created with mode 0600; an existing file is narrowed to 0600). `""` disables. On Unix snag refuses to start if the path is a symbolic link, a FIFO, socket or device (other than `/dev/null`), a file owned by another user, or a file with more than one hard link. The file must be one you trust: a config that names any of your files (for example a shell startup file) makes snag append event text to it. Read once at start: changing it at runtime has no effect until snag restarts. If the writer falls behind, events are dropped from the file only (counted in `snag_sink_dropped_total`). |
+
+`capture_bodies`, `max_body_bytes` and `pg_statements` can be changed at
+runtime.
+
+## proxies
+
+```yaml
+proxies:
+  - name: pg-main
+    protocol: pg
+    listen: 127.0.0.1:15432
+    upstream: 127.0.0.1:5432
+    allow_remote: false
+    max_conns: 0
+    enabled: true
+    tls:
+      upstream: false
+      server_name: ""
+      ca_file: ""
+      insecure_skip_verify: false
+    pg: { client_tls: deny }
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among proxies. |
+| `protocol` | string | required | `tcp`, `http`, `grpc` or `pg`. |
+| `listen` | host:port | required | Port `0..65535` (`0` = any free port; the bound address is shown by `snag proxy ls`). A bare `:port` means `127.0.0.1:port`. `localhost` binds `127.0.0.1` without a name lookup. A host that is not `localhost` or a loopback IP needs `allow_remote: true`; without it, a listener that ends up on a non-loopback address is refused. |
+| `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. |
+| `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
+| `max_conns` | int | `0` | Maximum concurrent client connections, `0..1000000`. `0` means unlimited. A connection over the limit is closed at once and produces an `error` event. |
+| `enabled` | bool | `true` | `false` means no listener: connections are refused by the OS ("down"). |
+| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` passthrough, where it relays it). |
+| `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
+| `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
+| `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
+| `pg.client_tls` | string | `deny` | `pg` proxies only. `deny`: answer the client's SSLRequest and GSSENCRequest with "no", so the session is plaintext between client and snag and statements can be inspected. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
+
+Validation:
+
+- `tls.server_name`, `tls.ca_file` and `tls.insecure_skip_verify` need
+  `tls.upstream: true`.
+- `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
+  be combined with `tls.upstream: true`.
+- On `grpc` proxies, upstream TLS negotiates HTTP/2 (ALPN `h2`). On `pg`
+  proxies, snag sends SSLRequest upstream, requires the server to accept and
+  never falls back to plaintext.
+
+Changing a proxy at runtime restarts only that proxy's listener. Its
+in-flight connections get 2 seconds to finish. Changing rules never
+restarts a listener.
+
+## rules
+
+```yaml
+rules:
+  - name: pg-deadlock
+    proxy: pg-main
+    enabled: true
+    match: { statement: '^\s*update\b' }
+    trigger: { percent: 5 }
+    scope: rule
+    actions:
+      - pg_error: { preset: deadlock_detected }
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among rules. |
+| `proxy` | string | required | A proxy name, or `"*"` for every proxy whose protocol supports the rule. |
+| `enabled` | bool | `true` | Disabled rules stay in the config and keep their counters. |
+| `match` | object | match everything | See [match](#match). |
+| `trigger` | object | always | See [trigger](#trigger). |
+| `scope` | string | `rule` | See [scope](#scope). |
+| `actions` | list | required | 1 to 8 actions, applied in order. See [actions](#actions). |
+
+Phases. Every action runs in one phase: `conn` (once per client connection:
+the connection-level actions), `request` (once per HTTP request or gRPC
+call), `statement` (once per Postgres statement execution) or `startup`
+(once per Postgres connection startup, before authentication completes).
+All actions of a rule must run in the same phase. Split a rule in two to
+combine, say, `latency` and `abort`. Match fields and triggers that need
+another phase are errors.
+
+Protocols. Every match field, trigger and action names the protocols it
+supports. On a named proxy, anything its protocol does not support is an
+error (`not supported for protocol pg (proxy "pg-main"); supported: http|grpc`).
+On `"*"`, at least one protocol must support the whole rule, and the rule
+then applies only to proxies of those protocols.
+
+Order. Rules are evaluated in list order. Every rule that matches and
+triggers fires, and its actions are applied in rule order, then action
+order. When several connection-level rules set the same parameter on a
+connection, the later rule wins, except `latency` (and its jitter) and
+`accept_delay`, which add up.
+
+Counters, random generators and rate-limit buckets survive an edit of a
+rule as long as its name, trigger, scope and the global seed are unchanged.
+For example, moving the `delay.ms` slider does not restart "every 4th"
+counting. `snag reset` (`POST /v1/reset`) disables every rule and starts
+all counters from zero.
+
+## match
+
+All fields are optional. All set fields must match (AND).
+
+| Field | Protocols | Semantics |
+|---|---|---|
+| `method` | http | HTTP method, compared case-insensitively. |
+| `path` | http | Glob on the URL path (no query string). |
+| `host` | http | Case-insensitive glob on the `Host` header, port removed. Unless the proxy sets `allow_remote: true`, only IP addresses, `localhost` and names under `.localhost` reach the rules (others get `421`). |
+| `headers` | http, grpc | Map of header name to glob on its value. Names are case-insensitive; every listed header must be present and match. For gRPC these are the request metadata (repeated keys joined with `", "`). At most 64 entries per rule. |
+| `grpc_service` | grpc | Glob on `pkg.Service` of `/pkg.Service/Method`. |
+| `grpc_method` | grpc | Glob on `Method` of `/pkg.Service/Method`. |
+| `statement` | pg | Go RE2 regular expression, matched case-insensitively against the statement text (a simple-protocol Query, or the Parse of the prepared statement being executed). Unanchored: use `^` to anchor. At most 4096 bytes. Only the first 16 KiB of a statement are matched (cut back to a UTF-8 character boundary); on longer statements `$`, `\z` and `\b` see the cut point as the end of the text, and text after it never matches. The distinct statement patterns of a config share limits on length, wide character ranges and compiled size (see [Limits](#limits)). |
+| `direction` | any (conn phase only) | `up` (client to upstream), `down` or `both`. Not a filter: it sets the default direction of `latency`, `bandwidth`, `limit_data` and `corrupt_bytes` actions that do not set their own, and the direction of `slicer` and `stall`. Default `both`. |
+
+Globs: `*` matches any run of characters (including none and including
+`/`), `?` matches exactly one character, everything else is literal. There
+are no character classes or escapes. A glob is at most 1024 characters.
+Matching is linear in the input.
+
+Literal globs (`/health`), prefix globs (`/v1/*`), suffix globs
+(`*.json`) and `*` are compared directly and match values of any length.
+Every other glob (one with `?`, a `*` inside the pattern or at both ends,
+and every `host` glob, which is case-insensitive) runs a small automaton
+whose cost is the value length times one *word* per 64 pattern
+characters. Such a glob is matched only against values of at most 64 KiB:
+a longer path, host or header value does not match it. The distinct
+automaton globs of a config may use at most 4096 words together, counted
+once for each field they are on (`path`, `host`, `grpc_service`,
+`grpc_method`, or a header name, case-insensitive); identical globs on the
+same field, such as a YAML alias reused by many rules, count and match
+once per request. A short glob such as `/users/*/orders` is one word.
+
+```yaml
+match: { method: POST, path: "/v1/orders*" }
+match: { host: "*.internal", headers: { x-tenant: "acme" } }
+match: { grpc_service: "inventory.v1.*", grpc_method: "Get*" }
+match: { statement: '^\s*(insert|update|delete)\b' }
+```
+
+## trigger
+
+At most one kind may be set. No trigger means `always`.
+
+| Trigger | Value | Fires |
+|---|---|---|
+| `always: true` | must be `true` | on every matching event |
+| `percent: P` | float `0..100` | with probability P/100, drawn from the rule's seeded generator |
+| `every_nth: N` | int `1..2^53` | on the Nth, 2Nth, 3Nth ... matching event |
+| `first_n: N` | int `1..2^53` | on the first N matching events |
+| `after_n: N` | int `0..2^53` | on event N+1 and every one after it |
+| `header: NAME` | header name | only on requests that carry the header (http and grpc; request phase) |
+| `window: { on: D, off: D }` | durations | during the first `on` of every `on + off` period, measured from when the rule was created. `on` is `> 0` and at most `24h`; `off` is `0..24h` (`0` = always on). |
+
+Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
+that pass the rule's proxy, protocol, phase and match checks, in the
+counter selected by [scope](#scope).
+
+Header triggers. The header is removed from every request forwarded
+upstream on the proxy, whether or not the rule fired. Its value can
+override the rule's parameters, like Envoy's fault headers:
+`abort=503` sets the `abort` status (HTTP, 100..599) or gRPC code (0..16),
+and `delay=2000` sets `delay.ms`. Several values are separated by commas
+(`abort=503, delay=100`). Unknown keys and out-of-range values are ignored.
+Headers that carry protocol framing cannot be trigger headers: `host`,
+`content-length`, `transfer-encoding`, `connection`, `keep-alive`,
+`proxy-connection`, `te`, `trailer`, `upgrade`, `content-type`,
+`content-encoding`, `expect` and every `grpc-*` name.
+
+```yaml
+trigger: { every_nth: 4 }
+trigger: { percent: 2.5 }
+trigger: { header: x-snag-fault }        # curl -H 'x-snag-fault: abort=503' ...
+trigger: { window: { on: 30s, off: 90s } }
+```
+
+## scope
+
+Selects the counter used by `every_nth`, `first_n`, `after_n` and the
+bucket used by `rate_limit`.
+
+| Scope | Counter |
+|---|---|
+| `rule` | one counter for everything the rule sees (default) |
+| `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres. Only for request- and statement-phase rules. |
+| `connection` | one counter per client connection |
+
+## actions
+
+Each action is an object with exactly one key, the action kind, whose value
+holds the parameters. Actions without parameters can also be written as a
+bare string:
+
+```yaml
+actions:
+  - delay: { ms: 3000, jitter_ms: 200, dist: normal }
+  - drop          # same as "- drop: {}"
+```
+
+Times are milliseconds unless the name says otherwise. Every millisecond
+value is limited to `0..3600000` (one hour).
+
+### Connection actions (L4)
+
+Phase `conn`, every protocol. They are decided once per client connection
+(at accept, or for a rule added later, the first time the connection sees
+the new rule set). After that their parameters follow every edit of the
+rule, and disabling or deleting the rule or panic mode removes the effect
+from open connections. With `pg` `client_tls: passthrough` these are the
+only actions allowed.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `latency` | `ms` (number), `jitter_ms` (number, default 0), `dist` (`uniform` default, or `normal`), `direction` | Delays every chunk by `ms` in each selected direction (so `ms: 100` with `both` adds about 200 ms to a request/response round trip). Jitter is uniform in `[-jitter_ms, +jitter_ms]` or normal with standard deviation `jitter_ms`; the result is clamped at 0 and rounded to whole milliseconds. Order is preserved. |
+| `bandwidth` | `kbps` (number, `> 0`, at most 100,000,000), `direction` | Caps throughput per selected direction; 1 Kbps = 1000 bits/s. |
+| `slicer` | `avg_bytes` (`1..1048576`), `var_bytes` (`0..avg_bytes`, default 0), `delay_us` (microseconds, default 0) | Splits each chunk into writes of `avg_bytes +/- var_bytes` with `delay_us` between them. Direction from `match.direction`. |
+| `stall` | `after_ms` (default 0), `close_after_ms` (default 0) | Stops forwarding `after_ms` after the connection starts (or after the rule starts applying to it) while keeping the connection open; closes it `close_after_ms` later (`0` = never). Direction from `match.direction`. |
+| `reset_peer` | `after_ms` (default 0) | Resets the client connection with a TCP RST `after_ms` after the connection starts (or the rule starts applying). |
+| `slow_close` | `ms` | Delays every close or half-close of the client connection by `ms`. |
+| `limit_data` | `bytes` (`>= 0`; `0` = no limit), `direction` | Closes the connection after `bytes` were forwarded in a selected direction. |
+| `corrupt_bytes` | `percent` (`0..100`), `direction` | Flips one random byte in `percent`% of the chunks. |
+| `refuse` | none | Closes the connection right after accept. |
+| `accept_delay` | `ms` | Waits `ms` after accept before handling the connection. |
+| `profile` | `name` (a network preset) | Expands to `latency` of RTT/2 in both directions, plus `bandwidth` at the profile's down rate in direction `down` and at its up rate in direction `up`. See [Presets](#presets). |
+
+`direction` is `up`, `down` or `both`. When an action does not set it,
+`match.direction` applies, else `both`. `refuse` and `accept_delay` only act
+at accept time. A rule that starts applying to a connection later
+contributes only its shaping actions.
+
+### HTTP and gRPC actions
+
+Phase `request`, once per HTTP request or gRPC call, before the request is
+forwarded.
+
+| Action | Protocols | Parameters | Effect |
+|---|---|---|---|
+| `delay` | http, grpc | `ms`, `jitter_ms` (default 0), `dist` (`uniform` default, or `normal`) | Waits before forwarding. If the client goes away during the wait, nothing is forwarded. |
+| `abort` | http, grpc | HTTP: `status` (`100..599`), `body` (at most 1 MiB), `content_type`, `headers` (map), `retry_after_s` (`0..86400`, sets `Retry-After`). gRPC: `code` (`0..16`), `message` (at most 4096 bytes, no line breaks). | Answers without contacting the upstream. gRPC answers are trailers-only: HTTP 200, `content-type: application/grpc`, `grpc-status`, `grpc-message`. `status` is required on http proxies and `code` on grpc proxies; a `"*"` rule needs at least one. |
+| `rate_limit` | http | `requests` (`1..10^9`), `per` (duration, `> 0`, at most `24h`), `status` (default 429), `retry_after_s` (default: seconds until the next token, at least 1) | Token bucket with burst `requests`, refilled at `requests` per `per`. Requests over the limit are answered with `status` and `Retry-After`; requests under it pass. The bucket follows the rule's [scope](#scope). At most one per rule. |
+| `delay_body` | http | `after_bytes` (`>= 0`), `ms` | Pauses the response body for `ms` once `after_bytes` bytes were sent (no pause if the body ends first). |
+| `truncate` | http | exactly one of `fraction` (`>= 0` and `< 1`) or `bytes` (`>= 0`); `fix_length` (default false) | Cuts the response body. Without `fix_length` the original framing is kept and the connection is closed after the cut (the client sees an unexpected EOF). With `fix_length` the response is consistent: `Content-Length` is the cut length, or the chunked body ends cleanly. |
+| `corrupt_body` | http | `percent_bytes` (`0..100`) | Flips each response body byte independently with probability `percent_bytes`/100. |
+| `json_mutate` | http | `set` (map of path to any JSON value), `delete` (list of paths); at least one | Edits JSON response bodies (`application/json` or any `+json` type). Paths are dot paths: `a.b[0].c`, `[2].name`. `set` creates missing object keys; array indexes must exist. The body is re-encoded (keys sorted). Compressed or invalid JSON bodies, and documents with more than 262,144 values, pass through unmodified with an `error` event. |
+| `set_headers` | http, grpc | `request` (map), `response` (map); at least one | Sets headers on the forwarded request and on the response. `request.Host` sets the `Host` (HTTP) or `:authority` (gRPC) sent upstream. For gRPC, response trailers are not edited. |
+| `remove_headers` | http, grpc | `request` (list), `response` (list); at least one | Removes headers. |
+| `drop` | http | none | Closes the client connection without a response (TCP reset). |
+| `deadline` | grpc | `ms` (default 0) | Waits until the call's `grpc-timeout` has elapsed (or `ms` when the call has none), then answers `DEADLINE_EXCEEDED` (4) without contacting the upstream. With neither, the answer is immediate. |
+| `reset_stream` | grpc | none | Resets the call's HTTP/2 stream (RST_STREAM, INTERNAL_ERROR). Clients report `INTERNAL`. Other calls on the connection are unaffected. |
+
+Header names must be valid HTTP tokens. Values are at most 8192 bytes,
+without CR, LF or NUL.
+
+Buffered body actions (`json_mutate`, and `truncate` by `fraction` on a
+body of unknown length) are limited to 8 MiB per response. A larger body is
+passed through unmodified and an `error` event is emitted. `json_mutate`
+also passes through, with an `error` event, documents with more than
+262,144 values (opening brackets, commas and colons outside strings, plus
+one), because the decoded document takes far more memory than its bytes.
+One mutation can use about 65 MiB. At most 4 documents with 16,384 or more
+values, or of 1 MiB or more, are decoded at once in the whole process;
+other responses wait for a slot. Body actions do
+not apply to responses without a body (HEAD, 1xx, 204, 304) or to 101
+Switching Protocols.
+
+```yaml
+rules:
+  - name: outage
+    proxy: web
+    trigger: { percent: 10 }
+    actions:
+      - abort: { status: 503, body: "simulated outage", retry_after_s: 2 }
+
+  - name: grpc-unavailable
+    proxy: inventory-grpc
+    actions:
+      - abort: { code: 14, message: "simulated outage" }    # UNAVAILABLE
+
+  - name: throttle
+    proxy: web
+    actions:
+      - rate_limit: { requests: 10, per: 1s }
+
+  - name: break-json
+    proxy: web
+    match: { path: "/v1/users/*" }
+    actions:
+      - json_mutate:
+          set: { "user.name": null, "items[0].price": -1 }
+          delete: [ "meta" ]
+
+  - name: partial-body
+    proxy: web
+    trigger: { every_nth: 10 }
+    actions:
+      - truncate: { fraction: 0.6 }
+```
+
+### Postgres actions
+
+Phase `statement` (once per statement execution: each simple-protocol
+Query, and the first Execute of each bound portal in the extended protocol)
+or `startup` (once per connection, before authentication completes).
+Protocol `pg` only.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `pg_error` | `sqlstate` (5 characters `[0-9A-Z]`), `message` (at most 4096 bytes, no NUL), `severity` (`ERROR` or `FATAL`), `phase` (`statement` or `startup`), `preset` (a Postgres preset name) | Sends an ErrorResponse instead of the statement's result (statement phase) or instead of completing the startup (startup phase; the connection closes and the upstream is never dialed). A statement-phase `FATAL` closes the connection after the error. |
+| `pg_delay` | `ms`, `jitter_ms` (default 0) | Delays the statement before forwarding it. |
+| `pg_terminate` | none | Sends `FATAL 57P01` ("terminating connection due to administrator command") and closes the connection, like the `admin_shutdown` preset. |
+
+`pg_error` needs `sqlstate` or `preset`. A preset fills `sqlstate`,
+`severity`, `phase` and `message`. Fields you set yourself win. Without a
+preset: phase `statement`, severity `FATAL` in the startup phase and
+`ERROR` otherwise, message `simulated error injected by snag`.
+
+```yaml
+rules:
+  - name: pg-serialization
+    proxy: pg-main
+    match: { statement: '^\s*update\b' }
+    trigger: { every_nth: 3 }
+    scope: route
+    actions:
+      - pg_error: { preset: serialization_failure }
+
+  - name: pg-pool-exhausted
+    proxy: pg-main
+    trigger: { first_n: 2 }
+    actions:
+      - pg_error: { preset: too_many_connections }    # startup phase
+
+  - name: pg-custom
+    proxy: pg-main
+    match: { statement: '^\s*insert into audit' }
+    actions:
+      - pg_error: { sqlstate: "23514", message: "check constraint violated (simulated)" }
+```
+
+How errors are injected without desynchronizing the driver, and what that
+means for COMMIT and the server log, is described under
+[Limitations](../README.md#limitations).
+
+## Presets
+
+`snag preset ls` and `GET /v1/presets` list them. `snag preset apply NAME
+--proxy P` adds a rule built from one (the rule is named after the preset,
+with `_` replaced by `-`, unless `--name` is given).
+
+Network profiles, for `profile: { name: ... }`. RTT is split in half per
+direction:
+
+| Name | RTT ms | Down Kbps | Up Kbps | Source |
+|---|---|---|---|---|
+| `2g` | 400 | 280 | 256 | @sitespeed.io/throttle |
+| `edge` | 420 | 240 | 200 | @sitespeed.io/throttle |
+| `3gslow` | 200 | 400 | 400 | @sitespeed.io/throttle |
+| `3g` | 150 | 1600 | 768 | @sitespeed.io/throttle |
+| `3gfast` | 75 | 1600 | 768 | @sitespeed.io/throttle |
+| `slow-4g` | 150 | 1638.4 | 750 | Lighthouse mobile preset |
+| `4g` | 85 | 9000 | 9000 | @sitespeed.io/throttle |
+| `lte` | 35 | 12000 | 12000 | @sitespeed.io/throttle |
+| `dsl` | 25 | 1500 | 384 | @sitespeed.io/throttle |
+| `cable` | 14 | 5000 | 1000 | @sitespeed.io/throttle |
+
+HTTP presets (rules with an `abort` or `delay` action). Every simulated
+response carries `X-Snag-Simulated: true`:
+
+| Name | Trigger | Response |
+|---|---|---|
+| `http-500` | always | 500, JSON error body |
+| `http-503-burst` | `window: { on: 10s, off: 50s }` | 503, JSON error body, `Retry-After: 5` |
+| `http-429-retry-after` | always | 429, JSON error body, `Retry-After: 2` |
+| `http-slow-response` | always | `delay: { ms: 3000, jitter_ms: 500 }` |
+| `openai-429` | always | 429, OpenAI-style JSON error object, `Retry-After: 1` |
+| `anthropic-529-overloaded` | always | 529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` |
+| `anthropic-429-rate-limit` | always | 429, `rate_limit_error` JSON body, `Retry-After: 5` |
+| `github-403-secondary-rate-limit` | always | 403, secondary rate limit JSON message, `Retry-After: 60` |
+
+Postgres presets, for `pg_error: { preset: ... }`. `session` presets are
+sent at a statement boundary with severity FATAL and close the connection:
+
+| Name | SQLSTATE | Phase | Severity |
+|---|---|---|---|
+| `serialization_failure` | 40001 | statement | ERROR |
+| `deadlock_detected` | 40P01 | statement | ERROR |
+| `query_canceled` | 57014 | statement | ERROR |
+| `lock_not_available` | 55P03 | statement | ERROR |
+| `read_only_sql_transaction` | 25006 | statement | ERROR |
+| `unique_violation` | 23505 | statement | ERROR |
+| `disk_full` | 53100 | statement | ERROR |
+| `too_many_connections` | 53300 | startup | FATAL |
+| `cannot_connect_now` | 57P03 | startup | FATAL |
+| `admin_shutdown` | 57P01 | session | FATAL |
+| `idle_in_transaction_session_timeout` | 25P03 | session | FATAL |
+| `connection_failure` | 08006 | session | FATAL |
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Proxies | 256 |
+| Rules | 1024 |
+| Actions per rule | 1..8 |
+| `rate_limit` actions per rule | 1 |
+| Millisecond parameters | 0..3,600,000 |
+| `window.on`, `window.off`, `rate_limit.per` | at most 24h |
+| `every_nth`, `first_n`, `after_n` | at most 2^53 |
+| `bandwidth.kbps` | > 0, at most 100,000,000 |
+| `slicer.avg_bytes` | 1..1,048,576 |
+| `max_conns` | 0..1,000,000 |
+| `abort.body` | 1 MiB |
+| `abort.message`, `pg_error.message` | 4096 bytes |
+| `retry_after_s` | 0..86,400 |
+| Header values in actions | 8192 bytes |
+| Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
+| `match.headers` | 64 entries per rule |
+| `match.statement` | 4096 bytes. The distinct patterns of a config together (identical patterns count once): at most 32 KiB; at most 64 `-` characters followed by `\` or a non-ASCII character (a character-class range with an escaped or non-ASCII upper end, which case folding expands code point by code point; the count is textual, so `--\s` counts too); at most 8192 RE2 instructions when compiled (counted repetitions are expanded: `[^z]{1000}` is about 1000 instructions, `.{0,200}` about 400). Matched against the first 16 KiB of each statement. |
+| `json_mutate` paths | 1024 bytes, 64 elements, index at most 2^20 |
+| `json_mutate` response body | 8 MiB and 262,144 values (not configurable) |
+| `log.max_body_bytes` | 0..64 MiB |
+| Config document | 8 MiB, 200,000 values and 16 MiB of keys and values after alias expansion, depth 64 (through the API: 1 MiB body, 1 MiB of keys and values after alias expansion) |

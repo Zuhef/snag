@@ -1,0 +1,89 @@
+package rules
+
+import (
+	"reflect"
+	"testing"
+)
+
+func FuzzLoad(f *testing.F) {
+	seeds := []string{
+		"",
+		"version: 1",
+		fullYAML,
+		evalProxies + "  - {name: a, proxy: web, trigger: {every_nth: 4}, actions: [drop]}\n",
+		base,
+		"rules: [{name: r, proxy: '*', actions: [refuse, {profile: {name: 3g}}]}]",
+		"a: &a [1]\nb: *a",
+		"rules: [{name: !!str r, proxy: !!str '*', enabled: !!bool true, trigger: !!map {percent: !!float 5}, actions: !!seq [!!str refuse]}]",
+		"rules: [{name: !!int 8, proxy: '*', actions: [refuse]}]",
+		"rules: [{name: !foo r, proxy: '*', actions: [{json_mutate: {set: {a: !!null ~, b: !!int 0x10}}}]}]",
+		"!!map {version: !!int 1, seed: !!float 7}",
+		"rules: [{name: r, proxy: '*', actions: [{json_mutate: {set: {a: &x {? !!str k : v}, b: [*x, *x]}}}]}]",
+		"proxies: [{name: x, protocol: pg, listen: ':1', upstream: 'a:1', pg: {client_tls: passthrough}}]",
+		"rules: [{name: r, proxy: '*', actions: [{json_mutate: {set: {'a[0]': {b: [1, 2.5, null, true]}}}}]}]",
+		`{"version": 1, "rules": []}`,
+		evalProxies + "  - {name: a, proxy: web, match: {headers: {}}, actions: [{abort: {status: 500, headers: {}}}, {remove_headers: {request: []}}]}\n",
+		evalProxies + "  - {name: a, proxy: web, actions: [{json_mutate: {set: {a: {}, b: []}, delete: []}}]}\n",
+		evalProxies + "  - {name: h, proxy: '*', trigger: {header: x-f}, scope: connection, actions: [{delay: {ms: 1}}]}\n" +
+			"  - {name: s, proxy: db, match: {statement: sel}, scope: route, trigger: {every_nth: 2}, actions: [{pg_error: {sqlstate: '53300', phase: startup}}]}\n",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, err := Load(data)
+		if err != nil {
+			if _, ok := err.(ValidationErrors); !ok {
+				t.Fatalf("Load error is %T, not ValidationErrors: %v", err, err)
+			}
+			_, _ = LoadJSON(data)
+			return
+		}
+		rs, err := Compile(c, 1)
+		if err != nil {
+			t.Fatalf("valid config failed to compile: %v", err)
+		}
+		evaluateAll(rs, c)
+		out, err := c.MarshalYAML()
+		if err != nil {
+			t.Fatalf("MarshalYAML: %v", err)
+		}
+		c2, err := Load(out)
+		if err != nil {
+			t.Fatalf("round trip Load: %v\n%s", err, out)
+		}
+		if !reflect.DeepEqual(c, c2) {
+			t.Fatalf("round trip mismatch:\n%s", out)
+		}
+		if !reflect.DeepEqual(c, c.DeepCopy()) {
+			t.Fatal("DeepCopy mismatch")
+		}
+	})
+}
+
+// evaluateAll runs every proxy of c through every phase, with headers, a
+// statement and a few connections, to check Evaluate never panics.
+func evaluateAll(rs *RuleSet, c *Config) {
+	hdr := func(name string) (string, bool) {
+		if name == "" {
+			return "", false
+		}
+		return "abort=503,delay=1", true
+	}
+	proxies := []ProxySpec{{Name: "x", Protocol: ProtocolHTTP}}
+	proxies = append(proxies, c.Proxies...)
+	for _, p := range proxies {
+		for _, ph := range []Phase{PhaseConn, PhaseRequest, PhaseStatement, PhaseStartup} {
+			for conn := uint64(0); conn < 3; conn++ {
+				rs.Evaluate(&Facts{
+					Proxy: p.Name, Protocol: p.Protocol, Phase: ph, ConnID: conn,
+					Method: "GET", Host: "h.example", Path: "/a/b", Header: hdr,
+					GRPCService: "pkg.Svc", GRPCMethod: "M", Statement: "select 1 from t where a = 'x'",
+				})
+				rs.Wants(p.Name, p.Protocol, ph)
+			}
+		}
+		rs.TriggerHeaders(p.Name)
+		rs.ForgetConn(1)
+	}
+}

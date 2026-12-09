@@ -1,0 +1,152 @@
+// Package api is snag's control plane: a REST API under /v1, a WebSocket
+// event stream at /v1/events, Prometheus metrics at /metrics, the /auth
+// token-to-cookie exchange and the embedded web dashboard, all on top of
+// an *engine.Engine.
+//
+// # Security
+//
+// The server binds loopback unless Options.AllowRemote is set. Every
+// endpoint except GET /auth needs either "Authorization: Bearer <token>"
+// or the snag_session cookie that GET /auth?t=<token> issues (HttpOnly,
+// SameSite=Strict, Path=/; the response is a 303 to "/"). A Bearer token
+// takes precedence over the cookie; Authorization headers with other
+// schemes are ignored, and every snag_session cookie of a request is
+// checked, not only the first (other ports of the host can plant decoy
+// cookies). Browsers send that cookie to every port of the host, so other
+// local services receive it: on its own it authenticates only the
+// dashboard pages. /v1, /metrics and the event stream also need the
+// session's key, which /auth sends only in the redirect's fragment
+// ("/#session_key=<key>") and the dashboard keeps in its origin's
+// storage; it presents it in the X-Snag-Session-Key header, or as the
+// session_key query parameter of the WebSocket upgrade, which is removed
+// before the handler sees the query (see SessionKeyHeader).
+// Requests whose Host is not 127.0.0.1, localhost or [::1] with
+// the bound port get 421 (brackets only around IPv6 literals); mutations
+// and upgrades with a foreign Origin get 403; cookie-authenticated
+// mutations also need "X-Snag-CSRF: 1". Bodies are capped at 1 MiB (413).
+// Wrong tokens drain a token bucket per channel (one for Bearer, one for
+// /auth?t=); while a bucket is empty, tokens on that channel are not
+// checked (429). Any web page can reach /auth, so it has its own bucket
+// and cannot lock out Bearer clients; requests a browser marks as
+// subresource loads (Sec-Fetch-Dest other than document, Sec-Fetch-Mode
+// other than navigate) are refused with 403 before the token is checked,
+// so pages cannot drain that bucket either. Session cookies are unguessable and
+// are not rate limited. Every response carries the security
+// headers listed in docs/API.md, and /v1, /auth and /metrics are no-store.
+//
+// The dashboard origin http://127.0.0.1:<port> is shared with whatever
+// listened on the port before snag. So a successful /auth and dashboard
+// 401s send Clear-Site-Data: "cache", "storage" (dropping cached responses
+// and service workers left behind), except 401s for requests a browser
+// marks as sent from another site or port (Sec-Fetch-Site cross-site or
+// same-site), which would let any page wipe the stored session key. Service worker script fetches get
+// 404, and index.html loads its assets with Subresource Integrity. A
+// generated token is written to the token file only by a successful
+// Start, so a failed start never replaces a running instance's token.
+//
+// # Errors
+//
+// Errors are JSON ErrorBody values: {"error": "...", "field": "..."}.
+// Malformed or non-schema bodies (unknown fields, wrong types) are 400
+// with the field path. Documents that decode but fail validation are 422
+// {"error":"validation failed","field":<first>,"errors":[{"field","error"}]};
+// for endpoints that address one proxy or rule, paths are relative to that
+// object (for example "actions[0].abort.status"), for whole configs they are
+// absolute. Unknown names are 404, duplicate names 409, and an Apply whose
+// listener cannot be bound 409 with the reason.
+//
+// # Endpoints
+//
+//	GET    /v1/state                 StateView
+//	GET    /v1/proxies               []ProxyView
+//	POST   /v1/proxies               ProxySpec (JSON or YAML) -> 201 ProxyView (409 duplicate)
+//	GET    /v1/proxies/{name}        ProxyView
+//	PUT    /v1/proxies/{name}        ProxySpec (JSON or YAML; name empty or equal) -> ProxyView
+//	DELETE /v1/proxies/{name}        204
+//	GET    /v1/rules                 []Rule
+//	POST   /v1/rules                 Rule (JSON or YAML) -> 201 Rule (409 duplicate)
+//	GET    /v1/rules/{name}          Rule
+//	PUT    /v1/rules/{name}          Rule (JSON or YAML; name empty or equal) -> Rule
+//	PATCH  /v1/rules/{name}          RFC 7396 merge patch of the rule's JSON -> Rule
+//	DELETE /v1/rules/{name}          204
+//	POST   /v1/rules/{name}/enable   -> Rule
+//	POST   /v1/rules/{name}/disable  -> Rule
+//	POST   /v1/panic                 {"on": bool} -> PanicView
+//	POST   /v1/reset                 -> VersionView
+//	GET    /v1/config                Config as JSON, or YAML when Accept prefers application/yaml
+//	PUT    /v1/config                whole Config, YAML or JSON by Content-Type -> VersionView
+//	POST   /v1/validate              config, rule or proxy -> ValidateView
+//	GET    /v1/presets               rules.PresetCatalog
+//	GET    /v1/stats                 events.Snapshot
+//	GET    /v1/log                   ?limit&proxy&rule&kind&since_seq -> LogView
+//	GET    /v1/events                ?proxy&rule&kind, WebSocket (see below)
+//	GET    /metrics                  Prometheus text format 0.0.4
+//	GET    /auth?t=<token>           303 to /#session_key=<key> with the session cookie
+//	GET    /, /assets/*              dashboard (when Options.ServeUI)
+//
+// POST and PUT of one rule or proxy take JSON or YAML, chosen by the
+// Content-Type as for PUT /v1/config: application/yaml, application/x-yaml,
+// text/yaml or text/x-yaml select YAML; application/json (the default
+// when there is no Content-Type) selects JSON; anything else is 415. The
+// body is the rule or proxy itself, not a config document. YAML is decoded
+// as strictly as the config loader decodes it (one document, no merge
+// keys, the same limits on values after alias expansion and on nesting),
+// so unknown fields and wrong types are 400 with the field path and
+// invalid values 422, exactly as for JSON. Every YAML body (rule, proxy,
+// PUT /v1/config, /v1/validate) is also refused with 400 (ok:false from
+// /v1/validate) when its keys and values, with aliases expanded, exceed
+// the 1 MiB body limit, so aliasing a long string cannot store a huge
+// value.
+//
+// PATCH follows RFC 7396: objects merge, null deletes, arrays (such as
+// actions) are replaced whole, so a slider sends the full actions array.
+// Because members merge, switching trigger kind needs the old kind set to
+// null, e.g. {"trigger":{"every_nth":null,"percent":5}}. The name cannot
+// change. The patch Content-Type may be application/merge-patch+json or
+// application/json; YAML is refused with 415.
+//
+// POST /v1/validate decides what it got by shape: an object with a
+// top-level "actions" key is a rule, one with "protocol", "upstream" or
+// "listen" a proxy, anything else a whole config. A rule or proxy is
+// validated inside a copy of the current config (replacing the one with the
+// same name, else appended), so references to proxies resolve. It never
+// applies anything and always answers 200 with ok and errors.
+//
+// GET /v1/log answers at most MaxLogResponseBytes (32 MiB). JSON escaping
+// can make a captured body six times longer than the bytes the ring
+// budgets, so over that size the oldest events of the answer carry the
+// body placeholder {"truncated":true} instead of their bodies (the ring
+// keeps them), and if even the events without bodies do not fit, the
+// oldest events (with since_seq, the newest, which the next page returns)
+// are left out.
+//
+// PUT /v1/config replaces the whole configuration in one Apply. A seed of
+// 0 keeps the current seed; api.listen and log.file take effect only on
+// restart.
+//
+// # Event stream
+//
+// /v1/events sends JSON text frames: EventFrame for each event matching
+// the current filter, StatsFrame every second, StateFrame at connect and
+// whenever the rule set version or panic mode changes, and DroppedFrame
+// when the connection was too slow and lost events.
+//
+// The initial filter is given as query parameters of the upgrade request,
+// GET /v1/events?proxy=&rule=&kind= (each optional, at most once and at
+// most 128 bytes; empty matches anything; any other parameter is refused).
+// An invalid query is answered 400 before the upgrade. The server
+// subscribes with that filter before it completes the upgrade, so every
+// matching event published after the handshake reaches the stream.
+//
+// The client may send a FilterMessage at any time to replace the filter.
+// The server subscribes with the new filter before it drops the old
+// subscription and merges what both hold by Seq: every event matching the
+// old filter published before the switch and every event matching the new
+// one published after it is sent exactly once, in Seq order (around the
+// switch, events matching either filter may appear). The switch happens
+// when the server reads the message; it is not acknowledged. Client
+// messages are limited to 4 KiB; the server pings every 20s and closes
+// with 1001 "going away" on shutdown.
+//
+// Every state-changing call is recorded as one config event by the engine.
+package api

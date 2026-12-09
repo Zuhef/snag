@@ -1,0 +1,199 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/pkg/client"
+)
+
+// forceExit ends the process when a second signal arrives during shutdown.
+// It is a variable so that tests can observe it.
+var forceExit = os.Exit
+
+// upOptions holds the flags of snag up.
+type upOptions struct {
+	config         string
+	api            string
+	seed           uint64
+	noUI           bool
+	allowRemoteAPI bool
+}
+
+// newUpCmd builds "snag up".
+func newUpCmd(g *globalFlags) *cobra.Command {
+	o := &upOptions{}
+	cmd := &cobra.Command{
+		Use:   "up [-c snag.yaml]",
+		Short: "Start the proxies, the control API and the dashboard",
+		Long: `Start every proxy of the config, the control API and the web dashboard,
+and run until SIGINT or SIGTERM (a second signal exits at once).
+
+Without -c snag starts with no proxies; add them with "snag proxy add" or
+from the dashboard. The API listens on api.listen of the config, or
+--api (default 127.0.0.1:8475). snag up prints the dashboard login URL
+(it carries the API token: do not share it) or, with --no-ui, the API URL.
+The token comes from SNAG_TOKEN, or is generated and written to the token
+file that client commands read.`,
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			logger, err := g.logger(cmd.ErrOrStderr(), slog.LevelInfo)
+			if err != nil {
+				return err
+			}
+			return runUp(cmd, o, logger)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVarP(&o.config, "config", "c", "", "config file (YAML); \"-\" reads stdin")
+	f.StringVar(&o.api, "api", "", "control API listen address (default api.listen of the config, else "+rules.DefaultAPIListen+")")
+	f.Uint64Var(&o.seed, "seed", 0, "global seed for fault decisions (overrides the config; 0 = random)")
+	f.BoolVar(&o.noUI, "no-ui", false, "do not serve the web dashboard")
+	f.BoolVar(&o.allowRemoteAPI, "allow-remote-api", false, "allow the control API on a non-loopback address (dangerous)")
+	return cmd
+}
+
+// runUp starts snag and blocks until a signal (or the command's context)
+// ends it.
+func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
+	sigs := make(chan os.Signal, 2)
+	stop := notifySignals(sigs)
+	defer stop()
+
+	cfg, err := loadConfigFile(o.config, cmd.InOrStdin())
+	if err != nil {
+		return err
+	}
+	if cmd.Flags().Changed("seed") {
+		cfg.Seed = o.seed
+	}
+	// --api replaces api.listen in the running config too, so that the
+	// config (and "snag export") reports the address actually requested.
+	if o.api != "" {
+		cfg.API.Listen = rules.NormalizeListen(o.api)
+	}
+	listen := cfg.API.Listen
+	if listen == "" {
+		listen = rules.DefaultAPIListen
+	}
+	token := strings.TrimSpace(os.Getenv(client.EnvToken))
+
+	ctx := cmd.Context()
+	in, err := boot(ctx, bootOptions{
+		cfg:         cfg,
+		listen:      listen,
+		allowRemote: o.allowRemoteAPI,
+		token:       token,
+		serveUI:     !o.noUI,
+		logger:      logger,
+	})
+	if err != nil {
+		return err
+	}
+	if f := in.srv.TokenFile(); f != "" {
+		logger.Info("API token written", "file", f)
+	}
+
+	out := cmd.OutOrStdout()
+	if o.noUI {
+		fmt.Fprintf(out, "API: %s\n", in.baseURL())
+	} else {
+		// The only place the token is ever printed (see README "Security model").
+		fmt.Fprintf(out, "Dashboard: %s/auth?t=%s\n", in.baseURL(), url.QueryEscape(in.srv.Token()))
+	}
+	printProxies(out, in)
+	fmt.Fprintf(out, "Seed: %d\n", in.eng.Seed())
+
+	var sig os.Signal
+	select {
+	case sig = <-sigs:
+		logger.Info("shutting down", "signal", sig.String())
+	case <-ctx.Done():
+		logger.Info("shutting down", "reason", ctx.Err().Error())
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- in.close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("shutdown: %w", err)
+		}
+		return nil
+	case s := <-sigs:
+		fmt.Fprintf(cmd.ErrOrStderr(), "snag: %s again, exiting now\n", s)
+		code := 128 + signalNumber(s)
+		forceExit(code)
+		// Only reached when forceExit is replaced (tests).
+		return withCode(code, nil)
+	}
+}
+
+// printProxies prints the proxies table of snag up.
+func printProxies(w io.Writer, in *instance) {
+	cfg := in.eng.Config()
+	if len(cfg.Proxies) == 0 {
+		fmt.Fprintln(w, "Proxies: none (add one with \"snag proxy add\")")
+		return
+	}
+	status := map[string]statusInfo{}
+	for _, st := range in.eng.Status() {
+		status[st.Name] = statusInfo{listening: st.Listening, addr: st.Addr, err: st.Error, conns: st.ActiveConns}
+	}
+	t := newTable(w, "PROXY", "PROTOCOL", "LISTEN", "UPSTREAM", "STATUS")
+	for _, p := range cfg.Proxies {
+		st := status[p.Name]
+		t.row(p.Name, string(p.Protocol), listenAddr(p.Listen, st), upstreamLabel(p), st.label(p.Enabled))
+	}
+	_ = t.flush()
+}
+
+// statusInfo is the runtime status of a proxy, independent of whether it
+// came from the engine or the API.
+type statusInfo struct {
+	listening bool
+	addr      string
+	err       string
+	conns     int64
+}
+
+// label describes the status in one word or a short phrase.
+func (s statusInfo) label(enabled bool) string {
+	switch {
+	case s.listening:
+		return "listening"
+	case s.err != "":
+		return "error: " + s.err
+	case !enabled:
+		return "disabled"
+	default:
+		return "stopped"
+	}
+}
+
+// listenAddr is the bound address when listening, else the configured one.
+func listenAddr(spec string, st statusInfo) string {
+	if st.listening && st.addr != "" {
+		return st.addr
+	}
+	return spec
+}
+
+// upstreamLabel shows the upstream, marking TLS.
+func upstreamLabel(p rules.ProxySpec) string {
+	if p.TLS != nil && p.TLS.Upstream {
+		return p.Upstream + " (tls)"
+	}
+	return p.Upstream
+}
+
+// itoa formats an int64.
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }

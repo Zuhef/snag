@@ -1,0 +1,10 @@
+{
+  "name": "snag-driver-tests-node",
+  "private": true,
+  "version": "0.0.0",
+  "description": "node-postgres driver checks run through the snag pg proxy",
+  "type": "module",
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

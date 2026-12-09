@@ -1,0 +1,274 @@
+package httpx
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zuhef/snag/internal/adapter"
+	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/l4"
+	"github.com/zuhef/snag/internal/rules"
+)
+
+const waitLimit = 10 * time.Second
+
+// forceL4 makes every harness wrap client connections with l4.WrapConn,
+// as the proxy manager does in production.
+var forceL4 bool
+
+// recorder collects emitted events.
+type recorder struct {
+	mu     sync.Mutex
+	evs    []events.Event
+	notify chan struct{}
+}
+
+func newRecorder() *recorder { return &recorder{notify: make(chan struct{}, 1)} }
+
+func (r *recorder) emit(e events.Event) {
+	r.mu.Lock()
+	r.evs = append(r.evs, e)
+	r.mu.Unlock()
+	select {
+	case r.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (r *recorder) all() []events.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]events.Event(nil), r.evs...)
+}
+
+func isTerminal(e events.Event) bool { return e.Kind == events.KindPass || e.Kind == events.KindFault }
+
+func (r *recorder) terminals() []events.Event {
+	var out []events.Event
+	for _, e := range r.all() {
+		if isTerminal(e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (r *recorder) errors() []events.Event {
+	var out []events.Event
+	for _, e := range r.all() {
+		if e.Kind == events.KindError {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// waitTerminals waits until at least n terminal events were emitted.
+func (r *recorder) waitTerminals(t testing.TB, n int) []events.Event {
+	t.Helper()
+	deadline := time.NewTimer(waitLimit)
+	defer deadline.Stop()
+	for {
+		if ts := r.terminals(); len(ts) >= n {
+			return ts
+		}
+		select {
+		case <-r.notify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %d terminal events; have %+v", n, r.all())
+		}
+	}
+}
+
+// harness runs a Handler behind a loopback listener.
+type harness struct {
+	t      testing.TB
+	h      adapter.Handler
+	ln     net.Listener
+	addr   string
+	rec    *recorder
+	rs     atomic.Pointer[rules.RuleSet]
+	lc     atomic.Pointer[rules.LogConfig]
+	conns  atomic.Int64
+	reqIDs atomic.Uint64
+	client *http.Client
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	once   sync.Once
+}
+
+type harnessOpts struct {
+	wrapL4      bool
+	log         rules.LogConfig
+	tls         *tls.Config
+	allowRemote bool
+}
+
+// compileRules compiles a rules YAML fragment (list items) for proxy
+// "web" with the given upstream.
+func compileRules(t testing.TB, upstream, rulesYAML string) *rules.RuleSet {
+	t.Helper()
+	doc := fmt.Sprintf("version: 1\nseed: 7\nproxies:\n  - name: web\n    protocol: http\n    listen: 127.0.0.1:18080\n    upstream: %s\n", upstream)
+	if strings.TrimSpace(rulesYAML) == "" {
+		doc += "rules: []\n"
+	} else {
+		doc += "rules:\n" + rulesYAML
+	}
+	cfg, err := rules.Load([]byte(doc))
+	if err != nil {
+		t.Fatalf("load config: %v\n%s", err, doc)
+	}
+	rs, err := rules.Compile(cfg, 1)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	return rs
+}
+
+func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *harness {
+	t.Helper()
+	var o harnessOpts
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if forceL4 {
+		o.wrapL4 = true
+	}
+	hs := &harness{t: t, rec: newRecorder()}
+	hs.rs.Store(compileRules(t, upstream, rulesYAML))
+	lc := o.log
+	hs.lc.Store(&lc)
+	env := &adapter.Env{
+		Spec:    rules.ProxySpec{Name: "web", Protocol: rules.ProtocolHTTP, Listen: "127.0.0.1:18080", Upstream: upstream, Enabled: true, AllowRemote: o.allowRemote},
+		RuleSet: func() *rules.RuleSet { return hs.rs.Load() },
+		Log:     func() rules.LogConfig { return *hs.lc.Load() },
+		Emit:    hs.rec.emit,
+		Dial: func(ctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", upstream)
+		},
+		NextReqID:   func() uint64 { return hs.reqIDs.Add(1) },
+		Logger:      slog.New(slog.DiscardHandler),
+		UpstreamTLS: o.tls,
+	}
+	h, err := New(env)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	hs.h = h
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	hs.ln = ln
+	hs.addr = ln.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	hs.cancel = cancel
+	hs.wg.Add(1)
+	go func() {
+		defer hs.wg.Done()
+		var id uint64
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			id++
+			hs.conns.Add(1)
+			var conn net.Conn = c
+			if o.wrapL4 {
+				conn = l4.WrapConn(ctx, c, l4.Static{}, l4.Up, l4.Down, l4.Options{Seed: id})
+			}
+			hs.wg.Add(1)
+			go func(conn net.Conn, id uint64) {
+				defer hs.wg.Done()
+				h.ServeConn(ctx, conn, id)
+			}(conn, id)
+		}
+	}()
+	hs.client = &http.Client{Transport: &http.Transport{
+		Proxy:               nil,
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 4,
+	}}
+	t.Cleanup(hs.close)
+	return hs
+}
+
+func (hs *harness) url(path string) string { return "http://" + hs.addr + path }
+
+// close shuts the handler down and waits for every ServeConn call.
+func (hs *harness) close() {
+	hs.once.Do(func() {
+		hs.client.CloseIdleConnections()
+		hs.ln.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.h.Shutdown(ctx)
+		hs.cancel()
+		hs.wg.Wait()
+	})
+}
+
+func (hs *harness) setRules(rulesYAML string, upstream string) {
+	hs.rs.Store(compileRules(hs.t, upstream, rulesYAML))
+}
+
+// eventsJSON renders events for substring checks.
+func eventsJSON(t testing.TB, evs []events.Event) string {
+	t.Helper()
+	b, err := json.Marshal(evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// waitGoroutines waits until the goroutine count drops to base.
+func waitGoroutines(t testing.TB, base int) {
+	t.Helper()
+	deadline := time.Now().Add(waitLimit)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= base {
+			return
+		}
+		if time.Now().After(deadline) {
+			buf := make([]byte, 1<<20)
+			buf = buf[:runtime.Stack(buf, true)]
+			t.Fatalf("goroutines: %d, baseline %d\n%s", n, base, buf)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// testEnv is a minimal valid Env for upstream.
+func testEnv(upstream string) *adapter.Env {
+	rs, _ := rules.Compile(&rules.Config{Version: 1, Seed: 1, Proxies: []rules.ProxySpec{}, Rules: []rules.Rule{}}, 1)
+	var id atomic.Uint64
+	return &adapter.Env{
+		Spec:      rules.ProxySpec{Name: "web", Protocol: rules.ProtocolHTTP, Upstream: upstream, Enabled: true},
+		RuleSet:   func() *rules.RuleSet { return rs },
+		Log:       func() rules.LogConfig { return rules.LogConfig{} },
+		Emit:      func(events.Event) {},
+		Dial:      func(ctx context.Context) (net.Conn, error) { return nil, net.ErrClosed },
+		NextReqID: func() uint64 { return id.Add(1) },
+	}
+}
+
+func rulesLog(capture bool, maxBytes int) rules.LogConfig {
+	return rules.LogConfig{CaptureBodies: capture, MaxBodyBytes: maxBytes}
+}
+
+func runtimeGoroutines() int { return runtime.NumGoroutine() }

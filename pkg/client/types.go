@@ -1,0 +1,294 @@
+package client
+
+import (
+	"encoding/json"
+
+	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/presets"
+	"github.com/zuhef/snag/internal/rules"
+)
+
+// Configuration types, re-exported so code outside this module can build
+// rules and proxies. They are the exact types the server decodes, so the
+// JSON the client sends matches the wire format by construction.
+type (
+	// Config is a whole snag configuration (the root of snag.yaml).
+	Config = rules.Config
+	// APIConfig is the "api" section of a Config.
+	APIConfig = rules.APIConfig
+	// LogConfig is the "log" section of a Config.
+	LogConfig = rules.LogConfig
+	// ProxySpec declares one proxy listener and its upstream. Enabled must
+	// be set explicitly in Go literals (the zero value means disabled).
+	ProxySpec = rules.ProxySpec
+	// TLSSpec configures TLS from snag to a proxy's upstream.
+	TLSSpec = rules.TLSSpec
+	// PGOptions holds Postgres-specific proxy options.
+	PGOptions = rules.PGOptions
+	// Rule is one fault rule. Enabled must be set explicitly in Go
+	// literals (the zero value means disabled).
+	Rule = rules.Rule
+	// Match restricts which traffic a rule sees.
+	Match = rules.Match
+	// Trigger decides whether a matching event fires a rule. At most one
+	// field may be set; none means always.
+	Trigger = rules.Trigger
+	// Window is a time-based trigger duty cycle.
+	Window = rules.Window
+	// Duration is a time.Duration that encodes as a string such as "30s".
+	Duration = rules.Duration
+	// Action is a single-key union: exactly one field is non-nil.
+	Action = rules.Action
+	// ActionKind names an action (the single key of an action object), as
+	// returned by Action.Kind.
+	ActionKind = rules.ActionKind
+	// TriggerKind names the kind of a Trigger, as returned by
+	// Trigger.Kind.
+	TriggerKind = rules.TriggerKind
+	// Empty is the parameter type of actions that take none (refuse,
+	// drop, reset_stream, pg_terminate).
+	Empty = rules.Empty
+	// Protocol is the protocol a proxy speaks.
+	Protocol = rules.Protocol
+	// Scope selects the counter a counting trigger uses.
+	Scope = rules.Scope
+	// Direction selects which half of a connection an L4 action affects.
+	Direction = rules.Direction
+	// Distribution selects how jitter is sampled.
+	Distribution = rules.Distribution
+	// Phase is the processing phase an action runs in (conn, request,
+	// statement or startup).
+	Phase = rules.Phase
+	// FieldError is one validation problem: a field path and a message.
+	// It encodes as {"field": ..., "error": ...}.
+	FieldError = rules.FieldError
+	// PresetCatalog lists every preset (GET /v1/presets).
+	PresetCatalog = rules.PresetCatalog
+	// HTTPPresetInfo is an HTTP preset with its trigger and actions.
+	HTTPPresetInfo = rules.HTTPPresetInfo
+	// NetworkProfile is a network preset (latency and bandwidth).
+	NetworkProfile = presets.NetworkProfile
+	// PGPreset is a Postgres error preset.
+	PGPreset = presets.PGPreset
+)
+
+// Action parameter types.
+type (
+	// LatencyAction adds latency to a connection.
+	LatencyAction = rules.LatencyAction
+	// BandwidthAction limits a connection's throughput.
+	BandwidthAction = rules.BandwidthAction
+	// SlicerAction splits writes into small delayed chunks.
+	SlicerAction = rules.SlicerAction
+	// StallAction stops forwarding while keeping the connection open.
+	StallAction = rules.StallAction
+	// ResetPeerAction resets the connection with a TCP RST.
+	ResetPeerAction = rules.ResetPeerAction
+	// SlowCloseAction delays closing the connection.
+	SlowCloseAction = rules.SlowCloseAction
+	// LimitDataAction closes the connection after a number of bytes.
+	LimitDataAction = rules.LimitDataAction
+	// CorruptBytesAction flips bytes in forwarded chunks.
+	CorruptBytesAction = rules.CorruptBytesAction
+	// AcceptDelayAction delays handling an accepted connection.
+	AcceptDelayAction = rules.AcceptDelayAction
+	// ProfileAction applies a network preset.
+	ProfileAction = rules.ProfileAction
+	// DelayAction delays an HTTP or gRPC request.
+	DelayAction = rules.DelayAction
+	// AbortAction answers an HTTP or gRPC request with an error.
+	AbortAction = rules.AbortAction
+	// RateLimitAction rate-limits HTTP requests.
+	RateLimitAction = rules.RateLimitAction
+	// DelayBodyAction pauses an HTTP response body.
+	DelayBodyAction = rules.DelayBodyAction
+	// TruncateAction truncates an HTTP response body.
+	TruncateAction = rules.TruncateAction
+	// CorruptBodyAction corrupts bytes of an HTTP response body.
+	CorruptBodyAction = rules.CorruptBodyAction
+	// JSONMutateAction edits a JSON response body.
+	JSONMutateAction = rules.JSONMutateAction
+	// SetHeadersAction sets request or response headers.
+	SetHeadersAction = rules.SetHeadersAction
+	// RemoveHeadersAction removes request or response headers.
+	RemoveHeadersAction = rules.RemoveHeadersAction
+	// DeadlineAction makes a gRPC call hit its deadline.
+	DeadlineAction = rules.DeadlineAction
+	// PGErrorAction answers a Postgres statement or startup with an error.
+	PGErrorAction = rules.PGErrorAction
+	// PGDelayAction delays a Postgres statement.
+	PGDelayAction = rules.PGDelayAction
+)
+
+// Proxy protocols.
+const (
+	ProtocolTCP  = rules.ProtocolTCP
+	ProtocolHTTP = rules.ProtocolHTTP
+	ProtocolGRPC = rules.ProtocolGRPC
+	ProtocolPG   = rules.ProtocolPG
+)
+
+// Trigger counter scopes.
+const (
+	ScopeRule       = rules.ScopeRule
+	ScopeRoute      = rules.ScopeRoute
+	ScopeConnection = rules.ScopeConnection
+)
+
+// Directions of L4 actions.
+const (
+	DirectionUp   = rules.DirectionUp
+	DirectionDown = rules.DirectionDown
+	DirectionBoth = rules.DirectionBoth
+)
+
+// Jitter distributions.
+const (
+	DistUniform = rules.DistUniform
+	DistNormal  = rules.DistNormal
+)
+
+// Event and statistics types, re-exported from the event bus.
+type (
+	// Event is one decision or lifecycle record.
+	Event = events.Event
+	// Applied names one rule action that took effect.
+	Applied = events.Applied
+	// BodyDiff is a captured view of a body before and after mutation.
+	BodyDiff = events.BodyDiff
+	// Filter selects events of a Stream. Empty fields match anything;
+	// Rule matches Event.Rule or the rule of any Event.Applied entry (an
+	// event keeps at most events.MaxApplied entries).
+	Filter = events.Filter
+	// Snapshot is a statistics snapshot (GET /v1/stats).
+	Snapshot = events.Snapshot
+	// ProxyStats aggregates the events of one proxy.
+	ProxyStats = events.ProxyStats
+	// RuleStats aggregates the fault events of one rule.
+	RuleStats = events.RuleStats
+	// Histogram is a cumulative latency histogram in milliseconds.
+	Histogram = events.Histogram
+	// Rates are per-second averages over the last minute.
+	Rates = events.Rates
+)
+
+// Event kinds.
+const (
+	KindFault     = events.KindFault
+	KindPass      = events.KindPass
+	KindConnOpen  = events.KindConnOpen
+	KindConnClose = events.KindConnClose
+	KindError     = events.KindError
+	KindConfig    = events.KindConfig
+)
+
+// ProxyStatus is the runtime status of a proxy.
+type ProxyStatus struct {
+	// Listening reports whether the proxy's listener is bound.
+	Listening bool `json:"listening"`
+	// Addr is the address actually bound ("" when not listening).
+	Addr string `json:"addr"`
+	// ActiveConns is the number of open client connections.
+	ActiveConns int64 `json:"active_conns"`
+	// Error is why the proxy is not listening, if it failed.
+	Error string `json:"error"`
+}
+
+// ProxyView is a proxy as the API returns it: its spec plus its runtime
+// status. It encodes as the spec's JSON object with an extra "status"
+// member.
+type ProxyView struct {
+	ProxySpec
+	Status ProxyStatus `json:"status"`
+}
+
+// UnmarshalJSON decodes a ProxyView: "status" into Status and every other
+// member into the ProxySpec (whose strict decoder would otherwise reject
+// "status").
+func (v *ProxyView) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	var st ProxyStatus
+	if s, ok := raw["status"]; ok {
+		if err := json.Unmarshal(s, &st); err != nil {
+			return err
+		}
+		delete(raw, "status")
+	}
+	rest, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	var spec ProxySpec
+	if err := json.Unmarshal(rest, &spec); err != nil {
+		return err
+	}
+	v.ProxySpec, v.Status = spec, st
+	return nil
+}
+
+// State is the body of GET /v1/state.
+type State struct {
+	// Version is the current rule set version; it grows on every change.
+	Version uint64 `json:"version"`
+	// Seed is the global seed of fault decisions.
+	Seed uint64 `json:"seed"`
+	// Panic reports whether panic mode bypasses every rule.
+	Panic bool `json:"panic"`
+	// Proxies lists every proxy with its status.
+	Proxies []ProxyView `json:"proxies"`
+	// Rules lists every rule in evaluation order.
+	Rules []Rule `json:"rules"`
+}
+
+// PanicState is the result of SetPanic.
+type PanicState struct {
+	// Panic is the panic mode now in effect.
+	Panic bool `json:"panic"`
+	// Version is the rule set version after the change.
+	Version uint64 `json:"version"`
+}
+
+// Validation kinds reported by Validate.
+const (
+	ValidateKindConfig = "config"
+	ValidateKindRule   = "rule"
+	ValidateKindProxy  = "proxy"
+)
+
+// ValidateResult is the result of Validate.
+type ValidateResult struct {
+	// OK reports whether the document is valid.
+	OK bool `json:"ok"`
+	// Kind is what the server took the document for: ValidateKindConfig,
+	// ValidateKindRule or ValidateKindProxy.
+	Kind string `json:"kind"`
+	// Errors lists every problem. For a rule or proxy, paths are relative
+	// to it; for a config they are absolute.
+	Errors []FieldError `json:"errors"`
+}
+
+// LogQuery selects events for Log. Zero fields are not sent.
+type LogQuery struct {
+	// Limit is the maximum number of events (server default 200, maximum
+	// 10000). Zero means the server default.
+	Limit int
+	// Proxy, Rule and Kind filter like Filter.
+	Proxy string
+	Rule  string
+	Kind  string
+	// SinceSeq, when non-zero, returns only events with a larger Seq.
+	SinceSeq uint64
+}
+
+// versionView is the body of responses that report only a version.
+type versionView struct {
+	Version uint64 `json:"version"`
+}
+
+// logView is the body of GET /v1/log.
+type logView struct {
+	Events []Event `json:"events"`
+}
