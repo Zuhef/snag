@@ -34,7 +34,7 @@ func countingHeader(h http.Header, n *atomic.Int64) func(string) (string, bool) 
 	}
 }
 
-// The finding's repro: 4 rules, each matching the 64 case spellings of one
+// Worst case: 4 rules, each matching the 64 case spellings of one
 // header against one aliased 1023-character glob. The header is looked
 // up, and the glob matched, once per Evaluate instead of 256 times.
 func TestGlobAliasCaseVariantsMatchedOnce(t *testing.T) {

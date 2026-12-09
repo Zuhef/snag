@@ -526,6 +526,26 @@ was 3.69 before and 5.62 after the run:
 TCP: 1 stream 2842 direct vs 2336 MB/s via (82.2%), 4 streams 9451 vs
 3587 MB/s (38.0%). An independent re-run gave figures within 6% of these.
 
+## After the security hardening
+
+The numbers in "Results" were measured before a later round of security
+hardening (Host checks, header and cookie stripping, bounded buffers and
+rule-state caps). Re-measured on the same container with the busy loop
+gone (1-minute load average about 1), two runs each, back to back:
+
+| build | (a) direct req/s | (b) no rules req/s | (b) p50 ms | (b) p99 ms | (c) non-firing req/s | TCP 4 streams via/direct |
+|---|---:|---:|---:|---:|---:|---:|
+| after the first hardening pass | 74794, 75394 | 17707, 18288 | 0.71, 0.69 | 4.0, 3.8 | 17783, 17737 | 36.6%, 36.9% |
+| current | 71074, 73500 | 16539, 17328 | 0.79, 0.73 | 3.9, 4.0 | 16420, 17778 | 37.2%, 36.7% |
+
+The last hardening pass costs at most a few percent, within run-to-run
+noise. Against the "after" rows in "Results" (about 22500 req/s for (b)
+with direct at about 80000), proxied HTTP is now about 17000 req/s with
+direct at about 73000: snag reaches about 24% of direct instead of about
+28%, so the hardening as a whole costs roughly 15% of HTTP throughput.
+TCP throughput did not change. Same caveat as above: one shared machine,
+indicative only.
+
 ## Remaining overhead, and its measured cause
 
 - **HTTP.** A request through snag is a second HTTP/1.1 exchange: a
