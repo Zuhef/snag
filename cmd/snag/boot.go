@@ -40,6 +40,9 @@ type bootOptions struct {
 	token       string
 	serveUI     bool
 	logger      *slog.Logger
+	// onCommit, when set, is called with a copy of every committed
+	// config (engine.Options.OnCommit).
+	onCommit func(*rules.Config)
 }
 
 // instance is a running engine and control API.
@@ -52,7 +55,7 @@ type instance struct {
 // boot builds and starts the engine and the control API. On failure
 // everything already started is released.
 func boot(ctx context.Context, o bootOptions) (*instance, error) {
-	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger})
+	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit})
 	if err != nil {
 		return nil, err
 	}

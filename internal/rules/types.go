@@ -211,6 +211,9 @@ type Config struct {
 	Log     LogConfig   `yaml:"log,omitempty" json:"log,omitzero"`
 	Proxies []ProxySpec `yaml:"proxies,omitempty" json:"proxies"`
 	Rules   []Rule      `yaml:"rules,omitempty" json:"rules"`
+	// Expect is what "snag run" checks when the command exits. Everything
+	// else keeps and returns it unchanged without evaluating it.
+	Expect *Expect `yaml:"expect,omitempty" json:"expect,omitempty"`
 }
 
 // APIConfig configures the control API.

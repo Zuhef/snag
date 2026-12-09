@@ -36,12 +36,26 @@ func TestPresetNameHelp(t *testing.T) {
 func TestRunHelpExitCodes(t *testing.T) {
 	out := mustCLI(t, "run", "--help")
 	flat := strings.Join(strings.Fields(out), " ")
-	for _, want := range []string{"the command's own status", "128+N", "killed by signal N", "125 when snag itself failed"} {
+	for _, want := range []string{"the command's own status", "128+N", "killed by signal N", "125 when snag itself failed",
+		"122 when the command exited 0 and at least one expectation FAILED",
+		"121 when the command exited 0 and the expectations were INCONCLUSIVE", "--fail-unfired", "--inconclusive", "--no-expect"} {
 		if !strings.Contains(flat, want) {
 			t.Errorf("run --help does not mention %q:\n%s", want, out)
 		}
 	}
-	if codeRunFailure != 125 {
-		t.Errorf("codeRunFailure = %d, help says 125", codeRunFailure)
+	if codeRunFailure != 125 || codeExpectFailed != 122 || codeExpectInconclusive != 121 {
+		t.Errorf("exit codes %d/%d/%d, help says 125/122/121", codeRunFailure, codeExpectFailed, codeExpectInconclusive)
+	}
+}
+
+// snag validate --help says that it runs the expect checks snag run makes
+// against the proxies of the file.
+func TestValidateHelpExpect(t *testing.T) {
+	out := mustCLI(t, "validate", "--help")
+	flat := strings.Join(strings.Fields(out), " ")
+	for _, want := range []string{"expect check that a proxy of the file cannot measure", "proxies that are not in the file are not checked"} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("validate --help does not mention %q:\n%s", want, out)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -27,6 +28,11 @@ const (
 	envChildOut  = "SNAG_TEST_CHILD_OUT"  // file the helper writes its findings to
 	envChildExit = "SNAG_TEST_CHILD_EXIT" // exit code of the helper
 	envChildDial = "SNAG_TEST_CHILD_DIAL" // proxy whose listener the helper sends bytes through
+	// The following steps run in this order after the dial step.
+	envChildHTTP  = "SNAG_TEST_CHILD_HTTP"  // "PROXY:N[:PATH]": N GET requests through an http proxy
+	envChildReset = "SNAG_TEST_CHILD_RESET" // non-empty: reset rules and statistics (snag reset)
+	envChildPut   = "SNAG_TEST_CHILD_PUT"   // non-empty: PUT back the config without its expect block
+	envChildSleep = "SNAG_TEST_CHILD_SLEEP" // duration to sleep before exiting
 )
 
 func TestMain(m *testing.M) {
@@ -84,6 +90,7 @@ func childMain(mode string) int {
 					}
 				}
 			}
+			childSteps(ctx, c, st.Proxies, &b)
 		}
 	}
 	if out := os.Getenv(envChildOut); out != "" {
@@ -94,6 +101,60 @@ func childMain(mode string) int {
 	}
 	code, _ := strconv.Atoi(os.Getenv(envChildExit))
 	return code
+}
+
+// childSteps runs the optional HTTP, reset, config and sleep steps of the
+// helper and records their outcome in b.
+func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyView, b *strings.Builder) {
+	if spec := os.Getenv(envChildHTTP); spec != "" {
+		parts := strings.SplitN(spec, ":", 3)
+		n, _ := strconv.Atoi(parts[1])
+		path := "/"
+		if len(parts) == 3 {
+			path = parts[2]
+		}
+		for _, p := range proxies {
+			if p.Name != parts[0] {
+				continue
+			}
+			hc := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}
+			statuses := map[int]int{}
+			for i := 0; i < n; i++ {
+				resp, err := hc.Get("http://" + p.Status.Addr + path)
+				if err != nil {
+					fmt.Fprintf(b, "error=%v\n", err)
+					break
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				statuses[resp.StatusCode]++
+			}
+			hc.CloseIdleConnections()
+			fmt.Fprintf(b, "http=%v\n", statuses)
+		}
+	}
+	if os.Getenv(envChildReset) != "" {
+		if _, err := c.Reset(ctx); err != nil {
+			fmt.Fprintf(b, "error=%v\n", err)
+		} else {
+			b.WriteString("reset=ok\n")
+		}
+	}
+	if os.Getenv(envChildPut) != "" {
+		cfg, err := c.Config(ctx)
+		if err == nil {
+			cfg.Expect = nil
+			_, err = c.PutConfig(ctx, cfg)
+		}
+		if err != nil {
+			fmt.Fprintf(b, "error=%v\n", err)
+		} else {
+			b.WriteString("put=ok\n")
+		}
+	}
+	if d, err := time.ParseDuration(os.Getenv(envChildSleep)); err == nil {
+		time.Sleep(d)
+	}
 }
 
 // echoOnce sends a few bytes to an echo server at addr and reads them back.

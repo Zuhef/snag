@@ -29,6 +29,13 @@ const (
 	codeFailure = 1
 	// codeUsage is a command line that could not be parsed.
 	codeUsage = 2
+	// codeExpectInconclusive is what snag run exits with when the
+	// command exited 0 and the expectations were INCONCLUSIVE under the
+	// fail policy.
+	codeExpectInconclusive = 121
+	// codeExpectFailed is what snag run exits with when the command
+	// exited 0 and at least one expectation FAILED.
+	codeExpectFailed = 122
 	// codeRunFailure is what snag run exits with when snag itself (not
 	// the child command) failed.
 	codeRunFailure = 125

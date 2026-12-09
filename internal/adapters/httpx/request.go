@@ -18,6 +18,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,6 +60,10 @@ type reqState struct {
 	bytes       int64
 	clientGone  bool
 	upstreamErr bool
+	// clientBodyErr: reading the client's request body failed (a
+	// malformed or short body). The transport reads the body on its own
+	// goroutine, hence the atomic.
+	clientBodyErr atomic.Bool
 	// errReported: the upstream failure already has its error event.
 	errReported bool
 	// abortAfter: a truncate without fix_length cut the body, so the
@@ -231,7 +236,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pctx, pcancel := context.WithCancel(context.WithValue(r.Context(), stateKey{}, st))
 	defer pcancel()
 	st.upCancel = pcancel
-	h.proxy.ServeHTTP(w, r.WithContext(pctx))
+	pr := r.WithContext(pctx)
+	if r.Body != nil && r.Body != http.NoBody {
+		pr.Body = &clientBody{ReadCloser: r.Body, failed: &st.clientBodyErr}
+	}
+	h.proxy.ServeHTTP(w, pr)
 	if st.abortAfter {
 		// The truncated bytes were written; push them out, then close the
 		// connection without finishing the response (no terminating
@@ -410,14 +419,21 @@ func (h *handler) errorHandler(w http.ResponseWriter, r *http.Request, err error
 		// would make net/http send an implicit empty 200.
 		panic(http.ErrAbortHandler)
 	}
+	status, body := http.StatusBadGateway, "Bad Gateway\n"
+	if st != nil && st.clientBodyErr.Load() {
+		// The client's request body could not be read, so the forward
+		// failed because of the client, not the upstream. The rest of
+		// the connection cannot be trusted: close it after the answer.
+		status, body = http.StatusBadRequest, "Bad Request\n"
+		w.Header().Set("Connection", "close")
+	}
 	if st != nil {
-		st.status = http.StatusBadGateway
+		st.status = status
 		h.upstreamFailed(st, err)
 	}
-	body := "Bad Gateway\n"
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(http.StatusBadGateway)
+	w.WriteHeader(status)
 	n, _ := w.Write([]byte(body))
 	if st != nil {
 		st.bytes += int64(n)
@@ -425,8 +441,13 @@ func (h *handler) errorHandler(w http.ResponseWriter, r *http.Request, err error
 }
 
 // upstreamFailed records an upstream failure for the request and emits
-// its error event, once per request.
+// its error event, once per request. A failure that follows a failed read
+// of the client's request body is the client's: the transport gives up on
+// the upstream exchange because of it, so it is not recorded.
 func (h *handler) upstreamFailed(st *reqState, err error) {
+	if st.clientBodyErr.Load() {
+		return
+	}
 	st.upstreamErr = true
 	if st.errReported {
 		return
@@ -517,6 +538,9 @@ func (h *handler) emitTerminal(st *reqState) {
 		Status: st.status,
 		DurMS:  float64(time.Since(st.start)) / float64(time.Millisecond),
 		Bytes:  st.bytes,
+		// Set only by upstreamFailed: the client was not the cause and
+		// snag's own decisions never get here.
+		UpstreamError: st.upstreamErr,
 	}
 	var notes []string
 	for _, s := range st.steps {
@@ -538,6 +562,8 @@ func (h *handler) emitTerminal(st *reqState) {
 	switch {
 	case st.clientGone:
 		notes = append(notes, "client gone")
+	case st.clientBodyErr.Load():
+		notes = append(notes, "client body error")
 	case st.upstreamErr:
 		notes = append(notes, "upstream error")
 	}
@@ -646,4 +672,29 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func fmtMS(d time.Duration) string {
 	ms := math.Round(float64(d)/float64(time.Millisecond)*10) / 10
 	return strconv.FormatFloat(ms, 'f', -1, 64) + "ms"
+}
+
+// clientBody is the client's request body as the transport reads it. It
+// records a read error other than io.EOF: the client sent a malformed or
+// short body.
+type clientBody struct {
+	io.ReadCloser
+	failed *atomic.Bool
+	closed atomic.Bool
+}
+
+func (b *clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	// After Close (the transport giving up on the body because of some
+	// other failure, such as the upstream going away) a read error is
+	// not the client's.
+	if err != nil && err != io.EOF && !b.closed.Load() {
+		b.failed.Store(true)
+	}
+	return n, err
+}
+
+func (b *clientBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }

@@ -1,7 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,5 +119,329 @@ func TestRunAPIInConfig(t *testing.T) {
 		if !strings.Contains(string(b), tc.want) || strings.Contains(string(b), "error=") {
 			t.Fatalf("%v: child saw:\n%s\nwant %q", tc.flags, b, tc.want)
 		}
+	}
+}
+
+// expectRun is the outcome of one snag run with an expect block.
+type expectRun struct {
+	result
+	report map[string]any
+	junit  junitFull
+	child  string
+}
+
+// runWithExpect writes cfg (with %s replaced by the HTTP upstream
+// address) and runs snag run with flags and the test binary as the child,
+// configured by env.
+func runWithExpect(t *testing.T, upstream, cfg string, flags []string, env map[string]string) expectRun {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "ci.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(cfg, upstream)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	childOut := filepath.Join(dir, "child.txt")
+	report, junit := filepath.Join(dir, "report.json"), filepath.Join(dir, "junit.xml")
+	t.Setenv(envChild, "env")
+	t.Setenv(envChildOut, childOut)
+	for _, k := range []string{envChildDial, envChildHTTP, envChildReset, envChildPut, envChildSleep} {
+		t.Setenv(k, env[k])
+	}
+	exit := env[envChildExit]
+	if exit == "" {
+		exit = "0"
+	}
+	t.Setenv(envChildExit, exit)
+	args := append([]string{"run", "-c", cfgPath, "--report", report, "--junit", junit}, flags...)
+	args = append(args, "--", self, "-test.run=^$")
+	out := expectRun{result: runCLI(t, args...)}
+	if b, err := os.ReadFile(childOut); err == nil {
+		out.child = string(b)
+		if strings.Contains(out.child, "error=") {
+			t.Fatalf("child failed:\n%s", out.child)
+		}
+	}
+	if b, err := os.ReadFile(report); err == nil {
+		if err := json.Unmarshal(b, &out.report); err != nil {
+			t.Fatalf("report: %v\n%s", err, b)
+		}
+	}
+	if b, err := os.ReadFile(junit); err == nil {
+		if err := xml.Unmarshal(b, &out.junit); err != nil {
+			t.Fatalf("junit: %v\n%s", err, b)
+		}
+	}
+	return out
+}
+
+// verdict returns the report's expectations verdict, or "".
+func (r expectRun) verdict() string {
+	ex, _ := r.report["expectations"].(map[string]any)
+	v, _ := ex["verdict"].(string)
+	return v
+}
+
+// check returns the report check with id, or nil.
+func (r expectRun) check(id string) map[string]any {
+	ex, _ := r.report["expectations"].(map[string]any)
+	cs, _ := ex["checks"].([]any)
+	for _, c := range cs {
+		if m := c.(map[string]any); m["id"] == id {
+			return m
+		}
+	}
+	return nil
+}
+
+// junitCase returns the JUnit testcase classname/name, or nil.
+func (r expectRun) junitCase(classname, name string) *junitTestCase {
+	for i := range r.junit.Cases {
+		if c := &r.junit.Cases[i]; c.Classname == classname && c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func startHTTPUpstream(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "ok\n")
+	}))
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+const expectProxies = `version: 1
+seed: 3
+proxies:
+  - {name: api, protocol: http, listen: 127.0.0.1:0, upstream: %q}
+`
+
+// TestRunExpectations runs snag run end to end with expect blocks.
+func TestRunExpectations(t *testing.T) {
+	isolateHome(t)
+	checkGoroutines(t)
+	up := startHTTPUpstream(t)
+
+	t.Run("pass", func(t *testing.T) {
+		r := runWithExpect(t, up, expectProxies+`rules:
+  - {name: boom, proxy: api, match: {path: /boom}, actions: [{abort: {status: 503}}]}
+expect:
+  rules: [{name: boom, action: abort, min_fired: 3, max_fired: 3}]
+  proxies: [{name: api, min_requests: 3, min_samples: 3, min_fault_rate: 1, max_latency: [{quantile: 0.99, max_ms: 10000}]}]
+`, nil, map[string]string{envChildHTTP: "api:3:/boom"})
+		if r.code != 0 || r.verdict() != "PASS" {
+			t.Fatalf("exit %d verdict %q\nstderr %s\nreport %v", r.code, r.verdict(), r.stderr, r.report)
+		}
+		if strings.Contains(r.stderr, "expectations") {
+			t.Fatalf("PASS printed a summary: %s", r.stderr)
+		}
+		for _, id := range []string{"rule:boom:abort:fired", "proxy:api:min_requests", "proxy:api:min_fault_rate", "proxy:api:max_latency:p99"} {
+			if c := r.check(id); c == nil || c["verdict"] != "PASS" {
+				t.Errorf("check %s = %v", id, c)
+			}
+		}
+		if r.report["command_exit_code"] != float64(0) || r.report["exit_code"] != float64(0) {
+			t.Fatalf("exit codes in report %v", r.report)
+		}
+	})
+
+	t.Run("misrouted rule fails under fail-unfired", func(t *testing.T) {
+		cfg := expectProxies + `rules:
+  - {name: misrouted, proxy: api, match: {path: /nowhere}, actions: [{abort: {status: 500}}]}
+  - {name: off, proxy: api, enabled: false, actions: [{abort: {status: 500}}]}
+`
+		r := runWithExpect(t, up, cfg, []string{"--fail-unfired"}, map[string]string{envChildHTTP: "api:2:/x"})
+		if r.code != codeExpectFailed || r.verdict() != "FAIL" {
+			t.Fatalf("exit %d verdict %q\nstderr %s", r.code, r.verdict(), r.stderr)
+		}
+		if !strings.Contains(r.stderr, "snag: expectations FAILED (1 of 1 checks)") || !strings.Contains(r.stderr, "unfired:misrouted") {
+			t.Fatalf("stderr %s", r.stderr)
+		}
+		if c := r.junitCase("snag.rules", "misrouted"); c == nil || c.Failure == nil || c.Failure.Type != "unfired" {
+			t.Fatalf("junit misrouted case %+v", c)
+		}
+		if c := r.junitCase("snag.rules", "off"); c != nil {
+			t.Fatalf("a rule never enabled is in the JUnit report: %+v", c)
+		}
+		if c := r.junitCase("snag", "command"); c == nil || c.Failure != nil {
+			t.Fatalf("command case %+v", c)
+		}
+		// --no-expect skips the evaluation.
+		r = runWithExpect(t, up, cfg, []string{"--no-expect"}, map[string]string{envChildHTTP: "api:2:/x"})
+		if r.code != 0 || r.report["expectations"] != nil {
+			t.Fatalf("--no-expect: exit %d report %v", r.code, r.report["expectations"])
+		}
+	})
+
+	t.Run("fires survive a reset", func(t *testing.T) {
+		r := runWithExpect(t, up, expectProxies+`rules:
+  - {name: boom, proxy: api, actions: [{abort: {status: 503}}]}
+expect:
+  fail_unfired: true
+  rules: [{name: boom, min_fired: 2}]
+`, nil, map[string]string{envChildHTTP: "api:2", envChildReset: "1"})
+		if r.code != 0 || r.verdict() != "PASS" {
+			t.Fatalf("exit %d verdict %q\nstderr %s\nchild %s", r.code, r.verdict(), r.stderr, r.child)
+		}
+		lt := r.report["lifetime"].(map[string]any)
+		if lt["resets"] != float64(1) || lt["rules"].(map[string]any)["boom"].(map[string]any)["fired"] != float64(2) {
+			t.Fatalf("lifetime %v", lt)
+		}
+		// The since-reset view is empty.
+		for _, rr := range r.report["rules"].([]any) {
+			if m := rr.(map[string]any); m["name"] == "boom" && m["fired"] != float64(0) {
+				t.Fatalf("since-reset rules %v", r.report["rules"])
+			}
+		}
+	})
+
+	t.Run("expired rule that never fired", func(t *testing.T) {
+		r := runWithExpect(t, up, expectProxies+`rules:
+  - {name: short, proxy: api, ttl: 200ms, match: {path: /never}, actions: [{abort: {status: 500}}]}
+`, []string{"--fail-unfired"}, map[string]string{envChildSleep: "600ms"})
+		if r.code != codeExpectFailed {
+			t.Fatalf("exit %d\nstderr %s", r.code, r.stderr)
+		}
+		if c := r.check("unfired:short"); c == nil || c["verdict"] != "FAIL" {
+			t.Fatalf("check %v", c)
+		}
+		for _, rr := range r.report["rules"].([]any) {
+			if rr.(map[string]any)["name"] == "short" {
+				t.Fatalf("expired rule still in the final config: %v", r.report["rules"])
+			}
+		}
+		if _, ok := r.report["lifetime"].(map[string]any)["rules"].(map[string]any)["short"]; !ok {
+			t.Fatalf("lifetime lacks the expired rule: %v", r.report["lifetime"])
+		}
+		if c := r.junitCase("snag.rules", "short"); c == nil || c.Failure == nil || c.Failure.Type != "unfired" {
+			t.Fatalf("junit short case %+v", c)
+		}
+	})
+
+	t.Run("start snapshot of expect is evaluated", func(t *testing.T) {
+		r := runWithExpect(t, up, expectProxies+`expect:
+  rules: [{name: added-by-test}]
+`, nil, map[string]string{envChildPut: "1"})
+		if !strings.Contains(r.child, "put=ok") {
+			t.Fatalf("child %s", r.child)
+		}
+		if r.code != codeExpectFailed || r.check("rule:added-by-test:fired") == nil {
+			t.Fatalf("exit %d report %v\nstderr %s", r.code, r.report["expectations"], r.stderr)
+		}
+	})
+
+	t.Run("too few samples is inconclusive", func(t *testing.T) {
+		cfg := expectProxies + `expect:
+  proxies: [{name: api, max_error_rate: 0.01}]
+`
+		env := map[string]string{envChildHTTP: "api:3"}
+		r := runWithExpect(t, up, cfg, nil, env)
+		if r.code != codeExpectInconclusive || r.verdict() != "INCONCLUSIVE" {
+			t.Fatalf("exit %d verdict %q\nstderr %s", r.code, r.verdict(), r.stderr)
+		}
+		if !strings.Contains(r.stderr, "snag: expectations INCONCLUSIVE") {
+			t.Fatalf("stderr %s", r.stderr)
+		}
+		if c := r.junitCase("snag.expect", "proxy:api:max_error_rate"); c == nil || c.Failure == nil || c.Failure.Type != "inconclusive" {
+			t.Fatalf("junit %+v", c)
+		}
+		r = runWithExpect(t, up, cfg, []string{"--inconclusive", "pass"}, env)
+		if r.code != 0 || r.verdict() != "INCONCLUSIVE" {
+			t.Fatalf("--inconclusive pass: exit %d verdict %q", r.code, r.verdict())
+		}
+		if c := r.junitCase("snag.expect", "proxy:api:max_error_rate"); c == nil || c.Skipped == nil {
+			t.Fatalf("junit %+v", c)
+		}
+	})
+
+	t.Run("child failure wins", func(t *testing.T) {
+		r := runWithExpect(t, up, expectProxies+`expect:
+  rules: [{name: nothing}]
+`, nil, map[string]string{envChildExit: "3"})
+		if r.code != 3 || r.verdict() != "FAIL" || r.report["command_exit_code"] != float64(3) || r.report["exit_code"] != float64(3) {
+			t.Fatalf("exit %d verdict %q report %v", r.code, r.verdict(), r.report)
+		}
+		if c := r.junitCase("snag", "command"); c == nil || c.Failure == nil {
+			t.Fatalf("command case %+v", c)
+		}
+	})
+}
+
+// TestRunExpectSnagFailures: problems with the expect block or the flags
+// are snag failures (125) and the command does not run.
+func TestRunExpectSnagFailures(t *testing.T) {
+	isolateHome(t)
+	checkGoroutines(t)
+	dir := t.TempDir()
+	write := func(name, doc string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	pgLatency := write("pg.yaml", `version: 1
+proxies:
+  - {name: db, protocol: pg, listen: 127.0.0.1:0, upstream: "127.0.0.1:1"}
+expect:
+  proxies: [{name: db, max_latency: [{quantile: 0.99, max_ms: 100}]}]
+`)
+	invalid := write("invalid.yaml", "version: 1\nexpect: {inconclusive: maybe}\n")
+	plain := write("plain.yaml", "version: 1\n")
+	marker := filepath.Join(dir, "ran.txt")
+	t.Setenv(envChild, "env")
+	t.Setenv(envChildOut, marker)
+	t.Setenv(envChildExit, "0")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-c", pgLatency}, "expect.proxies[0].max_latency"},
+		{[]string{"-c", invalid}, "expect.inconclusive"},
+		{[]string{"-c", plain, "--no-expect", "--fail-unfired"}, "--no-expect conflicts with --fail-unfired/--inconclusive"},
+		{[]string{"-c", plain, "--no-expect", "--inconclusive", "pass"}, "--no-expect conflicts"},
+		{[]string{"-c", plain, "--inconclusive", "maybe"}, "--inconclusive"},
+	} {
+		args := append([]string{"run"}, tc.args...)
+		args = append(args, "--", self, "-test.run=^$")
+		r := runCLI(t, args...)
+		if r.code != codeRunFailure || !strings.Contains(r.stderr, tc.want) {
+			t.Errorf("%v: exit %d, stderr %q, want 125 and %q", tc.args, r.code, r.stderr, tc.want)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("%v: the command ran", tc.args)
+		}
+	}
+	// --no-expect also skips the reference check.
+	if r := runCLI(t, "run", "-c", pgLatency, "--no-expect", "--", self, "-test.run=^$"); r.code != 0 {
+		t.Fatalf("--no-expect with an unusable check: exit %d %s", r.code, r.stderr)
+	}
+}
+
+func TestValidateExpectRefs(t *testing.T) {
+	isolateHome(t)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "c.yaml")
+	if err := os.WriteFile(p, []byte(`version: 1
+proxies:
+  - {name: raw, protocol: tcp, listen: 127.0.0.1:0, upstream: "127.0.0.1:1"}
+expect:
+  proxies: [{name: raw, min_requests: 1}, {name: later, max_latency: [{quantile: 0.5, max_ms: 1}]}]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := runCLI(t, "validate", "-c", p)
+	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc and pg proxies") {
+		t.Fatalf("exit %d stdout %q stderr %q", r.code, r.stdout, r.stderr)
 	}
 }

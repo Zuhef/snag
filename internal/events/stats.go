@@ -41,6 +41,9 @@ type Snapshot struct {
 	Since time.Time `json:"since"`
 	// Seq is the last assigned event sequence number.
 	Seq uint64 `json:"seq"`
+	// Resets is the number of times statistics were reset (ResetStats)
+	// since the bus was created.
+	Resets uint64 `json:"resets"`
 	// SinkDropped counts events the JSONL file sink lost because its
 	// queue was full. SinkErrors counts failed file writes.
 	SinkDropped uint64 `json:"sink_dropped"`
@@ -57,20 +60,23 @@ type Snapshot struct {
 // Requests = Passes + (Faults - ConnFaults). Faults counts every fault
 // event; ConnFaults is the subset with ReqID == 0 (connection-level L4
 // faults). FaultsByAction counts every applied action of every fault
-// event. Latency observes DurMS of requests.
+// event. Latency observes DurMS of requests. RequestsWithErrors counts the
+// requests whose terminal event has UpstreamError set; Errors counts error
+// events, of which one request can have several.
 type ProxyStats struct {
-	Requests       uint64            `json:"requests"`
-	Passes         uint64            `json:"passes"`
-	Faults         uint64            `json:"faults"`
-	ConnFaults     uint64            `json:"conn_faults"`
-	Errors         uint64            `json:"errors"`
-	ConnsOpened    uint64            `json:"conns_opened"`
-	ConnsClosed    uint64            `json:"conns_closed"`
-	ConnsActive    int64             `json:"conns_active"`
-	Bytes          uint64            `json:"bytes"`
-	FaultsByAction map[string]uint64 `json:"faults_by_action"`
-	Latency        Histogram         `json:"latency"`
-	Rates          Rates             `json:"rates"`
+	Requests           uint64            `json:"requests"`
+	Passes             uint64            `json:"passes"`
+	Faults             uint64            `json:"faults"`
+	ConnFaults         uint64            `json:"conn_faults"`
+	Errors             uint64            `json:"errors"`
+	RequestsWithErrors uint64            `json:"requests_with_errors"`
+	ConnsOpened        uint64            `json:"conns_opened"`
+	ConnsClosed        uint64            `json:"conns_closed"`
+	ConnsActive        int64             `json:"conns_active"`
+	Bytes              uint64            `json:"bytes"`
+	FaultsByAction     map[string]uint64 `json:"faults_by_action"`
+	Latency            Histogram         `json:"latency"`
+	Rates              Rates             `json:"rates"`
 }
 
 // Histogram is a cumulative latency histogram in milliseconds.
@@ -112,6 +118,7 @@ type statsState struct {
 
 type proxyAgg struct {
 	requests, passes, faults, connFaults, errors uint64
+	reqErrors                                    uint64 // requests with UpstreamError
 	opened, closed, bytes                        uint64
 	active                                       int64
 	byAction                                     map[string]uint64
@@ -189,6 +196,34 @@ func incr(m map[string]uint64, k string) {
 	m[boundedKey(m, k)]++
 }
 
+// foldKey is boundedKey for merging two bounded maps: OtherKey always
+// maps to itself and does not take the room of a named key, so the result
+// has at most MaxStatsKeys named keys plus OtherKey whatever the order in
+// which keys are merged.
+func foldKey[V any](m map[string]V, k string) string {
+	if k == OtherKey {
+		return k
+	}
+	if _, ok := m[k]; ok {
+		return k
+	}
+	n := len(m)
+	if _, ok := m[OtherKey]; ok {
+		n--
+	}
+	if n >= MaxStatsKeys {
+		return OtherKey
+	}
+	return k
+}
+
+// addAll adds every count of src to dst, bounded like fold.
+func addAll(dst, src map[string]uint64) {
+	for k, v := range src {
+		dst[foldKey(dst, k)] += v
+	}
+}
+
 func (st *statsState) proxy(name string) *proxyAgg {
 	k := boundedKey(st.proxies, name)
 	p := st.proxies[k]
@@ -258,6 +293,9 @@ func (st *statsState) observe(e *Event, now time.Time) {
 		}
 		p.passes++
 		p.request(e.DurMS)
+		if e.UpstreamError {
+			p.reqErrors++
+		}
 		p.win.slot(sec).req++
 	case KindFault:
 		p.faults++
@@ -270,6 +308,9 @@ func (st *statsState) observe(e *Event, now time.Time) {
 		s.fault++
 		if e.ReqID != 0 {
 			p.request(e.DurMS)
+			if e.UpstreamError {
+				p.reqErrors++
+			}
 			s.req++
 		} else {
 			p.connFaults++
@@ -311,16 +352,17 @@ func (st *statsState) snapshot(now time.Time) Snapshot {
 	sec := now.Unix()
 	for name, p := range st.proxies {
 		ps := ProxyStats{
-			Requests:       p.requests,
-			Passes:         p.passes,
-			Faults:         p.faults,
-			ConnFaults:     p.connFaults,
-			Errors:         p.errors,
-			ConnsOpened:    p.opened,
-			ConnsClosed:    p.closed,
-			ConnsActive:    p.active,
-			Bytes:          p.bytes,
-			FaultsByAction: make(map[string]uint64, len(p.byAction)),
+			Requests:           p.requests,
+			Passes:             p.passes,
+			Faults:             p.faults,
+			ConnFaults:         p.connFaults,
+			Errors:             p.errors,
+			RequestsWithErrors: p.reqErrors,
+			ConnsOpened:        p.opened,
+			ConnsClosed:        p.closed,
+			ConnsActive:        p.active,
+			Bytes:              p.bytes,
+			FaultsByAction:     make(map[string]uint64, len(p.byAction)),
 			Latency: Histogram{
 				BoundsMS: LatencyBoundsMS(),
 				Counts:   make([]uint64, numBuckets),
@@ -364,5 +406,52 @@ func (st *statsState) reset(now time.Time) {
 	*st = *newStatsState(now)
 	for name, n := range active {
 		st.proxy(name).active = n
+	}
+}
+
+// fold adds the statistics of src to st, keeping every map within
+// MaxStatsKeys (keys that do not fit go to OtherKey). Rate windows are not
+// carried over. The active-connection gauge is added only when withActive
+// is set: reset keeps it in the live state, so the aggregate of earlier
+// periods must not count it again.
+func (st *statsState) fold(src *statsState, withActive bool) {
+	for name, sp := range src.proxies {
+		k := foldKey(st.proxies, name)
+		p := st.proxies[k]
+		if p == nil {
+			p = &proxyAgg{byAction: make(map[string]uint64)}
+			st.proxies[k] = p
+		}
+		p.requests += sp.requests
+		p.passes += sp.passes
+		p.faults += sp.faults
+		p.connFaults += sp.connFaults
+		p.errors += sp.errors
+		p.reqErrors += sp.reqErrors
+		p.opened += sp.opened
+		p.closed += sp.closed
+		p.bytes += sp.bytes
+		if withActive {
+			p.active += sp.active
+		}
+		addAll(p.byAction, sp.byAction)
+		for i, c := range sp.hist {
+			p.hist[i] += c
+		}
+		p.histSum += sp.histSum
+		p.histCount += sp.histCount
+	}
+	for name, sr := range src.rules {
+		k := foldKey(st.rules, name)
+		r := st.rules[k]
+		if r == nil {
+			r = &ruleAgg{byAction: make(map[string]uint64)}
+			st.rules[k] = r
+		}
+		r.fired += sr.fired
+		addAll(r.byAction, sr.byAction)
+		if sr.last.After(r.last) {
+			r.last = sr.last
+		}
 	}
 }

@@ -102,7 +102,10 @@ so pooled connections see it too.
 **CI mode.** `snag run -c ci.yaml -- go test ./...` starts the proxies,
 runs your command with `SNAG_API` and `SNAG_TOKEN` set, writes a JSON
 and/or JUnit XML report of which rules fired, and exits with the
-command's status.
+command's status. An `expect` block in the config (or `--fail-unfired`)
+turns a green run that did not exercise the faults into a failure: rules
+that must have fired, minimum request counts, error and fault rates and
+latency bounds per proxy, checked over the whole run.
 
 **Deterministic decisions.** Each rule has its own random generator seeded
 from the global `seed` and the rule name. Per-request jitter and corruption
@@ -501,14 +504,54 @@ Exit status of `snag run`:
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
 | 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
-| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run), invalid config, a listen port in use, command not found, a report that could not be written |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, command not found, a report that could not be written |
+| 122 | the command exited 0, but at least one expectation FAILED |
+| 121 | the command exited 0, but the expectations were INCONCLUSIVE (too little traffic to decide) and the inconclusive policy (`expect.inconclusive` or `--inconclusive`) is `fail` (the default) |
+
+The rows are checked in the order 125, the command's status, 122, 121, so
+a failing command is never hidden by the expectations. A command that
+itself exits with 121, 122 or 125 cannot be told apart from snag by the
+status alone; the report's `command_exit_code` and `expectations` fields
+say which it was.
+
+A config can say what the run must have exercised:
+
+```yaml
+expect:
+  rules:
+    - {name: api-errors, min_fired: 1}              # at least one injected fault
+    - {name: db-deadlock, action: pg_error, min_fired: 1}
+  proxies:
+    - name: api
+      min_requests: 50
+      max_error_rate: 0.01                          # upstream failures, not injected faults
+      max_latency: [{quantile: 0.99, max_ms: 1000}]
+```
+
+The checks read statistics of the whole run (a `snag reset` by the command
+does not clear them) and are evaluated after the command exits. A failure
+prints one line per check on stderr:
+
+```
+snag: expectations FAILED (1 of 5 checks)
+  FAIL rule:api-errors:fired: fired >= 1, observed 0; rule never fired
+```
+
+`--fail-unfired` adds a check for every rule that was enabled at some time
+during the run, `--no-expect` skips the block. See
+[CONFIG.md](docs/CONFIG.md#expect) for every check and
+[CLI.md](docs/CLI.md#expectations) for the rules of evaluation.
 
 The JSON report has the snag version, seed, start and finish times, the
-command, its exit code, per-proxy statistics (requests, passes, faults,
+command, `snag run`'s own exit status (`exit_code`) and the command's
+(`command_exit_code`), per-proxy statistics (requests, passes, faults,
 errors, connections, latency histogram, faults by action) and, for every
-rule, how often it fired by action. The JUnit report is one `testsuite`
-named `snag` with a `command` test case (failed when the command exited
-non-zero) and one test case per rule (skipped when the rule never fired).
+rule, how often it fired by action. Its `lifetime` field counts rule fires
+over the whole run, also across resets, and `expectations` holds the
+verdict and every check. The JUnit report is one `testsuite` named `snag`
+with a `command` test case (failed when the command exited non-zero), one
+test case per rule (skipped when the rule never fired, failed when an
+expectation required it to fire) and one test case per other expectation.
 To replay a failing run, pass the reported seed with `--seed`.
 
 [examples/ci.yaml](examples/ci.yaml) is a starting point. A GitHub Actions

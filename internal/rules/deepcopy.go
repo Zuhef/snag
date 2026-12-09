@@ -24,6 +24,7 @@ func (c *Config) DeepCopy() *Config {
 			out.Rules[i] = c.Rules[i].DeepCopy()
 		}
 	}
+	out.Expect = c.Expect.DeepCopy()
 	return &out
 }
 

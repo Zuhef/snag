@@ -27,7 +27,7 @@ func TestReportJUnitEscaping(t *testing.T) {
 	rep := buildReport(reportInput{
 		seed: 5, started: start, finished: start.Add(1500 * time.Millisecond),
 		command:  []string{"sh", "-c", "echo \"<&>\x01\" ']]>' $HOME"},
-		exitCode: 2, snapshot: snap, config: cfg,
+		exitCode: 2, commandExit: intp(2), snapshot: snap, lifetime: snap, enabled: []string{"a", "b"}, config: cfg,
 	})
 	if rep.DurationMS != 1500 || rep.EventsDropped != 4 || rep.Seed != 5 || rep.ExitCode != 2 {
 		t.Fatalf("report %+v", rep)

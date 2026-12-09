@@ -58,6 +58,12 @@ type Event struct {
 	// AppliedOmitted is the number of entries Publish removed from the
 	// end of Applied (see MaxApplied). Statistics still count them.
 	AppliedOmitted int `json:"applied_omitted,omitempty"`
+	// UpstreamError is set on the terminal (pass or fault) event of an
+	// HTTP request or gRPC call when snag could not complete the exchange
+	// with the upstream: dial or TLS failure, connection reset or timeout,
+	// a failed read of the upstream body or a malformed upstream response.
+	// It is never set for snag's own decisions (faults and other notes).
+	UpstreamError bool `json:"upstream_error,omitempty"`
 }
 
 // MaxApplied bounds Event.Applied. A request can apply up to 1024 rules

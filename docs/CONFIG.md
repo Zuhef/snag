@@ -37,6 +37,7 @@ snag: bad.yaml: 5 problem(s)
 - [scope](#scope)
 - [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions)
 - [Presets](#presets)
+- [expect](#expect) (checks of `snag run`)
 - [Limits](#limits)
 
 ## Decoding rules
@@ -83,6 +84,7 @@ api: { listen: 127.0.0.1:8475 }
 log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, file: "" }
 proxies: []     # see proxies below
 rules: []       # see rules below
+expect: {}      # optional; see expect below (only snag run evaluates it)
 ```
 
 | Field | Type | Default | Notes |
@@ -93,6 +95,7 @@ rules: []       # see rules below
 | `log` | object | | See [log](#log). |
 | `proxies` | list | `[]` | At most 256. |
 | `rules` | list | `[]` | At most 1024. Evaluated in list order. |
+| `expect` | object | absent | What `snag run` checks when its command exits. See [expect](#expect). |
 
 How the seed is used: every rule has its own random generator seeded with
 `fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
@@ -588,6 +591,112 @@ sent at a statement boundary with severity FATAL and close the connection:
 | `idle_in_transaction_session_timeout` | 25P03 | session | FATAL |
 | `connection_failure` | 08006 | session | FATAL |
 
+## expect
+
+The `expect` block says what a CI run must have seen. Only `snag run`
+evaluates it, after its command exits (see [CLI.md](CLI.md#expectations)
+for the verdict, the exit status and the report). Everywhere else it is
+inert: `snag up` logs `expect block is only evaluated by snag run` once at
+start, the engine ignores it, and `GET`/`PUT /v1/config`, `snag export`
+and `snag import` keep it unchanged.
+
+```yaml
+expect:
+  fail_unfired: false          # every rule enabled at any time during the run must fire >= 1
+  inconclusive: fail           # fail | pass: policy for an INCONCLUSIVE verdict
+  min_samples: 20              # default floor of the proxy rate and latency checks
+  rules:
+    - name: pg-deadlock        # need not exist when the run starts
+      action: pg_error         # optional: count only applications of this action
+      min_fired: 1             # optional (without min_fired and max_fired: min_fired 1)
+      max_fired: 1000          # optional, >= min_fired
+  proxies:
+    - name: api
+      min_requests: 1          # not subject to min_samples
+      min_samples: 50          # overrides the block's min_samples for this proxy
+      max_error_rate: 0.01     # http and grpc
+      min_fault_rate: 0.02     # http, grpc and pg
+      max_fault_rate: 0.10     # http, grpc and pg; >= min_fault_rate
+      max_latency:             # http and grpc
+        - {quantile: 0.99, max_ms: 1000}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `fail_unfired` | bool | `false` | Every rule that was enabled at any time during the run must fire at least once (one `unfired:<name>` check per rule). `snag run --fail-unfired` sets it. |
+| `inconclusive` | string | `fail` | `fail`: an INCONCLUSIVE verdict makes `snag run` exit 121. `pass`: it exits 0. `snag run --inconclusive` overrides it. |
+| `min_samples` | int | `20` | `1..1,000,000,000`. Fewer requests than this make an error rate, fault rate or latency check INCONCLUSIVE instead of PASS or FAIL. 20 is a heuristic floor: fewer requests cannot tell a 1% threshold from noise. |
+| `rules[].name` | string | required | A rule name. It need not exist when the run starts: the command may add it. |
+| `rules[].action` | string | | An action name (`abort`, `pg_error`, ...): count only that action's applications. Not `profile`: a profile applies as `latency` and `bandwidth` actions, and those are what is counted. |
+| `rules[].min_fired`, `max_fired` | int | | `0..2^53`, inclusive bounds. Without both: `min_fired: 1`. |
+| `proxies[].name` | string | required | A proxy name; it need not exist when the run starts. |
+| `proxies[].min_requests` | int | | `0..2^53`. The proxy must see at least this many requests. Never subject to `min_samples`. |
+| `proxies[].min_samples` | int | | `1..1,000,000,000`, overrides `min_samples`. |
+| `proxies[].max_error_rate` | float | | `0..1`. Share of requests that failed because of the upstream (see below). |
+| `proxies[].min_fault_rate`, `max_fault_rate` | float | | `0..1`, `max_fault_rate >= min_fault_rate`. Share of requests that got a fault. |
+| `proxies[].max_latency` | list | | At most 4 entries `{quantile, max_ms}`: `quantile` `0.5..0.999` with at most 3 decimals, `max_ms` one of `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000`. Quantiles are unique per proxy. |
+
+Optional numbers keep an explicit `0` (`min_fired: 0` round-trips); no
+defaults are stored in the config. `rules` entries are unique by
+`(name, action)` (at most 256), `proxies` entries by name (at most 64).
+
+The expect block is read when `snag run` starts. A command that replaces
+the running config (`PUT /v1/config` without `expect`, say) does not
+change what the run is checked against.
+
+### What each check measures
+
+Every check reads statistics of the whole run, which a statistics reset
+during the run does not clear.
+
+| Check (`kind`) | Observed | PASS / FAIL | INCONCLUSIVE when |
+|---|---|---|---|
+| `rule_fired` (`rules[]`) | how often the rule fired, or applied `action` | inside / outside the bounds | rule statistics overflowed (more than 4096 rule names fired) and the rule has no entry of its own |
+| `unfired` (`fail_unfired`) | how often each ever-enabled rule fired | `>= 1` / `0` | same overflow; or more than 4096 rules were enabled during the run (one `unfired:_overflow` check) |
+| `min_requests` | requests | `>=` / `<` | the proxy is `tcp`; proxy statistics overflowed |
+| `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg` or `tcp`; proxy statistics overflowed |
+| `fault_rate` (`min_fault_rate`, `max_fault_rate`) | requests that got a fault / requests | inside / outside | requests `< min_samples`; the proxy is `tcp`; proxy statistics overflowed |
+| `latency` (`max_latency`) | latency histogram (below) | see below | observations `< min_samples`; the proxy is `pg` or `tcp`; the protocol is unknown (the proxy is in neither the start nor the final config); proxy statistics overflowed |
+
+"Proxy statistics overflowed" means more than 4096 proxy names had
+traffic during the run, so the proxy's traffic was counted under `_other`
+and it has no entry of its own.
+
+A request is an HTTP request, a gRPC call or a Postgres statement. A
+request has an upstream error when snag could not complete the exchange
+with the upstream: dial or TLS failure, connection reset or timeout, a
+failed read of the upstream body, a malformed upstream response (the
+cases that answer 502 or UNAVAILABLE, or cut the response, because of the
+upstream). Faults snag injects never count as upstream errors, so an
+`abort: {status: 502}` rule does not raise the error rate. Nor does a
+request whose own body the client sent malformed or short (snag answers
+it 400, or INTERNAL for gRPC). Error events in the log are not a rate:
+one request can have several.
+
+Latency checks use the latency histogram, whose buckets end at
+`1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000` ms and +Inf.
+With `need = ceil(quantile × count)`, the check passes when at least
+`need` requests took at most `max_ms`; `observed` is the smallest bucket
+bound that holds `need` requests (`null` when only +Inf does). A run whose
+true quantile is above `max_ms` therefore never passes. HTTP and gRPC
+durations are end to end as seen by snag, injected delays included.
+
+Which proxies support which checks: `pg` durations are only the injected
+delay and `tcp` proxies have no requests. So `max_latency` and
+`max_error_rate` need an `http` or `grpc` proxy, and `min_requests` and
+the fault rates need `http`, `grpc` or `pg`. For proxies of the file,
+`snag run` (exit 125) and `snag validate` (exit 1) report such a check as
+an error, for example `expect.proxies[0].max_latency: only http and grpc
+proxies have this check (proxy "db" is pg)`. Proxies the command adds
+are only known at the end; there such a check is INCONCLUSIVE (`not
+measured for tcp proxies`), never FAIL.
+
+A rule counts as fired whenever any of its actions took effect, also when
+only a `set_headers` or `remove_headers` action applied. For example, a
+rule with `json_mutate` and `set_headers` fires on a response that is not
+JSON through its `set_headers` alone. Use `action:` to require a
+particular action: `{name: mutate-orders, action: json_mutate, min_fired: 1}`.
+
 ## Limits
 
 | Limit | Value |
@@ -608,6 +717,10 @@ sent at a statement boundary with severity FATAL and close the connection:
 | `expires_at` | when written by a change: at most 168h ahead; years 2000..9999 |
 | Timed panic mode (`snag panic on --ttl`) | 10ms..24h |
 | `retry_after_s` | 0..86,400 |
+| `expect.rules` | 256 entries |
+| `expect.proxies` | 64 entries, 4 `max_latency` entries each |
+| `expect` counts (`min_fired`, `max_fired`, `min_requests`) | 0..2^53 |
+| `expect` `min_samples` | 1..1,000,000,000 |
 | Header values in actions | 8192 bytes |
 | Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
 | `match.headers` | 64 entries per rule |

@@ -445,6 +445,7 @@ same event object:
 | `sqlstate` | SQLSTATE of an injected Postgres error. |
 | `dur_ms` | Duration as seen by snag (request end to end, connection lifetime; for Postgres statements only the injected delay). |
 | `bytes` | Response body bytes (HTTP), response message bytes (gRPC), bytes relayed in both directions (`conn_close`). |
+| `upstream_error` | `true` on the terminal event of an HTTP request or gRPC call whose upstream could not be reached, failed in the middle of the response or answered with a malformed response (absent otherwise). It can be set on `pass` and `fault` events alike. An `abort` action, a refused `host` override, a body over the mutation cap and a request body the client sent malformed or short do not set it. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
 A `config` event records every change of the configuration or panic mode.
@@ -511,10 +512,13 @@ github.com/zuhef/snag/pkg/client Client.Events`).
 
 ## Statistics and metrics
 
-`GET /v1/stats` returns `{time, since, seq, sink_dropped, sink_errors,
-proxies, rules}`. `since` is the start or the last reset. Per proxy:
-`requests`, `passes`, `faults`, `conn_faults` (connection-level faults),
-`errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`,
+`GET /v1/stats` returns `{time, since, seq, resets, sink_dropped,
+sink_errors, proxies, rules}`. `since` is the start or the last reset;
+`resets` counts the resets since the start. `snag run` keeps whole-run
+totals across resets for its report and its expectations. Per proxy: `requests`,
+`passes`, `faults`, `conn_faults` (connection-level faults), `errors`,
+`requests_with_errors` (terminal request events marked `upstream_error`,
+always present), `conns_opened`, `conns_closed`, `conns_active`, `bytes`,
 `faults_by_action`, `latency` (`bounds_ms` 1, 5, 10, 25, 50, 100, 250, 500,
 1000, 2500, 5000, 10000; cumulative `counts` with a final +Inf entry;
 `sum_ms`; `count`) and `rates` (`requests`, `faults`, `errors` per second:
@@ -522,7 +526,8 @@ counts of the last 60 seconds divided by 60). Per rule: `fired`,
 `by_action` and `last_fired`. Each map holds at most 4096 keys; later keys
 are counted under `_other`.
 
-`GET /metrics` serves the same data in Prometheus text format 0.0.4, with
+`GET /metrics` serves the same data (without `resets` and
+`requests_with_errors`) in Prometheus text format 0.0.4, with
 names prefixed `snag_`: `snag_events_total`, `snag_sink_dropped_total`,
 `snag_sink_errors_total`, `snag_requests_total`, `snag_passes_total`,
 `snag_faults_total`, `snag_conn_faults_total`, `snag_errors_total`,

@@ -154,6 +154,7 @@ func (c *Config) Validate() error {
 	}
 	validateStatements(c.Rules, &errs)
 	validateGlobs(c.Rules, &errs)
+	validateExpect(c.Expect, &errs)
 	if len(errs) == 0 {
 		return nil
 	}

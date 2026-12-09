@@ -38,6 +38,19 @@ type (
 	Window = rules.Window
 	// Duration is a time.Duration that encodes as a string such as "30s".
 	Duration = rules.Duration
+	// Expect is the config's expect block: what "snag run" checks when
+	// its command exits (rule fire counts, proxy request, error and fault
+	// rates, latency quantiles). The server stores and returns it without
+	// evaluating it.
+	Expect = rules.Expect
+	// RuleExpect bounds how often a rule (or one of its actions) fired
+	// during a snag run.
+	RuleExpect = rules.RuleExpect
+	// ProxyExpect bounds the traffic of a proxy during a snag run.
+	ProxyExpect = rules.ProxyExpect
+	// LatencyExpect bounds a latency quantile of a proxy (MaxMS is one of
+	// the latency histogram bounds).
+	LatencyExpect = rules.LatencyExpect
 	// Timestamp is a point in time that encodes as an RFC 3339 UTC string
 	// with millisecond precision, such as "2026-12-09T17:30:00.000Z". It
 	// is the type of Rule.ExpiresAt; Time returns its time.Time.

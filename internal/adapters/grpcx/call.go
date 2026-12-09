@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zuhef/snag/internal/events"
@@ -53,6 +54,13 @@ type call struct {
 	bytes     int64
 	rng       *rand.Rand
 	upstreamE string // error detail already emitted
+	// upstreamErr: the exchange with the upstream failed (dial, TLS, or
+	// the stream broke); see upstreamFailed.
+	upstreamErr bool
+	// clientBodyErr: reading the client's request stream failed (for
+	// example its DATA fell short of a declared content-length). The
+	// transport reads the body on its own goroutine, hence the atomic.
+	clientBodyErr atomic.Bool
 }
 
 // random returns the call's PRNG, seeded on first use from
@@ -222,9 +230,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forward relays the RPC to the upstream and streams the response back.
 func (h *handler) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, c *call, out http.Header, host string, respEdits []headerEdit) {
 	u := &url.URL{Scheme: h.scheme, Host: h.host, Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery}
-	body := r.Body
-	if body == nil || r.ContentLength == 0 {
-		body = http.NoBody
+	var body io.ReadCloser = http.NoBody
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		body = &clientBody{ReadCloser: r.Body, failed: &c.clientBodyErr}
 	}
 	outReq := (&http.Request{
 		Method:        r.Method,
@@ -247,8 +255,15 @@ func (h *handler) forward(ctx context.Context, w http.ResponseWriter, r *http.Re
 			c.status = c.goneStatus()
 			return
 		}
+		if c.clientBodyErr.Load() {
+			// The transport gave up because the client's request
+			// stream broke: the client is the cause.
+			writeTrailersOnly(w, respEdits, codeInternal, clientStreamFailed)
+			c.status = codeInternal
+			return
+		}
 		class := upstreamClass(err)
-		h.emitError(c, "upstream: "+class)
+		h.upstreamFailed(c, class)
 		writeTrailersOnly(w, respEdits, codeUnavailable, "snag: upstream unavailable: "+class)
 		c.status = codeUnavailable
 		return
@@ -298,11 +313,17 @@ func (h *handler) forward(ctx context.Context, w http.ResponseWriter, r *http.Re
 				c.status = c.goneStatus()
 				return
 			}
+			if c.clientBodyErr.Load() {
+				hdr.Set(http.TrailerPrefix+"Grpc-Status", strconv.Itoa(codeInternal))
+				hdr.Set(http.TrailerPrefix+"Grpc-Message", encodeMessage(clientStreamFailed))
+				c.status = codeInternal
+				return
+			}
 			// The upstream stream broke after the headers: end the
 			// client's stream with UNAVAILABLE, as a client talking to
 			// the upstream directly would see.
 			class := upstreamClass(rerr)
-			h.emitError(c, "upstream: "+class)
+			h.upstreamFailed(c, class)
 			hdr.Set(http.TrailerPrefix+"Grpc-Status", strconv.Itoa(codeUnavailable))
 			hdr.Set(http.TrailerPrefix+"Grpc-Message", encodeMessage("snag: upstream stream failed: "+class))
 			c.status = codeUnavailable
@@ -446,6 +467,13 @@ func fmtDur(d time.Duration) string {
 	return fmt.Sprintf("%gms", float64(d.Round(time.Microsecond))/float64(time.Millisecond))
 }
 
+// upstreamFailed records that the exchange with the upstream failed and
+// emits the error event describing the failure class.
+func (h *handler) upstreamFailed(c *call, class string) {
+	c.upstreamErr = true
+	h.emitError(c, "upstream: "+class)
+}
+
 // emitError publishes an error event for the call.
 func (h *handler) emitError(c *call, detail string) {
 	c.upstreamE = detail
@@ -470,6 +498,8 @@ func (h *handler) emitTerminal(c *call) {
 		Status: c.status,
 		DurMS:  float64(time.Since(c.start)) / float64(time.Millisecond),
 		Bytes:  c.bytes,
+
+		UpstreamError: c.upstreamErr,
 	}
 	var notes []string
 	for _, s := range c.steps {
@@ -483,6 +513,9 @@ func (h *handler) emitTerminal(c *call) {
 	if c.upstreamE != "" {
 		notes = append(notes, c.upstreamE)
 	}
+	if c.clientBodyErr.Load() && !c.upstreamErr {
+		notes = append(notes, "client request stream failed")
+	}
 	if len(ev.Applied) > 0 {
 		ev.Kind = events.KindFault
 		ev.Rule = ev.Applied[0].Rule
@@ -490,4 +523,33 @@ func (h *handler) emitTerminal(c *call) {
 	}
 	ev.Detail = events.TruncateDetail(strings.Join(notes, "; "))
 	h.env.Emit(ev)
+}
+
+// clientStreamFailed is the grpc-message of a call whose request stream
+// could not be read from the client.
+const clientStreamFailed = "snag: client request stream failed"
+
+// clientBody is the client's request stream as the transport reads it.
+// It records a read error other than io.EOF: the client broke its own
+// stream.
+type clientBody struct {
+	io.ReadCloser
+	failed *atomic.Bool
+	closed atomic.Bool
+}
+
+func (b *clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	// After Close (the transport giving up on the body because of some
+	// other failure, such as the upstream going away) a read error is
+	// not the client's.
+	if err != nil && err != io.EOF && !b.closed.Load() {
+		b.failed.Store(true)
+	}
+	return n, err
+}
+
+func (b *clientBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }

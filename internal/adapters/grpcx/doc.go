@@ -127,6 +127,11 @@
 // class of failure; a failure after the headers ends the client's stream
 // with grpc-status UNAVAILABLE in its trailers. The error Detail names
 // only the class of failure, never the error text or metadata values.
+// A forward that fails because the client's request stream could not be
+// read (for example DATA short of a declared content-length) is not an
+// upstream failure: it ends with INTERNAL (13), emits no error event, and
+// the terminal event notes "client request stream failed" without
+// upstream_error.
 //
 // # Shutdown
 //

@@ -146,6 +146,12 @@
 // can quote the URL or bytes of the upstream response. Header values,
 // query strings and bodies are never put into Detail.
 //
+// A forward that fails because the client's request body could not be
+// read (a malformed chunk, a body short of its Content-Length while the
+// connection stays open) is not an upstream failure: it answers 400 with
+// Connection: close, emits no error event, and the terminal event notes
+// "client body error" without upstream_error.
+//
 // # Shutdown
 //
 // Shutdown stops accepting connections, lets in-flight requests (and

@@ -75,6 +75,11 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	if cmd.Flags().Changed("seed") {
 		cfg.Seed = o.seed
 	}
+	if cfg.Expect != nil {
+		// Kept in the config (GET and PUT /v1/config round-trip it),
+		// never evaluated here.
+		logger.Info("expect block is only evaluated by snag run")
+	}
 	// --api replaces api.listen in the running config too, so that the
 	// config (and "snag export") reports the address actually requested.
 	if o.api != "" {

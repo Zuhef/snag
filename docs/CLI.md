@@ -70,8 +70,14 @@ so client commands work there without flags.
 | 0 | Success. |
 | 1 | The command failed: an API error, an invalid config, `snag validate` found problems, the API could not be reached. |
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, no command to run, invalid config, a port in use, command not found, a report that could not be written). |
+| 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
+| 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a port in use, command not found, a report that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
+
+`snag run` emits 121 and 122 only when the command itself exited 0, so they
+never hide a failing command. A command can exit 121 or 122 on its own; the
+report's `command_exit_code` and `expectations.verdict` tell the cases apart.
 
 Errors are printed to stderr as `snag: message`. Validation errors list
 one `field: message` line per problem:
@@ -164,6 +170,9 @@ not served.
 | `--report FILE` | Write a JSON report to FILE. |
 | `--junit FILE` | Write a JUnit XML report to FILE. |
 | `--seed N` | Global seed (overrides the config; `0` = random). |
+| `--fail-unfired` | Require every rule that was enabled at any time during the run to fire at least once (sets `expect.fail_unfired: true`, creating the block when the config has none). |
+| `--inconclusive fail\|pass` | Policy for an INCONCLUSIVE verdict (overrides `expect.inconclusive`): `fail` exits 121, `pass` exits 0. Another value is a snag failure (125). |
+| `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
 A new report file is created with mode 0644 minus the umask; replacing an
 existing file of yours keeps that file's permissions. A report path that is
@@ -172,18 +181,60 @@ not a regular file is written in place under the same rules as
 has not finished writing the reports 2 seconds later (a FIFO nobody reads,
 say), snag exits with 128+N.
 
-Exit status: the command's own status (128+N when it was killed by signal
-N), or 125 when snag itself failed, including an unknown flag or a missing
-command.
+### Expectations
+
+When the config has an [`expect` block](CONFIG.md#expect) (or
+`--fail-unfired` is given), snag evaluates it after the command exits.
+The block is taken from the config file when the run starts: the command
+can replace the running config (`PUT /v1/config`, `snag import`) but not
+what it is checked against. Before the command starts, checks that a
+proxy of the config cannot measure (a latency or error rate check on a
+`pg` or `tcp` proxy, request counts on a `tcp` proxy) are a snag failure
+(125).
+
+The checks read statistics of the whole run, which a statistics reset by
+the command (`snag reset`, `POST /v1/reset`) does not clear, and the set
+of rules that were enabled at any time during the run (also rules the
+command added, rules deleted before the end and rules removed by their
+`ttl`). Each check is PASS, FAIL or INCONCLUSIVE (too little traffic to
+decide); the run's verdict is FAIL if any check failed, else INCONCLUSIVE
+if any check was inconclusive, else PASS.
+
+After the command exits, a FAIL or INCONCLUSIVE verdict is printed on
+stderr with one line per check that did not pass; PASS prints nothing:
+
+```
+snag: expectations FAILED (1 of 3 checks)
+  FAIL rule:pg-deadlock:pg_error:fired: fired >= 1, observed 0; rule never applied pg_error
+  INCONCLUSIVE proxy:api:max_error_rate: error rate <= 0.01, observed 0; only 12 requests; at least 20 needed (min_samples)
+```
+
+Exit status, first match wins:
+
+1. snag itself failed (start errors, invalid `expect` block, a check a
+   proxy cannot measure, conflicting flags, a report that could not be
+   written): **125**.
+2. The command exited non-zero: **the command's status** (128+N when it
+   was killed by signal N).
+3. At least one check FAILED: **122**.
+4. The verdict is INCONCLUSIVE: **121** under the `fail` policy (the
+   default), **0** under `pass`.
+5. Otherwise **0**.
 
 ```
 $ snag run -c ci.yaml --report snag-report.json --junit snag-junit.xml -- go test ./...
 $ snag run -c ci.yaml -- sh -c 'exit 3'; echo $?
 3
+$ snag run -c ci.yaml --fail-unfired -- go test ./...; echo $?
+snag: expectations FAILED (1 of 4 checks)
+  FAIL unfired:api-slow: fired >= 1, observed 0; rule was enabled but never fired
+122
 $ snag run -c ci.yaml -- no-such-command; echo $?
 snag: command not found: no-such-command: exec: "no-such-command": executable file not found in $PATH
 125
 ```
+
+### Reports
 
 The JSON report (`--report`):
 
@@ -191,16 +242,58 @@ The JSON report (`--report`):
 |---|---|
 | `snag_version`, `seed` | Version that ran and the global seed (replay with `--seed`). |
 | `started_at`, `finished_at`, `duration_ms` | snag start to command exit. |
-| `command`, `exit_code` | The command line and `snag run`'s exit status. |
-| `proxies` | Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`. |
-| `rules` | Every rule of the final config in order, then rules that fired but were removed before the end: `name`, `proxy`, `fired`, `by_action`. |
+| `command`, `exit_code` | The command line and `snag run`'s own exit status (which can be 121 or 122, see above). |
+| `command_exit_code` | The command's own exit status (128+N when it was killed by signal N). Omitted when the command never ran. |
+| `proxies` | Since the last statistics reset. Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `requests_with_errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`. |
+| `rules` | Since the last statistics reset. Every rule of the final config in order, then rules that fired but were removed before the end: `name`, `proxy`, `fired`, `by_action`. |
 | `events_dropped` | Events the `log.file` writer lost (statistics are unaffected). |
+| `lifetime` | The whole run, never reset: `resets` (statistics resets during the run) and `rules`, keyed by name: every rule enabled at any time during the run (with zero counts when it never fired) and every rule that fired, each with `fired`, `by_action` and `last_fired` (omitted when it never fired). |
+| `expectations` | Omitted when there was nothing to check. `verdict` (`PASS`, `FAIL` or `INCONCLUSIVE`), `inconclusive` (the policy, `fail` or `pass`) and `checks`. |
+
+A command that runs `snag reset` clears what `proxies` and `rules` show;
+`lifetime` and the expectation checks are unaffected.
+
+Each entry of `expectations.checks`:
+
+| Field | Meaning |
+|---|---|
+| `id` | `rule:<name>:fired` or `rule:<name>:<action>:fired`; `unfired:<name>`; `proxy:<name>:min_requests`, `max_error_rate`, `min_fault_rate`, `max_fault_rate`, or `max_latency:p<percent>` (`p99`, `p99.9`, `p50`). |
+| `kind` | `rule_fired`, `unfired`, `min_requests`, `error_rate`, `fault_rate` or `latency`. |
+| `target`, `action` | The rule or proxy name; the action of a `rule_fired` check that counts one action. |
+| `verdict` | `PASS`, `FAIL` or `INCONCLUSIVE`. |
+| `observed` | What was measured (a count, a rate or a latency bucket bound in ms); `null` when unknown or above the largest latency bucket. |
+| `limit` | The bound checked against (for a `rule_fired` check with both bounds: the one that was violated, else `min_fired`). |
+| `threshold`, `detail` | Human text: the condition (`fired >= 1`, `p99 <= 1000ms`) and why it did not pass. |
+
+```json
+"expectations": {
+  "verdict": "FAIL",
+  "inconclusive": "fail",
+  "checks": [
+    {"id": "rule:pg-deadlock:pg_error:fired", "kind": "rule_fired", "target": "pg-deadlock",
+     "action": "pg_error", "verdict": "FAIL", "observed": 0, "limit": 1,
+     "threshold": "fired >= 1", "detail": "rule never applied pg_error"},
+    {"id": "proxy:api:max_latency:p99", "kind": "latency", "target": "api", "verdict": "PASS",
+     "observed": 250, "limit": 1000, "threshold": "p99 <= 1000ms", "detail": ""}
+  ]
+}
+```
 
 The JUnit report (`--junit`) is one `testsuite` named `snag` with the
-properties `snag_version` and `seed`, a test case `command` (class `snag`,
-failed with the exit status when the command exited non-zero) and one test
-case per rule (class `snag.rules`, skipped with "rule never fired" when it
-did not fire, otherwise its system-out lists the count by action).
+properties `snag_version`, `seed` and, when there are checks,
+`expectations` (the verdict). Its test cases:
+
+- `command` (class `snag`): failed when the command exited non-zero or
+  never ran (keyed on `command_exit_code`, not on `snag run`'s own status).
+- One per rule of `lifetime.rules` (class `snag.rules`), so rules that
+  expired or were deleted during the run appear: a rule that fired passes
+  and its system-out lists the count by action; one that never fired is
+  skipped with "rule never fired", or failed with type `unfired` under
+  `fail_unfired`.
+- One per other check (class `snag.expect`, named by the check `id`): a
+  FAIL is a failure of type `expectation`; an INCONCLUSIVE check is a
+  failure of type `inconclusive` under the `fail` policy and skipped with
+  "inconclusive: ..." under `pass`.
 
 ## snag validate
 
@@ -209,7 +302,10 @@ snag validate [-c snag.yaml]
 ```
 
 Check a config file offline. Every problem is printed as `field: message`
-on stdout and the command exits 1 when there is at least one.
+on stdout and the command exits 1 when there is at least one. This
+includes the checks `snag run` makes before it starts the command: an
+`expect` check that a proxy of the file cannot measure (proxies that are
+not in the file are not checked, because the command may add them).
 
 Deadlines depend on when the file is used, so they only get warnings on
 stderr and the exit status stays 0. A rule whose `expires_at` (without a

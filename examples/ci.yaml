@@ -8,6 +8,9 @@
 #
 # The fixed seed makes the percent triggers reproducible: the same requests
 # in the same order get the same faults on every run.
+#
+# The expect block makes a green run fail (exit 122) when the faults were
+# not exercised, for example because the tests bypassed the proxies.
 version: 1
 seed: 1234
 
@@ -58,3 +61,21 @@ rules:
     proxy: db
     actions:
       - latency: { ms: 5, jitter_ms: 2 }
+
+# Checked after the command exits, over the whole run (also across a
+# `snag reset` by the tests). Add --fail-unfired to require that every
+# enabled rule fired at least once.
+expect:
+  min_samples: 20
+  rules:
+    - { name: api-503, min_fired: 1 }
+    - { name: db-serialization, action: pg_error, min_fired: 1 }
+  proxies:
+    - name: api
+      min_requests: 50
+      max_error_rate: 0.01      # upstream failures; injected 503s do not count
+      max_fault_rate: 0.5
+      max_latency:
+        - { quantile: 0.5, max_ms: 500 }
+    - name: db
+      min_requests: 10          # pg proxies count statements; no latency or error rate checks

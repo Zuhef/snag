@@ -143,6 +143,13 @@ type Bus struct {
 	stats  *statsState
 	sink   *fileSink // nil when no file
 
+	// created is when the bus was made; carried aggregates the statistics
+	// of every period before the last ResetStats, and resets counts the
+	// ResetStats calls. Together with stats they give Lifetime.
+	created time.Time
+	carried *statsState
+	resets  uint64
+
 	// Captured-body accounting for the ring: ringBody is the body bytes it
 	// holds; every ring event with Seq < bodyCursor has no body left.
 	ringBody    int64
@@ -176,7 +183,9 @@ func NewBus(opts Options) (*Bus, error) {
 		b.ringCap = DefaultRingSize
 	}
 	b.ring = make([]Event, b.ringCap)
-	b.stats = newStatsState(b.now())
+	b.created = b.now()
+	b.stats = newStatsState(b.created)
+	b.carried = newStatsState(b.created)
 	if opts.File != "" {
 		s, err := openFileSink(opts.File, sinkQueueSize)
 		if err != nil {
@@ -504,6 +513,33 @@ func (b *Bus) Stats() Snapshot {
 	defer b.mu.Unlock()
 	s := b.stats.snapshot(b.now())
 	s.Seq = b.seq
+	s.Resets = b.resets
+	if b.sink != nil {
+		s.SinkDropped = b.sink.dropped.Load()
+		s.SinkErrors = b.sink.errors.Load()
+	}
+	return s
+}
+
+// Lifetime returns statistics since the bus was created, which ResetStats
+// never clears: the counters, histograms and per-rule records of every
+// period, merged (each map stays within MaxStatsKeys, the excess under
+// OtherKey). Since is the creation time, Rates are zero (a window average
+// means nothing over a whole lifetime), ConnsActive is the current gauge
+// and Resets counts the resets. It costs O(keys).
+func (b *Bus) Lifetime() Snapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	all := newStatsState(b.created)
+	all.fold(b.carried, false)
+	all.fold(b.stats, true)
+	s := all.snapshot(b.now())
+	for name, p := range s.Proxies {
+		p.Rates = Rates{}
+		s.Proxies[name] = p
+	}
+	s.Seq = b.seq
+	s.Resets = b.resets
 	if b.sink != nil {
 		s.SinkDropped = b.sink.dropped.Load()
 		s.SinkErrors = b.sink.errors.Load()
@@ -514,11 +550,13 @@ func (b *Bus) Stats() Snapshot {
 // ResetStats clears every counter, histogram, rate window and per-rule
 // record. The active-connection gauge of each proxy is kept, because those
 // connections are still open. Seq, the ring buffer and the sink counters
-// are not affected.
+// are not affected. The cleared statistics are kept for Lifetime.
 func (b *Bus) ResetStats() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.carried.fold(b.stats, false)
 	b.stats.reset(b.now())
+	b.resets++
 }
 
 // Close stops the bus: later Publish calls are no-ops, every subscriber

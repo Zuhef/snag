@@ -31,6 +31,11 @@ func FuzzLoad(f *testing.F) {
 		"rules: [{name: r, proxy: '*', ttl: '1s', expires_at: \"2026-12-09T17:30:00Z\", actions: [refuse]}]",
 		"rules: [{name: r, proxy: '*', expires_at: !!timestamp 2026-12-09, actions: [refuse]}]",
 		`{"rules": [{"name": "r", "proxy": "*", "ttl": null, "expires_at": "9999-12-31T23:59:59.999Z", "actions": ["refuse"]}]}`,
+		"version: 1\n" + evalProxies + "  - {name: r1, proxy: web, actions: [{delay: {ms: 1}}]}\nexpect:\n" + fullExpect,
+		"expect: {}",
+		"expect: {fail_unfired: true, inconclusive: pass, min_samples: 1, rules: [{name: a, min_fired: 0, max_fired: 0}]}",
+		"expect: {proxies: [{name: p, max_latency: [{quantile: 0.999, max_ms: 10000}, {quantile: 0.5, max_ms: 1}], max_error_rate: -0, min_fault_rate: 1e-9}]}",
+		`{"expect": {"rules": [{"name": "a", "action": "abort", "max_fired": 9007199254740992}], "proxies": [{"name": "p", "min_requests": 0}]}}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
@@ -49,6 +54,7 @@ func FuzzLoad(f *testing.F) {
 			t.Fatalf("valid config failed to compile: %v", err)
 		}
 		evaluateAll(rs, c)
+		_ = CheckExpectRefs(c)
 		out, err := c.MarshalYAML()
 		if err != nil {
 			t.Fatalf("MarshalYAML: %v", err)

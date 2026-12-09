@@ -132,6 +132,8 @@ export interface SnagEvent {
   bytes?: number;
   body?: BodyDiff;
   applied?: Applied[];
+  /** The exchange with the upstream failed (dial, reset, timeout, bad response). */
+  upstream_error?: boolean;
 }
 
 export const EVENT_KINDS = ['fault', 'pass', 'error', 'conn_open', 'conn_close', 'config'] as const;
@@ -149,6 +151,8 @@ export interface ProxyStats {
   faults: number;
   conn_faults: number;
   errors: number;
+  /** Requests whose terminal event has upstream_error set. */
+  requests_with_errors: number;
   conns_opened: number;
   conns_closed: number;
   conns_active: number;
@@ -168,6 +172,8 @@ export interface Snapshot {
   time: string;
   since: string;
   seq: number;
+  /** Number of statistics resets since the server started. */
+  resets: number;
   sink_dropped: number;
   sink_errors: number;
   proxies: Record<string, ProxyStats>;

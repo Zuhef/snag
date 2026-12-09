@@ -303,3 +303,49 @@ func TestUpAPIFlagInConfig(t *testing.T) {
 		t.Fatalf("export: exit %d %q\n%s", exported.code, exported.stderr, exported.stdout)
 	}
 }
+
+// TestUpKeepsExpectInert: snag up does not evaluate an expect block; it
+// says so once and keeps the block through GET and PUT of the config.
+func TestUpKeepsExpectInert(t *testing.T) {
+	isolateHome(t)
+	checkGoroutines(t)
+	send := fakeSignals(t)
+	cfg := filepath.Join(t.TempDir(), "snag.yaml")
+	doc := "version: 1\nexpect:\n  fail_unfired: true\n  rules: [{name: later, min_fired: 0}]\n  proxies: [{name: api, max_error_rate: 0.5, max_latency: [{quantile: 0.99, max_ms: 250}]}]\n"
+	if err := os.WriteFile(cfg, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(client.EnvToken, strings.Repeat("t", 43))
+	var out, errb syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- execute(context.Background(), []string{"up", "-c", cfg, "--api", ":0", "--no-ui"}, strings.NewReader(""), &out, &errb)
+	}()
+	waitFor(t, &out, "Seed:")
+	line := strings.SplitN(out.String(), "\n", 2)[0]
+	t.Setenv(client.EnvAPI, strings.TrimPrefix(line, "API: "))
+	if n := strings.Count(errb.String(), "expect block is only evaluated by snag run"); n != 1 {
+		t.Fatalf("info logged %d times:\n%s", n, errb.String())
+	}
+	exported := mustCLI(t, "export")
+	if !strings.Contains(exported, "max_error_rate: 0.5") || !strings.Contains(exported, "min_fired: 0") {
+		t.Fatalf("export lost the expect block:\n%s", exported)
+	}
+	p := filepath.Join(t.TempDir(), "back.yaml")
+	if err := os.WriteFile(p, []byte(exported), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustCLI(t, "import", "-f", p)
+	if again := mustCLI(t, "export"); again != exported {
+		t.Fatalf("export after import differs:\n%s\nwas\n%s", again, exported)
+	}
+	send(syscall.SIGTERM)
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, errb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("snag up did not stop within 5s")
+	}
+}
