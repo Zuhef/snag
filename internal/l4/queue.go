@@ -3,7 +3,6 @@ package l4
 import (
 	"io"
 	"sync"
-	"time"
 )
 
 // Buffer size classes. Reads are done into chunk-sized buffers; small reads
@@ -53,7 +52,7 @@ func putBuf(b *[]byte) {
 
 // itemOverhead approximates the bookkeeping memory of one queued item; it
 // is charged against the queue budget in addition to the buffer.
-const itemOverhead = 64
+const itemOverhead = 112
 
 func itemCost(it item) int64 {
 	return int64(cap(*it.buf)) + itemOverhead
@@ -68,7 +67,7 @@ type queue struct {
 	bytes  int64
 	budget int64
 	eof    bool
-	eofAt  time.Time // release time of the end of stream; zero means immediately
+	eofIt  item // timing of the end of stream; a zero at means immediately
 
 	notEmpty chan struct{} // signalled after push and close
 	notFull  chan struct{} // signalled after pop
@@ -121,8 +120,8 @@ func (q *queue) push(it item, st stops) error {
 }
 
 // tryPop removes the head item if there is one. It returns io.EOF when the
-// queue is empty and closed; the returned item then carries only the release
-// time of the end of stream.
+// queue is empty and closed; the returned item then carries only the timing
+// of the end of stream.
 func (q *queue) tryPop() (item, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -145,14 +144,14 @@ func (q *queue) tryPop() (item, bool, error) {
 		return it, true, nil
 	}
 	if q.eof {
-		return item{at: q.eofAt}, false, io.EOF
+		return q.eofIt, false, io.EOF
 	}
 	return item{}, false, nil
 }
 
 // pop waits for the head item. It returns io.EOF after the producer closed
-// the queue and every item was popped, together with an item whose at field
-// is the release time of the end of stream.
+// the queue and every item was popped, together with an item without a
+// buffer that carries the timing of the end of stream.
 func (q *queue) pop(st stops) (item, error) {
 	for {
 		it, ok, err := q.tryPop()
@@ -171,13 +170,13 @@ func (q *queue) pop(st stops) (item, error) {
 	}
 }
 
-// close marks the end of the stream, to be released at at; items already
-// pushed stay poppable.
-func (q *queue) close(at time.Time) {
+// close marks the end of the stream, timed by eof (which has no buffer);
+// items already pushed stay poppable.
+func (q *queue) close(eof item) {
 	q.mu.Lock()
 	if !q.eof {
 		q.eof = true
-		q.eofAt = at
+		q.eofIt = eof
 	}
 	q.mu.Unlock()
 	signal(q.notEmpty)

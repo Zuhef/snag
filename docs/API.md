@@ -104,8 +104,10 @@ These checks run on every request, in this order:
 
 Other limits: request bodies at most 1 MiB (413); a YAML body whose keys
 and values exceed 1 MiB once its aliases are expanded is refused with 400
-`document too large (more than 1048576 bytes after alias expansion)`
-(`/v1/validate` answers `ok: false` with that error); request headers at most
+`document too large (more than 1048576 bytes after alias expansion)`, and
+one with more than 200,000 values with 400 `document too large (more than
+200000 values after alias expansion)` before it is parsed
+(`/v1/validate` answers `ok: false` with these errors); request headers at most
 64 KiB, `ReadHeaderTimeout` 5s, `ReadTimeout` and `WriteTimeout` 30s (none
 on the WebSocket), `IdleTimeout` 120s.
 

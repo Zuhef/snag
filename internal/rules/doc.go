@@ -55,4 +55,10 @@
 // rule has at most MaxMatchHeaders match.headers, and within one Evaluate
 // each pair is matched, and each header looked up, once. The scope: route
 // key is computed at most once per Evaluate.
+//
+// Route and connection state (scope: route and scope: connection counters
+// and buckets) is bounded per rule (MaxRouteStates, MaxConnStates) and per
+// config (MaxRouteStatesTotal, MaxConnStatesTotal, shared by every rule of
+// a RuleSet and the RuleSets compiled from it as prev), evicting the least
+// recently used key.
 package rules

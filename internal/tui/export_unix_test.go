@@ -59,3 +59,28 @@ func TestExportWriteMode(t *testing.T) {
 		t.Errorf("existing 0644 file replaced with mode %v", m)
 	}
 }
+
+// TestExportForeignFileMode checks that replacing a file another user owns
+// does not copy its permission bits: a 0666 file planted in a shared
+// directory must not leave the exported secrets world-readable.
+func TestExportForeignFileMode(t *testing.T) {
+	old := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(old) })
+	planted := filepath.Join(t.TempDir(), "snag-export.yaml")
+	if err := os.WriteFile(planted, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(planted, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeExportAs(planted, []byte("version: 1\n"), os.Geteuid()+1); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(planted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := fi.Mode().Perm(); m != 0o600 {
+		t.Errorf("replaced another user's 0666 file with mode %v, want 0600", m)
+	}
+}

@@ -64,7 +64,9 @@
 // the synthetic one. Every other message, including the ReadyForQuery that
 // carries the transaction status, comes from the server. The substitute's
 // error names a per-connection random nonce, which is how the relay finds
-// it among the server's responses:
+// it among the server's responses. Finding it costs one scan of the error
+// message for the nonce prefix, whatever the number of substitutes
+// outstanding:
 //
 //   - Simple protocol: the Query is replaced by a Query whose whole text is
 //     the nonce, a lone identifier. The server rejects it with a syntax

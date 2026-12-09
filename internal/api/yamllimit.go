@@ -5,6 +5,8 @@ import (
 	"net/http"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/zuhef/snag/internal/rules"
 )
 
 // maxYAMLExpandedBytes bounds the scalar bytes (keys and values) of a YAML
@@ -24,7 +26,15 @@ const maxYAMLExpandedBytes = MaxBodyBytes
 // The node graph is walked once with each node's expanded size memoized,
 // so the check is linear in the document. Syntax errors, alias cycles
 // and multiple documents are left for rules.DecodeYAML to report.
+//
+// It first runs rules.CheckYAMLSize, which refuses a document with more
+// values than the decoder accepts without building its node tree, so
+// neither this walk nor the later parses of the body (topLevelKeys,
+// rules.DecodeYAML) build a tree larger than the decoder's value limit.
 func checkYAMLExpansion(data []byte) (err error) {
+	if err := rules.CheckYAMLSize(data); err != nil {
+		return decodeError(err)
+	}
 	defer func() {
 		if recover() != nil {
 			err = nil // DecodeYAML recovers and reports the same input.

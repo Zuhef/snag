@@ -125,7 +125,9 @@ func startSniffRelay(t *testing.T, upstreamAddr string, inj Injector) (string, *
 // TestDrivers runs the psycopg 3, node-postgres and pgJDBC checks in
 // test/integration/drivers, each against its own relay in front of the
 // test server, and checks that each driver exercised both the
-// simple-protocol and the extended-protocol injection path.
+// simple-protocol and the extended-protocol injection path. The Python
+// interpreter and pgJDBC jar come from SNAG_PYTHON and SNAG_JDBC_JAR, or
+// default to the user's cache directory (see driverTools).
 func TestDrivers(t *testing.T) {
 	e := newPGRelay(t)
 	upstream := net.JoinHostPort(e.cfg.Host, strconv.Itoa(int(e.cfg.Port)))
@@ -151,8 +153,10 @@ func TestDrivers(t *testing.T) {
 		}
 	}
 
-	python := envOr("SNAG_PYTHON", "/var/tmp/snag-venv/bin/python")
-	jdbc := envOr("SNAG_JDBC_JAR", "/var/tmp/snag-jdbc/postgresql.jar")
+	python, jdbc, err := driverTools()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("psycopg", func(t *testing.T) {
 		need(t, python)
@@ -194,13 +198,6 @@ func run(t *testing.T, env []string, dir string, timeout time.Duration, name str
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-}
-
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
 }
 
 func need(t *testing.T, path string) {

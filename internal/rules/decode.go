@@ -21,6 +21,7 @@ const (
 	// MaxConfigBytes is the largest config document Load/LoadJSON accept.
 	MaxConfigBytes = 8 << 20
 	// maxTreeNodes bounds the number of values after YAML alias expansion.
+	// CheckYAMLSize enforces it for YAML before yaml.v3 builds a node tree.
 	maxTreeNodes = 200_000
 	// maxTreeDepth bounds nesting depth.
 	maxTreeDepth = 64
@@ -89,8 +90,8 @@ func ParseJSON(data []byte) (*Config, error) {
 // Unknown fields and type mismatches are reported as ValidationErrors with
 // field paths relative to v. Defaults are not applied.
 func DecodeYAML(data []byte, v any) (err error) {
-	if len(data) > MaxConfigBytes {
-		return fieldErr("", fmt.Sprintf("document exceeds %d bytes", MaxConfigBytes))
+	if err := CheckYAMLSize(data); err != nil {
+		return err
 	}
 	defer func() {
 		if r := recover(); r != nil {

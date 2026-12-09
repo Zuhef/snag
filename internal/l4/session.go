@@ -14,6 +14,9 @@ type session struct {
 	ctx  context.Context
 	opts Options
 	src  ParamsSource
+	// static is set when src can never change (a Static), so waits need
+	// not poll it.
+	static bool
 	// a is the client-facing connection: the target of reset_peer and
 	// slow_close. b is the upstream connection (nil for a wrapped Conn).
 	a, b  net.Conn
@@ -63,10 +66,12 @@ func newSession(ctx context.Context, a, b net.Conn, src ParamsSource, opts Optio
 	if opts.Seed == 0 {
 		opts.Seed = rand.Uint64() | 1
 	}
+	_, static := src.(Static)
 	s := &session{
 		ctx:    ctx,
 		opts:   opts,
 		src:    src,
+		static: static,
 		a:      a,
 		b:      b,
 		start:  time.Now(),
@@ -219,7 +224,7 @@ func (s *session) evalTimers(now time.Time, counted *[2]int64) time.Duration {
 	p := s.refresh(now)
 	r := s.rel(now)
 	wait := s.opts.PollInterval
-	if _, ok := s.src.(Static); ok {
+	if s.static {
 		// Static parameters never change; wake only for armed timers.
 		wait = time.Hour
 	}
@@ -268,16 +273,41 @@ func (s *session) evalTimers(now time.Time, counted *[2]int64) time.Duration {
 	return wait
 }
 
+// pollWait bounds a wait of d that must notice parameter changes: to the
+// poll interval, unless the parameters can never change.
+func (s *session) pollWait(d time.Duration) time.Duration {
+	if s.static {
+		return d
+	}
+	return min(d, s.opts.PollInterval)
+}
+
 // applySlowClose delays a close of the client connection once per session.
+// The delay follows live parameter changes: lowering or clearing
+// slow_close (panic mode, a rule delete) ends a delay already under way
+// within the poll interval.
 func (s *session) applySlowClose(t *time.Timer, st stops) {
-	p := s.refresh(time.Now())
+	start := time.Now()
+	p := s.refresh(start)
 	d := msDur(p.SlowCloseMS)
 	if d <= 0 || s.slowApplied.Swap(true) {
 		return
 	}
 	s.c.slowCloses.Add(1)
-	s.fault(FaultSlowClose, Down, time.Now())
-	_ = st.sleep(t, d)
+	s.fault(FaultSlowClose, Down, start)
+	for {
+		now := time.Now()
+		if c := msDur(s.refresh(now).SlowCloseMS); c < d {
+			d = c
+		}
+		wait := start.Add(d).Sub(now)
+		if wait <= 0 {
+			return
+		}
+		if st.sleep(t, s.pollWait(wait)) != nil {
+			return
+		}
+	}
 }
 
 // finalize closes both connections according to the end reason.

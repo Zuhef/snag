@@ -2,6 +2,7 @@ package pg
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,7 +58,7 @@ const (
 // pendingFault is a substituted statement whose upstream error will be
 // replaced by a synthetic one.
 type pendingFault struct {
-	token  string // the nonce, as it appears in the upstream error message
+	nonce  uint64 // the nonce's sequence number (see nextNonce)
 	errMsg []byte // encoded synthetic ErrorResponse
 	commit bool   // substitute was "ROLLBACK; SELECT '<nonce>'::int4"
 	// seg is the ordinal of the ReadyForQuery that closes the
@@ -276,17 +278,17 @@ func (s *session) onQuery(n int) error {
 	if f == nil || f.Error == nil {
 		return writeMessage(s.uw, msgQuery, body)
 	}
-	nonce := s.nextNonce()
+	nonce, seq := s.nextNonce()
 	if isCommit(sql) {
 		// A failed COMMIT ends the transaction. Roll back for real and
 		// make the error come from a statement after the ROLLBACK, so the
 		// server ends idle exactly as it would after a failed commit.
-		s.addPending(pendingFault{token: nonce, errMsg: encodeError(*f.Error, "ERROR"), commit: true, seg: s.rfqSent})
+		s.addPending(pendingFault{nonce: seq, errMsg: encodeError(*f.Error, "ERROR"), commit: true, seg: s.rfqSent})
 		return s.sendQuery("ROLLBACK; SELECT '" + nonce + "'::pg_catalog.int4")
 	}
 	// A lone unknown identifier is a syntax error raised before any
 	// execution, in every transaction state, naming the nonce.
-	s.addPending(pendingFault{token: nonce, errMsg: encodeError(*f.Error, "ERROR"), seg: s.rfqSent})
+	s.addPending(pendingFault{nonce: seq, errMsg: encodeError(*f.Error, "ERROR"), seg: s.rfqSent})
 	return s.sendQuery(nonce)
 }
 
@@ -389,9 +391,9 @@ func (s *session) onExecute(n int) error {
 	// names the nonce. The server then skips to Sync, aborting the
 	// implicit or explicit transaction like a real failure would; the
 	// relay drops the client's messages up to Sync so none of them run.
-	nonce := s.nextNonce()
+	nonce, seq := s.nextNonce()
 	// The segment ends at the client's next Sync.
-	s.addPending(pendingFault{token: nonce, errMsg: encodeError(*f.Error, "ERROR"), seg: s.rfqSent + 1})
+	s.addPending(pendingFault{nonce: seq, errMsg: encodeError(*f.Error, "ERROR"), seg: s.rfqSent + 1})
 	b, err := (&pgproto3.Execute{Portal: nonce}).Encode(nil)
 	if err != nil {
 		return err
@@ -481,10 +483,11 @@ func (s *session) forwardPrefix(typ byte, n int) ([]byte, error) {
 // nextNonce returns a fresh nonce. The trailing "z" terminates the
 // sequence number so no nonce is a prefix of another, which lets the
 // relay find it in error messages without relying on the quote
-// characters of the server's message language.
-func (s *session) nextNonce() string {
+// characters of the server's message language. It also returns the
+// sequence number, which identifies the nonce in the pending queue.
+func (s *session) nextNonce() (string, uint64) {
 	s.nonceSeq++
-	return s.noncePrefix + strconv.FormatUint(s.nonceSeq, 10) + "z"
+	return s.noncePrefix + strconv.FormatUint(s.nonceSeq, 10) + "z", s.nonceSeq
 }
 
 // pendingFull reports whether no further substitution can be tracked
@@ -517,19 +520,58 @@ func (s *session) dropPendingLocked(n int) {
 	s.pending = s.pending[:rest]
 }
 
-// takePending removes and returns the pending fault whose token appears
-// in msg. Older entries are dropped too: the server answers in order, so
-// they were skipped and will never surface.
+// takePending removes and returns the oldest pending fault whose nonce
+// appears in msg. Older entries are dropped too: the server answers in
+// order, so they were skipped and will never surface.
+//
+// msg (up to maxBackendInspect bytes, and its content partly chosen by
+// the client) is scanned once for the nonce prefix; each nonce found is
+// looked up by sequence number in the queue, which is in nonce order
+// because only the frontend goroutine adds to it, in the order it draws
+// nonces. The cost is linear in len(msg), whatever the queue length.
 func (s *session) takePending(msg string) (pendingFault, bool) {
 	s.pmu.Lock()
 	defer s.pmu.Unlock()
-	for i, p := range s.pending {
-		if strings.Contains(msg, p.token) {
-			s.dropPendingLocked(i + 1)
-			return p, true
+	best := -1
+	for off := 0; best != 0; {
+		i := strings.Index(msg[off:], s.noncePrefix)
+		if i < 0 {
+			break
+		}
+		start := off + i + len(s.noncePrefix)
+		off += i + 1
+		seq, ok := parseNonceSeq(msg[start:])
+		if !ok {
+			continue
+		}
+		k, found := slices.BinarySearchFunc(s.pending, seq, func(p pendingFault, seq uint64) int {
+			return cmp.Compare(p.nonce, seq)
+		})
+		if found && (best < 0 || k < best) {
+			best = k
 		}
 	}
-	return pendingFault{}, false
+	if best < 0 {
+		return pendingFault{}, false
+	}
+	p := s.pending[best]
+	s.dropPendingLocked(best + 1)
+	return p, true
+}
+
+// parseNonceSeq parses the sequence number that follows the nonce prefix
+// in s: decimal digits as strconv.FormatUint writes them (no leading
+// zero), terminated by "z".
+func parseNonceSeq(s string) (uint64, bool) {
+	n := 0
+	for n < len(s) && n <= 20 && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	if n == 0 || n >= len(s) || s[n] != 'z' || s[0] == '0' {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(s[:n], 10, 64)
+	return seq, err == nil
 }
 
 // prunePending drops substitutes whose segment the server has closed

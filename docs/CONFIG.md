@@ -59,7 +59,9 @@ snag: bad.yaml: 5 problem(s)
   expansion`), and nested at most 64 levels deep. Sent through the control
   API (`snag import`, `PUT /v1/config`) it is also limited to the 1 MiB
   request body, and its keys and values may not exceed 1 MiB once aliases
-  are expanded.
+  are expanded. A YAML document with more than 200,000 values is refused
+  (`document too large`) before it is parsed, so it never costs more
+  memory than one at the limit (about 80 MB while it is decoded).
 - Decoding errors are reported up to 1 MiB of field paths and messages, in
   document order. Any further errors are only counted, in a last entry
   without a field: `N more errors not shown (error output is limited to
@@ -298,6 +300,13 @@ bucket used by `rate_limit`.
 | `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres. Only for request- and statement-phase rules. |
 | `connection` | one counter per client connection |
 
+Route and connection counters (and `rate_limit` buckets) are bounded: a
+rule keeps at most 4096 routes and 16384 connections, and all rules of a
+config together at most 16384 routes and 65536 connections. When a rule
+or the config is full, the least recently used route or connection is
+forgotten, and its counter starts over the next time it is seen. A
+connection's entries are also dropped when it closes.
+
 ## actions
 
 Each action is an object with exactly one key, the action kind, whose value
@@ -319,8 +328,14 @@ Phase `conn`, every protocol. They are decided once per client connection
 (at accept, or for a rule added later, the first time the connection sees
 the new rule set). After that their parameters follow every edit of the
 rule, and disabling or deleting the rule or panic mode removes the effect
-from open connections. With `pg` `client_tls: passthrough` these are the
-only actions allowed.
+from open connections. That includes bytes already being delayed: when
+`latency`/`jitter` change, a delayed chunk (and a FIN behind it) gets a
+fresh delay under the new values, counted from when it was read, and is
+released at the earlier of the old and the new time; a `slicer` pause or a
+`slow_close` in progress ends early when its value is lowered or removed.
+Changes are noticed within the poll interval. Raising a value never
+extends a delay already under way. With `pg` `client_tls: passthrough`
+these are the only actions allowed.
 
 | Action | Parameters | Effect |
 |---|---|---|
@@ -365,7 +380,8 @@ Header names must be valid HTTP tokens. Values are at most 8192 bytes,
 without CR, LF or NUL.
 
 Buffered body actions (`json_mutate`, and `truncate` by `fraction` on a
-body of unknown length) are limited to 8 MiB per response. A larger body is
+body of unknown length) are limited to 8 MiB per response, and that buffer
+is held until the client has read the response. A larger body is
 passed through unmodified and an `error` event is emitted. `json_mutate`
 also passes through, with an `error` event, documents with more than
 262,144 values (opening brackets, commas and colons outside strings, plus

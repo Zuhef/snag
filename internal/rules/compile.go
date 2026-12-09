@@ -44,6 +44,8 @@ type RuleSet struct {
 	// nGlob and nHdr are the numbers of distinct (field, glob) pairs and
 	// of distinct match.headers names (see globMemo).
 	nGlob, nHdr int
+	// pool bounds the keyed state of all rules; it carries over with them.
+	pool *keyedPool
 }
 
 type headerGlob struct {
@@ -118,6 +120,10 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	}
 	if p != nil {
 		rs.panic = p.panic
+		rs.pool = p.pool
+	}
+	if rs.pool == nil {
+		rs.pool = newKeyedPool()
 	}
 	protoOf := make(map[string]Protocol, len(c.Proxies))
 	for _, px := range c.Proxies {
@@ -144,7 +150,7 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 			}
 		}
 		if cr.st == nil {
-			cr.st = newRuleState(key, c.Seed, r.Name, now)
+			cr.st = newRuleState(key, c.Seed, r.Name, now, rs.pool)
 		}
 		rs.rules = append(rs.rules, cr)
 		rs.byName[r.Name] = cr
@@ -438,14 +444,15 @@ func (rs *RuleSet) Wants(proxy string, protocol Protocol, phase Phase) bool {
 // rate-limit buckets) for connID. Adapters call it when a connection
 // closes. State is shared across recompiles, so calling it on any RuleSet
 // that shares the rules is enough; the per-rule maps are also bounded by
-// MaxConnStates, so a missed call cannot leak memory.
+// MaxConnStates (MaxConnStatesTotal for the whole config), so a missed
+// call cannot leak memory.
 func (rs *RuleSet) ForgetConn(connID uint64) {
-	if rs == nil {
+	if rs == nil || len(rs.connStates) == 0 {
 		return
 	}
+	rs.pool.mu.Lock()
 	for _, st := range rs.connStates {
-		st.mu.Lock()
 		st.conns.delete(connID)
-		st.mu.Unlock()
 	}
+	rs.pool.mu.Unlock()
 }

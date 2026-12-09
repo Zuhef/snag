@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -60,11 +62,18 @@ func explainClientError(err error) error {
 }
 
 // runE adapts fn into a cobra RunE: it builds the client, cancels the
-// context on SIGINT/SIGTERM and closes the client afterwards.
+// context on SIGINT/SIGTERM and closes the client afterwards. When fn does
+// not return within signalGrace of the signal (it is blocked in I/O no
+// context interrupts, such as writing to a pipe or FIFO nobody reads), the
+// process exits anyway: see exitAfterSignal.
 func (f *clientFlags) runE(fn func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
+		ctx, cancel := context.WithCancel(cmd.Context())
+		defer cancel()
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigs)
+		defer exitAfterSignal(sigs, cancel)()
 		c, err := f.client()
 		if err != nil {
 			return err
@@ -79,6 +88,40 @@ func (f *clientFlags) runE(fn func(ctx context.Context, cmd *cobra.Command, c *c
 var notifySignals = func(ch chan<- os.Signal) (stop func()) {
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	return func() { signal.Stop(ch) }
+}
+
+// signalGrace is how long a command may take to finish after a signal
+// before exitAfterSignal ends the process.
+var signalGrace = 2 * time.Second
+
+// exitAfterSignal watches sigs until the returned function is called (when
+// the command finishes). On the first signal it calls onSignal (if not
+// nil); if the command then does not finish within signalGrace, it ends the
+// process with 128+signal, the status a shell reports for a death by that
+// signal, as a second signal does in snag up. Signals that a command
+// catches must still stop it when it is blocked where no context reaches,
+// such as opening or writing a FIFO or pipe whose reader never reads:
+// otherwise only SIGKILL would.
+func exitAfterSignal(sigs <-chan os.Signal, onSignal func()) (finished func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case s := <-sigs:
+			if onSignal != nil {
+				onSignal()
+			}
+			t := time.NewTimer(signalGrace)
+			defer t.Stop()
+			select {
+			case <-done:
+			case <-t.C:
+				forceExit(128 + signalNumber(s))
+			}
+		case <-done:
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }
 
 // signalNumber returns the number of s, or 0 when it has none.

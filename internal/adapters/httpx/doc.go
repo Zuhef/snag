@@ -104,7 +104,9 @@
 // length is unknown; truncate by bytes, truncate of a body with known
 // length, corrupt_body and delay_body stream. A buffered body is capped at
 // MaxMutateBytes: a larger body is passed through unmodified (delay_body
-// still applies) and an error event is emitted. Decoding JSON into a
+// still applies) and an error event is emitted. The buffer, at most about
+// MaxMutateBytes whatever the upstream's framing, is held until the client
+// has read the response. Decoding JSON into a
 // generic tree costs far more memory than the body's bytes, so json_mutate
 // also leaves a document with more than 262,144 values (counted as
 // opening brackets, commas and colons outside strings, plus one) unmodified

@@ -346,6 +346,11 @@ func decodeRules(data []byte) ([]rules.Rule, error) {
 	if asJSON {
 		list = strings.HasPrefix(strings.TrimLeft(string(data), " \t\r\n"), "[")
 	} else {
+		// Refuse a document over the decoder's value limit before
+		// yaml.v3 builds its whole node tree.
+		if err := rules.CheckYAMLSize(data); err != nil {
+			return nil, err
+		}
 		var n yaml.Node
 		if err := yaml.Unmarshal(data, &n); err != nil {
 			return nil, fmt.Errorf("parse rule file: %w", err)

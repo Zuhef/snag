@@ -166,7 +166,11 @@ not served.
 | `--seed N` | Global seed (overrides the config; `0` = random). |
 
 A new report file is created with mode 0644 minus the umask; replacing an
-existing file keeps that file's permissions.
+existing file of yours keeps that file's permissions. A report path that is
+not a regular file is written in place under the same rules as
+`snag export -o`. If a signal arrives after the command has exited and snag
+has not finished writing the reports 2 seconds later (a FIFO nobody reads,
+say), snag exits with 128+N.
 
 Exit status: the command's own status (128+N when it was killed by signal
 N), or 125 when snag itself failed, including an unknown flag or a missing
@@ -411,7 +415,9 @@ snag panic [on|off]
 ```
 
 Without an argument, print the current state. `on` bypasses every rule at
-once, including the shaping of open connections. `off` restores them.
+once, including the shaping of open connections: bytes already being delayed
+by `latency`, a `slicer` pause or `slow_close` are released within the poll
+interval (100 ms by default). `off` restores them.
 
 ```
 $ snag panic on
@@ -470,7 +476,12 @@ Print the running configuration as YAML, including rules and proxies added
 at runtime and the seed in use. `-o` writes to FILE instead, atomically.
 The export is not redacted (it contains `set_headers` values, abort bodies
 and so on), so a new FILE is created with mode 0600; replacing an existing
-FILE keeps that file's permissions. The TUI's `s` export does the same.
+FILE of yours keeps that file's permissions, while a FILE another user owns
+is replaced as if it were new. The TUI's `s` export does the same. A FILE
+that is not a regular file (`/dev/stdout`, a FIFO, a symlink) is written in
+place; on Unix it must be a device, snag's own stdout or stderr, or a FIFO
+or file you own, and a FIFO must already have a reader (snag never waits
+for one).
 
 ```
 $ snag export -o snag-live.yaml

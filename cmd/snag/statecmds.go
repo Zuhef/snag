@@ -137,28 +137,45 @@ api.listen and log.file take effect only when snag restarts.`,
 // writeFileAtomic writes data to path through a temporary file in the same
 // directory, so readers never see a partial file. When path exists and is
 // not a regular file (a device such as /dev/stdout, a FIFO or a symlink),
-// it is written in place instead of being replaced.
+// it is written in place instead of being replaced; on Unix that never
+// waits for a FIFO reader and is refused unless the file is a device, the
+// process's own stdout or stderr, or a FIFO or file of the current user
+// (see openInPlace), so a FIFO another user planted in a shared directory
+// never receives the data.
 //
 // A new file is created with perm minus the process umask, as os.WriteFile
-// does. Replacing an existing regular file keeps that file's permission
-// bits, so a file the user restricted (for example to 0600) is never
-// loosened.
+// does. Replacing an existing regular file of the current user keeps that
+// file's permission bits, so a file the user restricted (for example to
+// 0600) is never loosened; a file another user owns is replaced like a new
+// file, so that user cannot pick the mode (say 0666) of what is written.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomicAs(path, data, perm, os.Geteuid())
+}
+
+// writeFileAtomicAs is writeFileAtomic for the user with uid euid.
+func writeFileAtomicAs(path string, data []byte, perm os.FileMode, euid int) error {
 	fi, err := os.Lstat(path)
 	exists := err == nil
 	if exists && !fi.Mode().IsRegular() {
 		if fi.IsDir() {
 			return fmt.Errorf("%s is a directory", path)
 		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, perm)
+		f, err := openInPlace(path, euid)
 		if err != nil {
 			return err
 		}
 		_, werr := f.Write(data)
 		return errors.Join(werr, f.Close())
 	}
-	createPerm := perm
+	// Keep the mode only of the user's own file.
+	keepMode := exists
 	if exists {
+		if uid, ok := fileOwner(fi); ok && uid != euid {
+			keepMode = false
+		}
+	}
+	createPerm := perm
+	if keepMode {
 		// Start private and widen to the existing mode below, so the
 		// temporary file is never looser than the file it replaces.
 		createPerm = 0o600
@@ -176,7 +193,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 			_ = os.Remove(name)
 		}
 	}()
-	if exists {
+	if keepMode {
 		if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
 			return err
 		}

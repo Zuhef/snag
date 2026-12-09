@@ -124,7 +124,9 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		runErr = fmt.Errorf("start %s: %w", args[0], err)
 	} else {
 		waited := make(chan struct{})
+		forwarded := make(chan struct{})
 		go func() {
+			defer close(forwarded)
 			for {
 				select {
 				case s := <-sigs:
@@ -136,6 +138,7 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		}()
 		werr := child.Wait()
 		close(waited)
+		<-forwarded
 		code = exitStatus(child.ProcessState)
 		if child.ProcessState == nil {
 			code = codeRunFailure
@@ -168,6 +171,11 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		snapshot: snap,
 		config:   final,
 	})
+	// Nothing forwards signals any more. Writing the reports takes
+	// moments, but a report path can be a pipe or FIFO whose reader never
+	// reads: a signal (also one caught during shutdown) now ends snag if
+	// it has not finished within signalGrace, instead of being ignored.
+	defer exitAfterSignal(sigs, nil)()
 	if err := writeReports(rep, o.report, o.junit); err != nil {
 		if runErr != nil {
 			return fail(errors.Join(runErr, err))

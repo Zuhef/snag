@@ -17,6 +17,22 @@ type item struct {
 	buf *[]byte
 	n   int
 	at  time.Time // release time; zero means immediately
+	ts  time.Time // when at was drawn
+	lat latKey    // the latency parameters at was drawn with
+}
+
+// latKey is the part of DirParams that determines a chunk's delay.
+type latKey struct {
+	ms, jit int64
+	dist    Dist
+}
+
+func latKeyOf(dp *DirParams) latKey {
+	k := latKey{ms: int64(msDur(dp.LatencyMS)), jit: int64(msDur(dp.JitterMS))}
+	if k.jit > 0 {
+		k.dist = dp.Dist
+	}
+	return k
 }
 
 // lane carries the bytes of one direction: a single producer timestamps
@@ -41,7 +57,6 @@ type lane struct {
 	// Producer-owned state.
 	fast         *fastPath // nil: no fast path
 	prng         *rand.Rand
-	lastAt       time.Time
 	notedLatency bool
 
 	// Consumer-owned state.
@@ -52,7 +67,10 @@ type lane struct {
 	pend       []byte
 	planned    bool
 	planSize   int
-	planAt     time.Time
+	planAt     time.Time     // release time of the planned piece
+	planFrom   time.Time     // when the piece was planned
+	planPause  time.Duration // slicer pause from planFrom; 0 for none
+	planBW     time.Time     // bandwidth release time; zero for none
 	planLimit  int64
 	sent       int64
 	bucket     bucket
@@ -79,19 +97,19 @@ func newLane(s *session, dir Direction, budget int64, seed uint64) *lane {
 func (l *lane) closeProducer() {
 	now := time.Now()
 	p := l.s.refresh(now)
-	var at time.Time
-	if d := l.delay(p.Dir(l.dir)); d > 0 {
-		at = now.Add(d)
+	dp := p.Dir(l.dir)
+	eof := item{ts: now, lat: latKeyOf(dp)}
+	if d := l.delay(dp); d > 0 {
+		eof.at = now.Add(d)
 	}
-	if at.Before(l.lastAt) {
-		at = l.lastAt
-	}
-	l.lastAt = at
-	l.q.close(at)
+	l.q.close(eof)
 }
 
-// delay draws the latency for one chunk.
-func (l *lane) delay(dp *DirParams) time.Duration {
+// delay draws the latency for one chunk on the producer side.
+func (l *lane) delay(dp *DirParams) time.Duration { return drawDelay(l.prng, dp) }
+
+// drawDelay draws the latency for one chunk from rng.
+func drawDelay(rng *rand.Rand, dp *DirParams) time.Duration {
 	base := msDur(dp.LatencyMS)
 	jit := msDur(dp.JitterMS)
 	if jit == 0 {
@@ -99,9 +117,9 @@ func (l *lane) delay(dp *DirParams) time.Duration {
 	}
 	var off float64
 	if dp.Dist == DistNormal {
-		off = l.prng.NormFloat64() * float64(jit)
+		off = rng.NormFloat64() * float64(jit)
 	} else {
-		off = (l.prng.Float64()*2 - 1) * float64(jit)
+		off = (rng.Float64()*2 - 1) * float64(jit)
 	}
 	d := float64(base) + off
 	if d <= 0 {
@@ -128,23 +146,23 @@ func (l *lane) enqueue(buf *[]byte, n int, st stops) error {
 		l.s.fault(FaultCorrupt, l.dir, now)
 	}
 
-	var at time.Time
+	it := item{buf: buf, n: n, ts: now, lat: latKeyOf(dp)}
 	if d := l.delay(dp); d > 0 {
-		at = now.Add(d)
+		it.at = now.Add(d)
 		l.s.c.delayed.Add(1)
 		if !l.notedLatency {
 			l.notedLatency = true
 			l.s.fault(FaultLatency, l.dir, now)
 		}
 	}
-	// Preserve order: a chunk never overtakes its predecessor.
-	if at.Before(l.lastAt) {
-		at = l.lastAt
-	}
-	l.lastAt = at
+	// Order needs no clamp on at: the single consumer releases chunks in
+	// queue order, so a chunk whose own release time is earlier than its
+	// predecessor's simply follows it. Not carrying the predecessor's time
+	// forward also keeps chunks timed after a latency change from waiting
+	// for the old latency.
 
 	l.inflight.Add(1)
-	if err := l.q.push(item{buf: buf, n: n, at: at}, st); err != nil {
+	if err := l.q.push(it, st); err != nil {
 		l.inflight.Add(-1)
 		return err
 	}
@@ -165,7 +183,7 @@ func (l *lane) next(st stops) ([]byte, error) {
 		}
 	}
 	if !l.cur.at.IsZero() {
-		if err := st.sleep(l.timer, time.Until(l.cur.at)); err != nil {
+		if err := l.waitRelease(&l.cur, st); err != nil {
 			return nil, err
 		}
 	}
@@ -175,7 +193,7 @@ func (l *lane) next(st stops) ([]byte, error) {
 		}
 	}
 	if !l.planAt.IsZero() {
-		if err := st.sleep(l.timer, time.Until(l.planAt)); err != nil {
+		if err := l.waitPlan(st); err != nil {
 			return nil, err
 		}
 	}
@@ -191,7 +209,7 @@ func (l *lane) recv(st stops) error {
 		// The end of stream is delayed by latency, and a stall also holds
 		// it back.
 		if !it.at.IsZero() {
-			if err := st.sleep(l.timer, time.Until(it.at)); err != nil {
+			if err := l.waitRelease(&it, st); err != nil {
 				return err
 			}
 		}
@@ -205,6 +223,69 @@ func (l *lane) recv(st stops) error {
 	}
 	l.load(it)
 	return nil
+}
+
+// waitRelease waits until it is due. The wait follows live parameter
+// changes: when the direction's latency parameters differ from those it was
+// timed with, it gets a fresh draw under the new parameters and is released
+// no later than its read time plus that delay. Clearing or lowering latency
+// (panic mode, a rule delete, a slider move) thus also releases bytes that
+// were delayed before the change, and the end of stream behind them, within
+// the poll interval. Raising latency never extends a delay already drawn.
+func (l *lane) waitRelease(it *item, st stops) error {
+	for {
+		now := time.Now()
+		if !now.Before(it.at) {
+			return st.check()
+		}
+		p := l.s.refresh(now)
+		dp := p.Dir(l.dir)
+		if k := latKeyOf(dp); k != it.lat {
+			it.lat = k
+			if at := it.ts.Add(drawDelay(l.crng, dp)); at.Before(it.at) {
+				it.at = at
+			}
+			continue
+		}
+		if err := st.sleep(l.timer, l.s.pollWait(it.at.Sub(now))); err != nil {
+			return err
+		}
+	}
+}
+
+// waitPlan waits until the planned piece is due. The slicer pause follows
+// live parameter changes like waitRelease does: it ends early when the
+// direction's slicer pause is lowered or slicing is turned off. The
+// bandwidth wait, at most about one 50ms piece, is kept.
+func (l *lane) waitPlan(st stops) error {
+	for {
+		now := time.Now()
+		if !now.Before(l.planAt) {
+			return st.check()
+		}
+		if l.planPause > 0 {
+			p := l.s.refresh(now)
+			if d := slicePause(p.Dir(l.dir)); d < l.planPause {
+				l.planPause = d
+				l.planAt = l.planFrom.Add(d)
+				if l.planBW.After(l.planAt) {
+					l.planAt = l.planBW
+				}
+				continue
+			}
+		}
+		if err := st.sleep(l.timer, l.s.pollWait(l.planAt.Sub(now))); err != nil {
+			return err
+		}
+	}
+}
+
+// slicePause is the pause between the slices of one chunk.
+func slicePause(dp *DirParams) time.Duration {
+	if dp.Slicer.AvgBytes <= 0 {
+		return 0
+	}
+	return usDur(dp.Slicer.DelayUS)
 }
 
 func (l *lane) load(it item) {
@@ -249,6 +330,9 @@ func (l *lane) plan(st stops) error {
 	}
 
 	var at time.Time
+	l.planFrom = now
+	l.planPause = 0
+	l.planBW = time.Time{}
 	if sl := dp.Slicer; sl.AvgBytes > 0 {
 		avg := min(sl.AvgBytes, chunkSize)
 		sz := avg
@@ -267,15 +351,17 @@ func (l *lane) plan(st stops) error {
 			}
 		}
 		if l.off > 0 {
-			at = now.Add(usDur(sl.DelayUS))
+			l.planPause = slicePause(dp)
+			at = now.Add(l.planPause)
 		}
 	}
 
 	if rate := bytesPerSec(dp.BandwidthKbps); rate > 0 {
 		size = min(size, bucketPiece(rate))
 		if w := l.bucket.reserve(size, now, rate); w > 0 {
-			if t := now.Add(w); t.After(at) {
-				at = t
+			l.planBW = now.Add(w)
+			if l.planBW.After(at) {
+				at = l.planBW
 			}
 			l.s.c.throttled.Add(1)
 			if !l.notedBW {

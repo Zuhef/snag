@@ -148,8 +148,8 @@ func FuzzBackendFraming(f *testing.F) {
 	f.Add([]byte{'Z', 0, 0, 0, 2})
 	f.Fuzz(func(t *testing.T, in []byte) {
 		s, _, toClient := fuzzSession(nil, in)
-		s.addPending(pendingFault{token: "snag_fuzz_1z", errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), commit: true, seg: 2})
-		s.addPending(pendingFault{token: "snag_fuzz_2z", errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 3})
+		s.addPending(pendingFault{nonce: 1, errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), commit: true, seg: 2})
+		s.addPending(pendingFault{nonce: 2, errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 3})
 		berr := s.backend()
 		s.flushClient()
 		cr := newFrameReader(bufio.NewReader(bytes.NewReader(toClient.Bytes())))
@@ -180,13 +180,13 @@ func TestSwapIsLanguageIndependent(t *testing.T) {
 		return b
 	}
 	in := enc(
-		&pgproto3.ErrorResponse{Severity: "FEHLER", Code: "42601", Message: "Syntaxfehler bei »snag_x_31z«"},
+		&pgproto3.ErrorResponse{Severity: "FEHLER", Code: "42601", Message: "Syntaxfehler bei »snag_fuzz_31z«"},
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
-		&pgproto3.ErrorResponse{Severity: "FEHLER", Code: "42601", Message: "Syntaxfehler bei »snag_x_3z«"},
+		&pgproto3.ErrorResponse{Severity: "FEHLER", Code: "42601", Message: "Syntaxfehler bei »snag_fuzz_3z«"},
 		&pgproto3.ReadyForQuery{TxStatus: 'E'},
 	)
 	s, _, toClient := fuzzSession(nil, in)
-	s.addPending(pendingFault{token: "snag_x_3z", errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 3})
+	s.addPending(pendingFault{nonce: 3, errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 3})
 	if err := s.backend(); !errors.Is(err, io.EOF) {
 		t.Fatalf("backend: %v", err)
 	}
@@ -230,10 +230,10 @@ func TestPendingPrunedAtSegmentEnd(t *testing.T) {
 		&pgproto3.ReadyForQuery{TxStatus: 'I'},
 	)
 	s, _, toClient := fuzzSession(nil, in)
-	s.addPending(pendingFault{token: "snag_fuzz_1z", errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 2})
-	s.addPending(pendingFault{token: "snag_fuzz_2z", errMsg: encodeError(ErrorSpec{SQLState: "40P01"}, "ERROR"), seg: 3})
+	s.addPending(pendingFault{nonce: 1, errMsg: encodeError(ErrorSpec{SQLState: "40001"}, "ERROR"), seg: 2})
+	s.addPending(pendingFault{nonce: 2, errMsg: encodeError(ErrorSpec{SQLState: "40P01"}, "ERROR"), seg: 3})
 	for i := range maxPending - 2 {
-		s.addPending(pendingFault{token: fmt.Sprintf("snag_fuzz_%dz", 100+i), seg: uint64(4 + i)})
+		s.addPending(pendingFault{nonce: uint64(100 + i), seg: uint64(4 + i)})
 	}
 	if !s.pendingFull() {
 		t.Fatal("pending queue should report full")
@@ -291,7 +291,7 @@ func TestPendingFullBypassesInjector(t *testing.T) {
 	inj := &countingInjector{}
 	s.inj = inj
 	for i := range maxPending {
-		s.addPending(pendingFault{token: fmt.Sprintf("snag_fuzz_%dz", i), seg: 1000})
+		s.addPending(pendingFault{nonce: uint64(i), seg: 1000})
 	}
 	if err := s.frontend(); !errors.Is(err, io.EOF) {
 		t.Fatalf("frontend: %v", err)

@@ -181,8 +181,8 @@ func joinMax(n int, parts ...string) string {
 	return b.String()
 }
 
-// keyed returns the route/connection state for f (caller holds st.mu);
-// route is f's route key when cr is route-scoped.
+// keyed returns the route/connection state for f (caller holds
+// st.pool.mu); route is f's route key when cr is route-scoped.
 func (cr *compiledRule) keyed(f *Facts, route string) *keyState {
 	switch cr.scope {
 	case ScopeRoute:
@@ -194,7 +194,7 @@ func (cr *compiledRule) keyed(f *Facts, route string) *keyState {
 }
 
 // routeOf returns f's route key when cr is route-scoped, computed before
-// taking st.mu so other connections are not held up by it.
+// taking st.pool.mu so other connections are not held up by it.
 func (cr *compiledRule) routeOf(f *Facts, ec *evalCtx) string {
 	if cr.scope == ScopeRoute {
 		return ec.routeKey(f)
@@ -237,11 +237,11 @@ func (cr *compiledRule) triggered(f *Facts, ec *evalCtx) bool {
 		n = cr.st.count.Add(1)
 	} else {
 		route := cr.routeOf(f, ec)
-		cr.st.mu.Lock()
+		cr.st.pool.mu.Lock()
 		k := cr.keyed(f, route)
 		k.count++
 		n = k.count
-		cr.st.mu.Unlock()
+		cr.st.pool.mu.Unlock()
 	}
 	switch cr.trig {
 	case TriggerEveryNth:
@@ -259,13 +259,17 @@ func (cr *compiledRule) triggered(f *Facts, ec *evalCtx) bool {
 func (cr *compiledRule) rateLimited(a *RateLimitAction, f *Facts, ec *evalCtx) (*RateLimitAction, bool) {
 	now := ec.now
 	route := cr.routeOf(f, ec)
-	cr.st.mu.Lock()
-	b := &cr.st.bucket
+	var ok bool
+	var wait time.Duration
 	if cr.scope == ScopeRoute || cr.scope == ScopeConnection {
-		b = &cr.keyed(f, route).bucket
+		cr.st.pool.mu.Lock()
+		ok, wait = cr.keyed(f, route).bucket.take(now, a.Requests, a.Per.D())
+		cr.st.pool.mu.Unlock()
+	} else {
+		cr.st.mu.Lock()
+		ok, wait = cr.st.bucket.take(now, a.Requests, a.Per.D())
+		cr.st.mu.Unlock()
 	}
-	ok, wait := b.take(now, a.Requests, a.Per.D())
-	cr.st.mu.Unlock()
 	if ok {
 		return nil, false
 	}

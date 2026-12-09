@@ -115,8 +115,8 @@ type Options struct {
 	// slicing and corruption. 0 picks a random seed. Callers wanting
 	// reproducible runs should derive a distinct seed per connection.
 	Seed uint64
-	// PollInterval bounds how long an idle or stalled connection takes to
-	// notice parameter changes. Default 100ms, minimum 1ms.
+	// PollInterval bounds how long an idle, stalled or delayed connection
+	// takes to notice parameter changes. Default 100ms, minimum 1ms.
 	PollInterval time.Duration
 	// QueueBytes bounds the memory buffered per direction, counting buffer
 	// capacity plus a small per-chunk overhead. Latency needs buffering to

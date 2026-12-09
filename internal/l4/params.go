@@ -5,7 +5,13 @@
 // close, data limits and byte corruption. Faults are configured through a
 // [ParamsSource] that is consulted for every chunk, so parameter changes
 // (for example a slider move in the UI) apply to connections that are
-// already open.
+// already open. Waits already under way follow changes too: when a
+// direction's latency or jitter changes, a delayed chunk (or end of stream)
+// is released at the earlier of its old release time and its read time plus
+// a fresh draw under the new parameters, and a slicer pause or slow close in
+// progress ends early when its value is lowered. Clearing the parameters
+// (panic mode, a rule delete) thus releases delayed bytes within
+// [Options.PollInterval]; raising a value never extends a wait.
 //
 // Two entry points share one shaping engine:
 //
@@ -180,7 +186,9 @@ func NewLive(p Params) *Live {
 }
 
 // Set replaces the parameters. Open connections observe the change on their
-// next chunk or timer evaluation.
+// next chunk or timer evaluation, and waits already under way within the
+// poll interval: a lowered or cleared latency, slicer pause or slow close
+// also shortens the wait of bytes (and an end of stream) already delayed.
 func (l *Live) Set(p Params) {
 	for {
 		old := l.v.Load()

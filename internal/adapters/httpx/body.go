@@ -119,20 +119,15 @@ func (h *handler) bufferedBody(st *reqState, resp *http.Response, ops []*step) (
 		st.before, st.after = nil, nil
 		return orig, nil
 	}
-	var buf bytes.Buffer
-	if resp.ContentLength > 0 {
-		buf.Grow(int(resp.ContentLength))
-	}
-	n, err := io.CopyN(&buf, orig, MaxMutateBytes+1)
-	if err != nil && !errors.Is(err, io.EOF) {
+	body, err := readCapped(orig, resp.ContentLength, MaxMutateBytes+1)
+	if err != nil {
 		return nil, err
 	}
-	if n > MaxMutateBytes {
+	if len(body) > MaxMutateBytes {
 		h.emitError(st, "response body larger than "+strconv.Itoa(MaxMutateBytes)+" bytes; not mutated")
 		st.before, st.after = nil, nil
-		return io.MultiReader(bytes.NewReader(buf.Bytes()), orig), nil
+		return io.MultiReader(bytes.NewReader(body), orig), nil
 	}
-	body := buf.Bytes()
 	if st.before != nil {
 		st.before.Write(body)
 	}
@@ -197,6 +192,37 @@ func (h *handler) bufferedBody(st *reqState, resp *http.Response, ops []*step) (
 		st.abortAfter = true
 	}
 	return bytes.NewReader(body), nil
+}
+
+// readCapped reads r until io.EOF or until it has limit bytes, into a
+// slice whose capacity never exceeds limit. hint is the expected length
+// (the declared Content-Length), or negative when unknown. Unlike
+// bytes.Buffer, which doubles its array when fewer than 512 bytes are
+// free before each Read, the buffer of a body near limit (or over it)
+// stays about limit bytes: the result is held until the client has read
+// it, for as long as the client takes.
+func readCapped(r io.Reader, hint int64, limit int) ([]byte, error) {
+	size := 512
+	if hint >= 0 {
+		size = int(min(hint+1, int64(limit))) // +1: room to see io.EOF
+	}
+	buf := make([]byte, 0, min(size, limit))
+	for len(buf) < limit {
+		if len(buf) == cap(buf) {
+			nb := make([]byte, len(buf), min(max(2*cap(buf), 512), limit))
+			copy(nb, buf)
+			buf = nb
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
 }
 
 // streamedBody chains streaming readers for corrupt_body and truncate.

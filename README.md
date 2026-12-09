@@ -88,7 +88,11 @@ so pooled connections see it too.
 - REST API under `/v1` and a WebSocket event stream: [docs/API.md](docs/API.md)
 - Go client: `github.com/zuhef/snag/pkg/client`
 - Panic switch: `snag panic on` bypasses every rule at once, including the
-  shaping of open connections.
+  shaping of open connections. Bytes that were already being delayed by
+  `latency`, a `slicer` pause or `slow_close` are released too, within the
+  poll interval (100 ms by default), so later bytes and a FIN do not wait for
+  the old delay. Deleting or disabling a rule, or lowering its value, works
+  the same way; raising a value only affects bytes read after the change.
 
 **CI mode.** `snag run -c ci.yaml -- go test ./...` starts the proxies,
 runs your command with `SNAG_API` and `SNAG_TOKEN` set, writes a JSON
@@ -143,6 +147,18 @@ to `SNAG_E2E_SHOTS` if set, used as given; otherwise each run makes a new
 private directory with mkdtemp (`$TMPDIR/snag-e2e-shots-XXXXXX`, mode
 0700), never a fixed name in a shared `/tmp` that another local user
 could create first. The run prints the directory and keeps it.
+
+`bash scripts/integration.sh` runs the end-to-end tests in
+`test/integration`. The Postgres tests use `SNAG_TEST_PG_DSN`; when it is
+unset, the script starts the throwaway server of
+`scripts/pg-test-server.sh` and stops it again when the tests end (a
+server that was already running is left running). `pg-test-server.sh
+start` prints the DSN of that server. The driver tests
+(`go test -tags drivers ./internal/adapters/pg/`) run the Python
+interpreter (with psycopg 3) in `SNAG_PYTHON` and the pgJDBC jar in
+`SNAG_JDBC_JAR`; by default `snag/venv/bin/python` and
+`snag/jdbc/postgresql.jar` in your cache directory (`$XDG_CACHE_HOME` or
+`~/.cache`).
 
 `snag version` reports `dev` unless the version is set at link time:
 
@@ -442,7 +458,9 @@ node-postgres and pgJDBC. gRPC has been tested with grpc-go clients only.
 (127.0.0.1, random port, token never written to disk, no dashboard). It runs
 your command with `SNAG_API` and `SNAG_TOKEN` set and forwards SIGINT and
 SIGTERM to it. When the command exits, snag writes the reports and exits
-with the command's status.
+with the command's status. A signal that arrives after that and is not
+followed by snag's exit within 2 seconds (a report path that is a FIFO
+nobody reads, say) ends snag with 128+N.
 
 ```sh
 snag run -c ci.yaml --report snag-report.json --junit snag-junit.xml -- go test ./...
@@ -453,7 +471,7 @@ Exit status of `snag run`:
 | Status | Meaning |
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
-| 128+N | the command was killed by signal N (for example 143 for SIGTERM) |
+| 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
 | 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run), invalid config, a listen port in use, command not found, a report that could not be written |
 
 The JSON report has the snag version, seed, start and finish times, the
@@ -655,11 +673,26 @@ hosts, so its control API is locked to the local user by default.
 - **Exported configuration.** `snag export -o FILE` and the TUI's `s`
   export write the running configuration unredacted, including
   `set_headers` values such as an injected `Authorization` header. A new
-  file is created with mode 0600. Replacing an existing file keeps that
-  file's permissions, so a file you restricted is never loosened (and one
-  that was already world-readable stays so). The `snag run` reports
-  (`--report`, `--junit`) are created with mode 0644 minus your umask, and
-  also keep the permissions of a file they replace.
+  file is created with mode 0600. Replacing an existing file of yours keeps
+  that file's permissions, so a file you restricted is never loosened (and
+  one that was already world-readable stays so); a file another user owns
+  is replaced as if it were new, so that user cannot choose the mode of
+  what you export. The `snag run` reports (`--report`, `--junit`) are
+  created with mode 0644 minus your umask, and also keep the permissions
+  of a file of yours they replace. When the path is not a regular file
+  (`/dev/stdout`, a FIFO, a symlink), `export -o`, `--report` and
+  `--junit` write to it in place, but on Unix only to a device, snag's
+  own stdout or stderr, or a FIFO or file you own: a FIFO or file of
+  another user, for example one planted in `/tmp` to read the secrets, is
+  refused. They never wait for a FIFO reader: a FIFO nobody has opened
+  for reading yet is an error, so start the reader first. The TUI export
+  refuses anything but a regular file.
+- **Signals.** Client commands such as `snag export` cancel their request
+  on SIGINT or SIGTERM, and `snag run` forwards them to its command. When
+  a client command, or `snag run` after its command has exited, is still
+  blocked 2 seconds after the signal (writing to a pipe or FIFO nobody
+  reads, for example), snag exits with status 128+N instead of ignoring
+  the signal; reports not yet written are then lost.
 - **Terminal output.** Rule and proxy fields, preset text and captured
   traffic can contain terminal control characters. The CLI replaces
   control and format characters with `?` in tables and text lines, the
@@ -686,6 +719,17 @@ hosts, so its control API is locked to the local user by default.
   warning. `ca_file` must be a regular file (a symbolic link to one is
   fine); it is opened without waiting on a FIFO, so a FIFO there is
   refused instead of hanging config changes, panic mode and shutdown.
+- **YAML decoding cost.** A config, rule or proxy document may hold at
+  most 200,000 values. YAML is parsed with yaml.v3, which builds a node
+  tree (a few hundred bytes per node) before the document can be checked,
+  so snag first counts the values with a scan that builds nothing and
+  refuses a larger document (`document too large`) before parsing it.
+  Config files (`snag up -c`, `run`, `validate`), rule files
+  (`snag rule add`) and control API bodies (so also `snag import`) are all
+  checked this way. A document at the limit still costs up to about
+  80 MB while it is decoded (measured), whatever its size in bytes; the
+  API decodes one body at a time per request but has no limit on
+  concurrent requests from token holders.
 - **Statement regexp cost.** Postgres `statement` patterns are RE2, so they
   never backtrack, but their cost is the statement length times the size
   of the compiled program, and counted repetitions such as `[^z]{1000}`
@@ -715,7 +759,32 @@ hosts, so its control API is locked to the local user by default.
   two seconds of CPU per request (measured: 0.25 to 1 s); ordinary globs
   cost microseconds. The
   `scope: route` key, which for Postgres fingerprints the whole statement,
-  is computed once per request or statement, not once per rule.
+  is computed once per request or statement, not once per rule. The
+  counters and rate-limit buckets of `scope: route` and `scope:
+  connection` are bounded per config, not only per rule: a rule keeps at
+  most 4096 routes and 16384 connections, and all rules of a config
+  together at most 16384 routes and 65536 connections (measured: about
+  4 MiB and 14 MiB), so a config with many keyed rules cannot multiply
+  the per-rule limits.
+
+**Test tooling.** `scripts/pg-test-server.sh` runs a Postgres superuser
+on `127.0.0.1`, which every local user can connect to, and a superuser can
+run shell commands as the server's account (`COPY ... FROM PROGRAM`). So
+the script gives each data directory its own random password (32 random
+bytes, hex), kept in `password` inside the data directory with mode 0600
+and never passed on a command line, and prints it only in the DSN. The data
+directory defaults to `$XDG_STATE_HOME/snag/pg-test`
+(`~/.local/state/snag/pg-test`), or `~postgres/snag-test-pg` when run as
+root, since the server then runs as `postgres`; `SNAG_PG_DIR` overrides
+it. The script creates the directory with mode 0700 and refuses one that
+is a symbolic link, belongs to another user or gives group or others any
+access, so a directory another local user planted is never used, chowned
+or chmodded. A data directory made by older versions of the script, which
+used the published password `snagtest` and `/var/tmp/snag-pg`, is refused:
+stop that server (`SNAG_PG_DIR=/var/tmp/snag-pg scripts/pg-test-server.sh
+stop`) and delete the directory. `scripts/integration.sh` takes the DSN
+from the script, not from whatever listens on the port, and stops a server
+it started when the tests end.
 
 **`--allow-remote-api`.** This flag exposes the control API on a
 non-loopback address over plain HTTP. Anyone who can reach the port and
@@ -746,6 +815,11 @@ loopback API instead.
   failed write to the aborting side that snag sees before the failed read.
   The http, grpc and postgres proxies handle a client abort at their
   protocol level instead.
+- `scope: route` and `scope: connection` counters and rate-limit buckets
+  are kept for at most 4096 routes and 16384 connections per rule, and
+  16384 routes and 65536 connections across all rules of a config. Past
+  that, the least recently used route or connection is forgotten and its
+  count (or bucket) starts over the next time it is seen.
 - `corrupt_bytes` on a TLS stream only causes handshake or record errors.
   Corrupt at the HTTP level (`corrupt_body`) instead.
 - Decisions are deterministic for a given seed and *arrival order*.
@@ -831,8 +905,9 @@ loopback API instead.
   its number of paths (many deletes from one array do not copy the array
   each time), and a long list of paths is abandoned when the client goes
   away.
-  Every buffered response holds up to 8 MiB while it is processed, and
-  there is no global limit on that apart from `max_conns`. Streaming actions
+  Every buffered response holds a buffer of up to 8 MiB until its client
+  has read the response (there is no write timeout, so a stalled client
+  keeps it), and there is no global limit on that apart from `max_conns`. Streaming actions
   (`truncate` by `bytes` or on a known length, `corrupt_body`,
   `delay_body`) have no limit.
 - Body changes keep validators such as `ETag` unchanged.
