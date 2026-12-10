@@ -1358,8 +1358,8 @@ loopback API instead.
   not examined: `redis_key` does not see them, and `redis_miss` does not
   apply to such a command.
 - `redis_miss` applies only to read-only commands. Simulating an empty
-  queue with LPOP or BLPOP is not supported (they are write commands),
-  and XREAD only without `BLOCK` or with a timeout of at least 1 ms.
+  queue with LPOP, BLPOP or XREADGROUP is not supported (they are write
+  commands), and XREAD only without `BLOCK` or with a timeout of at least 1 ms.
 - With client-side caching (`CLIENT TRACKING`, outside `BCAST` mode), the
   server tracks the renamed key of a `redis_miss`, not the real one, so a client can keep
   the cached miss for the real key until something else invalidates it.
