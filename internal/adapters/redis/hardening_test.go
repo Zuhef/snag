@@ -1,12 +1,14 @@
 package redis
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -551,6 +553,78 @@ func TestBadRequestAfterRawSwitch(t *testing.T) {
 			}
 			if err := h.wait(); err != nil {
 				t.Fatalf("HandleConn: %v", err)
+			}
+		})
+	}
+}
+
+// TestRepliesBeforeServerStopsReading: a server that answers what it read,
+// then closes without reading the rest of the client's stream (as Redis
+// does after a protocol error in an inline or uninspected stream), has its
+// replies delivered, though the relay's next write to it fails.
+func TestRepliesBeforeServerStopsReading(t *testing.T) {
+	checkLeaks(t)
+	up := fakeServer(t, func(c net.Conn) {
+		br := bufio.NewReader(c)
+		if _, err := br.ReadString('\n'); err != nil {
+			return
+		}
+		_, _ = io.WriteString(c, "+PONG\r\n-ERR Protocol error: invalid multibulk length\r\n")
+		// Unread input makes the close a reset.
+		_ = c.(*net.TCPConn).SetLinger(0)
+	})
+	junk := "*P" + strings.Repeat("x", 256<<10)
+	for i := range 100 {
+		inj := &testInjector{}
+		h := newHarness(t, up, inj, Options{})
+		h.send("PING\r\n" + junk)
+		if got, want := h.expectEOF(), "+PONG\r\n-ERR Protocol error: invalid multibulk length\r\n"; got != want {
+			t.Fatalf("run %d: client got %q, want %q", i, got, want)
+		}
+	}
+}
+
+// TestClientResetClosesUpstreamAtOnce: a client that resets an idle
+// connection, inspected or relayed uninspected, has its server connection
+// closed at once.
+func TestClientResetClosesUpstreamAtOnce(t *testing.T) {
+	checkLeaks(t)
+	for _, req := range []string{cmd("PING"), "PING\r\n"} {
+		t.Run(strconv.Quote(req), func(t *testing.T) {
+			gone := make(chan time.Time, 1)
+			up := fakeServer(t, func(c net.Conn) {
+				br := bufio.NewReader(c)
+				if _, err := br.ReadString('\n'); err != nil {
+					return
+				}
+				if req[0] == '*' {
+					_, _ = br.ReadString('\n')
+					_, _ = br.ReadString('\n')
+				}
+				_, _ = io.WriteString(c, "+PONG\r\n")
+				_, _ = io.Copy(io.Discard, br)
+				gone <- time.Now()
+			})
+			h := newHarness(t, up, &testInjector{}, Options{})
+			h.send(req)
+			if got := h.reply(); got != "+PONG\r\n" {
+				t.Fatalf("client got %q", got)
+			}
+			time.Sleep(50 * time.Millisecond)
+			_ = h.client.(*net.TCPConn).SetLinger(0)
+			start := time.Now()
+			h.client.Close()
+			_ = h.wait()
+			if d := time.Since(start); d > 200*time.Millisecond {
+				t.Fatalf("HandleConn returned %v after the reset", d)
+			}
+			select {
+			case at := <-gone:
+				if d := at.Sub(start); d > 200*time.Millisecond {
+					t.Fatalf("the server saw the close %v after the reset", d)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the server connection stayed open")
 			}
 		})
 	}

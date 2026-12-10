@@ -9,8 +9,17 @@
 //	go test -tags integration -race -count=1 ./test/integration/...
 //
 // Postgres tests need SNAG_TEST_PG_DSN (scripts/pg-test-server.sh start
-// prints one) and skip without it. The dev proxy test runs the Vite dev
-// server of web/ and skips without node or web/node_modules. The soak test
+// prints one) and skip without it; Redis tests likewise need
+// SNAG_TEST_REDIS_URL (scripts/redis-test-server.sh start). The upstream
+// TLS one uses SNAG_TEST_REDIS_TLS_URL with the CA file in
+// SNAG_TEST_REDIS_TLS_CA, or else starts a TLS redis-server of its own
+// and skips only when there is none built with TLS.
+// The redis-cli and redis-benchmark tests skip when those tools are not on
+// PATH. The redis-py one fails when the Python in SNAG_PYTHON is missing or
+// cannot import redis; without SNAG_PYTHON it uses snag/venv/bin/python in
+// the user's cache directory and skips when that one is not usable.
+// The dev proxy test runs the Vite dev server of web/ and skips without
+// node or web/node_modules. The soak test
 // runs only when SNAG_SOAK is set to a duration; the overhead benchmark
 // only when SNAG_BENCH=1.
 // SNAG_INTEG_BUILD_RACE=1 builds the snag binary itself with -race.

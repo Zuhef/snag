@@ -24,7 +24,7 @@ import (
 const apiShutdownTimeout = 1500 * time.Millisecond
 
 // factories returns the protocol adapters snag ships. The engine provides
-// pg itself and tcp needs no adapter.
+// pg and redis itself and tcp needs no adapter.
 func factories() map[rules.Protocol]adapter.Factory {
 	return map[rules.Protocol]adapter.Factory{
 		rules.ProtocolHTTP: httpx.New,

@@ -35,13 +35,13 @@ import (
 )
 
 // Options configures an Engine. The zero value is usable: events go to a
-// new in-memory Bus, logs are discarded, and only tcp and pg proxies can
-// run.
+// new in-memory Bus, logs are discarded, and only tcp, pg and redis proxies
+// can run.
 type Options struct {
 	// Factories builds the adapter Handler of each protocol. The engine
-	// provides pg itself (an entry here overrides it); tcp proxies are
-	// relayed by the proxy manager and need none. A proxy whose protocol
-	// has no factory fails to start with a clear error.
+	// provides pg and redis itself (an entry here overrides it); tcp
+	// proxies are relayed by the proxy manager and need none. A proxy whose
+	// protocol has no factory fails to start with a clear error.
 	Factories map[rules.Protocol]adapter.Factory
 	// Logger receives operational diagnostics. Nil discards.
 	Logger *slog.Logger
@@ -162,7 +162,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	lc := c.Log
 	e.logCfg.Store(&lc)
 
-	factories := map[rules.Protocol]adapter.Factory{rules.ProtocolPG: newPGHandler}
+	factories := map[rules.Protocol]adapter.Factory{rules.ProtocolPG: newPGHandler, rules.ProtocolRedis: newRedisHandler}
 	for p, f := range opts.Factories {
 		if f != nil {
 			factories[p] = f

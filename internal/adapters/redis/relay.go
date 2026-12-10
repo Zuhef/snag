@@ -83,7 +83,8 @@ const (
 	// OutcomeClosed: the connection ended before the reply reached the
 	// client.
 	OutcomeClosed
-	// OutcomeDropped: redis_drop discarded the reply and closed.
+	// OutcomeDropped: redis_drop closed the connection without relaying the
+	// command's reply.
 	OutcomeDropped
 	// OutcomeTerminated: redis_terminate closed before sending the command.
 	OutcomeTerminated
@@ -104,7 +105,8 @@ type Outcome struct {
 	// its delay or became uninspected before the command was sent, a bad
 	// byte or the end of the client's stream cut the request short, or the
 	// server's answer ruled it out (redis_watch_abort when DISCARD failed
-	// or showed no MULTI open, or the protocol version is unknown).
+	// or showed no MULTI open, or the protocol version is unknown), or a
+	// proxy error ended the connection before a redis_drop's reply arrived.
 	NotApplied bool
 	// Passthrough is the reason for OutcomePassthrough: a resp.Pass* reason
 	// of the command itself, or "framing" or "unsolicited" when the
@@ -295,8 +297,8 @@ func (s *stampReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// WriteTo keeps the kernel copy path of raw relays, which need no time and
-// flush the upstream writer before they start.
+// WriteTo copies raw relays without stamping each read: they need no time
+// and flush the upstream writer before they start.
 func (s *stampReader) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, s.r) }
 
 // benign reports whether err is an ordinary end of a connection.

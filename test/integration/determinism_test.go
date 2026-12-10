@@ -4,8 +4,10 @@ package integration
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,4 +107,77 @@ func TestDeterminism(t *testing.T) {
 		t.Errorf("seeds 42 and 43 produced identical decisions")
 	}
 	t.Logf("seed 42: %d faults of %d requests; seed 43 differs in %d decisions", faults, len(d1), diff)
+}
+
+// redisDecisionRun starts snag with seed in front of the test server, sends
+// the same commands on one connection and returns the positions (by
+// request ID order) of the faulted commands and the replies the client saw.
+func redisDecisionRun(t *testing.T, srv redisServer, seed int) (faulted []int, replies []string) {
+	t.Helper()
+	p := startSnag(t, yamlf(`version: 1
+seed: %d
+proxies:
+  - { name: cache, protocol: redis, listen: "127.0.0.1:0", upstream: "%s" }
+rules:
+  - name: flaky-get
+    proxy: cache
+    match: { redis_command: get }
+    trigger: { percent: 40 }
+    actions:
+      - redis_error: { preset: redis_loading }
+  - name: flaky-any
+    proxy: cache
+    trigger: { percent: 15 }
+    actions:
+      - redis_miss
+`, seed, srv.addr))
+	defer p.Stop()
+	e := &redisEnv{srv: srv, snag: p, addr: p.Addr("cache")}
+	c := e.dial(t, 2)
+	k := e.key(t, "k")
+	c.expect("+OK\r\n", "SET", k, "v")
+	since := e.lastSeq(t)
+	const n = 150
+	for i := 0; i < n; i++ {
+		if i%3 == 2 {
+			replies = append(replies, c.do("EXISTS", k))
+		} else {
+			replies = append(replies, c.do("GET", k))
+		}
+	}
+	evs := e.waitEvents(t, since, n, func(ev client.Event) bool {
+		return ev.Kind == client.KindFault || ev.Kind == client.KindPass
+	})
+	if len(evs) != n {
+		t.Fatalf("%d terminal events, want %d", len(evs), n)
+	}
+	slices.SortFunc(evs, func(a, b client.Event) int { return cmp.Compare(a.ReqID, b.ReqID) })
+	for i, ev := range evs {
+		if ev.Kind == client.KindFault {
+			faulted = append(faulted, i)
+		}
+	}
+	return faulted, replies
+}
+
+// TestRedisDeterminism checks that the same seed and the same command
+// sequence fault the same commands, and that another seed does not.
+func TestRedisDeterminism(t *testing.T) {
+	srv := redisFromEnv(t)
+	f1, r1 := redisDecisionRun(t, srv, 42)
+	f2, r2 := redisDecisionRun(t, srv, 42)
+	f3, r3 := redisDecisionRun(t, srv, 43)
+	if !slices.Equal(f1, f2) {
+		t.Errorf("same seed, faulted positions differ:\n%v\n%v", f1, f2)
+	}
+	if !slices.Equal(r1, r2) {
+		t.Errorf("same seed, client-visible replies differ")
+	}
+	if len(f1) == 0 || len(f1) == len(r1) {
+		t.Fatalf("degenerate decision sequence (%d faults of %d)", len(f1), len(r1))
+	}
+	if slices.Equal(f1, f3) || slices.Equal(r1, r3) {
+		t.Errorf("seeds 42 and 43 faulted the same commands")
+	}
+	t.Logf("seed 42: %d of %d commands faulted", len(f1), len(r1))
 }

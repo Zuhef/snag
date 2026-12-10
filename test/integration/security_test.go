@@ -3,12 +3,17 @@
 package integration
 
 import (
+	"bufio"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -266,3 +271,160 @@ proxies:
 		}
 	})
 }
+
+// ---- Redis ----
+
+// fakeUpstream is a loopback server standing in for Redis, run by handle
+// for each connection. Close ends every connection and waits for them.
+type fakeUpstream struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conns map[net.Conn]bool
+	wg    sync.WaitGroup
+}
+
+func startFakeUpstream(t testing.TB, handle func(c net.Conn)) *fakeUpstream {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &fakeUpstream{ln: ln, conns: map[net.Conn]bool{}}
+	u.wg.Add(1)
+	go func() {
+		defer u.wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			u.mu.Lock()
+			u.conns[c] = true
+			u.mu.Unlock()
+			u.wg.Add(1)
+			go func() {
+				defer u.wg.Done()
+				defer func() {
+					u.mu.Lock()
+					delete(u.conns, c)
+					u.mu.Unlock()
+					c.Close()
+				}()
+				handle(c)
+			}()
+		}
+	}()
+	t.Cleanup(u.Close)
+	return u
+}
+
+func (u *fakeUpstream) Addr() string { return u.ln.Addr().String() }
+
+// Open returns the number of connections the upstream holds.
+func (u *fakeUpstream) Open() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.conns)
+}
+
+func (u *fakeUpstream) Close() {
+	u.ln.Close()
+	u.mu.Lock()
+	for c := range u.conns {
+		c.Close()
+	}
+	u.mu.Unlock()
+	u.wg.Wait()
+}
+
+// readUpstreamCommand reads one multibulk request, discarding arguments
+// longer than 64 bytes, and returns its upper-cased name.
+func readUpstreamCommand(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(line, "*"), "\r\n"))
+	if err != nil || line[0] != '*' {
+		return "", fmt.Errorf("fake upstream: bad request line %q", line)
+	}
+	name := ""
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return "", err
+		}
+		l, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(hdr, "$"), "\r\n"), 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("fake upstream: bad bulk header %q", hdr)
+		}
+		if i == 0 && l <= 64 {
+			b := make([]byte, l+2)
+			if _, err := io.ReadFull(r, b); err != nil {
+				return "", err
+			}
+			name = strings.ToUpper(string(b[:l]))
+			continue
+		}
+		if _, err := io.CopyN(io.Discard, r, l+2); err != nil {
+			return "", err
+		}
+	}
+	return name, nil
+}
+
+// pongUpstream answers every request with +PONG.
+func pongUpstream(c net.Conn) {
+	r := bufio.NewReader(c)
+	for {
+		if _, err := readUpstreamCommand(r); err != nil {
+			return
+		}
+		if _, err := io.WriteString(c, "+PONG\r\n"); err != nil {
+			return
+		}
+	}
+}
+
+// snagGauges reads goroutines, open fds and heap from snag's /metrics.
+func snagGauges(t testing.TB, p *snagProc) (goroutines, fds, heap float64) {
+	t.Helper()
+	b, err := p.Client.Metrics(ctxFor(t, 10*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sumMetric(b, "go_goroutines"), sumMetric(b, "process_open_fds"), sumMetric(b, "go_memstats_heap_inuse_bytes")
+}
+
+// waitActive waits until snag reports n open client connections.
+func waitActive(t testing.TB, p *snagProc, n float64) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		a := activeConns(t, p)
+		if a == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("snag reports %g open connections, want %g", a, n)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// startRedisFakeSnag starts snag with one redis proxy, cache, in front of
+// upstream, with the rules given (YAML list items).
+func startRedisFakeSnag(t testing.TB, upstream, rules string) (*snagProc, string) {
+	t.Helper()
+	p := startSnag(t, yamlf(`version: 1
+seed: 3
+proxies:
+  - { name: cache, protocol: redis, listen: "127.0.0.1:0", upstream: "%s" }
+rules:
+%s`, upstream, rules))
+	return p, p.Addr("cache")
+}
+
+// raceBuild reports whether the snag binary was built with -race, which
+// multiplies its memory use, so memory bounds are only logged.
+func raceBuild() bool { return os.Getenv("SNAG_INTEG_BUILD_RACE") == "1" }

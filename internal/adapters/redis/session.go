@@ -96,7 +96,8 @@ type session struct {
 
 	in *stampReader        // frontend only: the client side of cr
 	cr *resp.CommandReader // frontend only
-	uw *bufio.Writer       // frontend only
+	uw *bufio.Writer       // frontend only: writes to up
+	up upstreamWriter      // frontend only
 	rr *resp.ReplyReader   // backend only
 	cw *bufio.Writer       // backend only
 
@@ -132,10 +133,11 @@ func newSession(ctx context.Context, r *Relay, id uint64, client net.Conn, in *s
 		upstream: upstream,
 		in:       in,
 		cr:       cr,
-		uw:       bufio.NewWriterSize(upstream, resp.BufferSize),
 		cw:       bufio.NewWriterSize(client, resp.BufferSize),
 		proto:    2,
+		up:       upstreamWriter{Conn: upstream},
 	}
+	s.uw = bufio.NewWriterSize(&s.up, resp.BufferSize)
 	in.w = s.uw
 	s.rr = resp.NewReplyReader(&flushReader{r: upstream, w: s.cw})
 	_, _ = rand.Read(s.nonce[:])
@@ -168,7 +170,16 @@ func (s *session) run() error {
 		s.finishSending()
 	} else {
 		_ = s.uw.Flush()
-		s.upstream.Close()
+		if !errors.Is(ferr, errEnded) && s.up.failed {
+			// The server answered what it read and closed without reading
+			// the rest, as Redis does after a bad request in a stream
+			// relayed uninspected: the replies it sent still go to the
+			// client, for a short while.
+			drain := time.AfterFunc(lingerTimeout, func() { s.upstream.Close() })
+			defer drain.Stop()
+		} else {
+			s.upstream.Close()
+		}
 		// If the client also stopped reading, a backend blocked writing
 		// to it must not wait forever.
 		_ = s.client.SetWriteDeadline(time.Now().Add(lingerTimeout))
@@ -183,20 +194,26 @@ func (s *session) run() error {
 	rest := s.takeAllLocked()
 	err, reported := s.err, s.reported
 	s.mu.Unlock()
-	s.settle(rest, OutcomeClosed, "")
-	if reported {
-		return nil
+	switch {
+	case reported:
+		err = nil
+	case err != nil:
+	case !benign(ferr):
+		err = ferr
+	case !benign(berr):
+		err = berr
 	}
 	if err != nil {
-		return err
+		// A proxy error ended the connection before a pending redis_drop
+		// was reached.
+		for i := range rest {
+			if rest[i].mode == modeDropAfter {
+				rest[i].notApplied = true
+			}
+		}
 	}
-	if !benign(ferr) {
-		return ferr
-	}
-	if !benign(berr) {
-		return berr
-	}
-	return nil
+	s.settle(rest, OutcomeClosed, "")
+	return err
 }
 
 // finishSending half-closes the upstream after the client's last request
@@ -320,7 +337,7 @@ func (s *session) settle(rest []entry, k OutcomeKind, reason string) {
 		e := &rest[i]
 		switch {
 		case !e.hasTok:
-		case e.kind == entCmd && e.mode == modeDropAfter && k == OutcomeClosed:
+		case e.kind == entCmd && e.mode == modeDropAfter && k == OutcomeClosed && !e.notApplied:
 			s.done(e, OutcomeDropped, "")
 		case e.kind == entOpaque && k == OutcomePassthrough:
 			s.done(e, k, e.reason)
@@ -726,7 +743,7 @@ func (s *session) rawUp(prefix []byte) error {
 	if err := s.uw.Flush(); err != nil {
 		return err
 	}
-	if _, err := io.Copy(s.upstream, s.cr.Reader()); err != nil {
+	if _, err := io.Copy(&s.up, s.cr.Reader()); err != nil {
 		return err
 	}
 	return io.EOF
@@ -1171,4 +1188,20 @@ func (f *nonceFilter) release() error {
 	}
 	f.sent = len(f.buf)
 	return f.s.cw.Flush()
+}
+
+// upstreamWriter is the upstream connection as the frontend writes to it:
+// it records whether a write failed, which tells a server that stopped
+// reading from a client that failed.
+type upstreamWriter struct {
+	net.Conn
+	failed bool
+}
+
+func (w *upstreamWriter) Write(p []byte) (int, error) {
+	n, err := w.Conn.Write(p)
+	if err != nil {
+		w.failed = true
+	}
+	return n, err
 }

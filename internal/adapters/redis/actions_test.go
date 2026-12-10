@@ -506,3 +506,35 @@ func TestNonceAtFaultedDiscard(t *testing.T) {
 		t.Fatalf("DISCARD outcome %+v", o)
 	}
 }
+
+// TestDropPendingAtProxyError: a redis_drop the relay never reached,
+// because a proxy error ended the connection first, is not reported as
+// carried out.
+func TestDropPendingAtProxyError(t *testing.T) {
+	checkLeaks(t)
+	srv := &redisLike{}
+	srv.extra = func(args [][]byte) (string, bool, bool) {
+		if substituteName.Match(args[0]) {
+			return "-ERR something else\r\n", true, true
+		}
+		return "", false, false
+	}
+	inj := &testInjector{command: func(c *resp.CommandInfo, _ []string) *Fault {
+		switch c.Name {
+		case "get":
+			return errInjected
+		case "incr":
+			return kindFault(rules.KindRedisDrop)
+		}
+		return nil
+	}}
+	h := newHarness(t, fakeServer(t, srv.serve), inj, Options{})
+	h.send(cmd("GET", "k") + cmd("INCR", "n"))
+	_ = h.expectEOF()
+	if err := h.wait(); !errors.Is(err, errMismatch) {
+		t.Fatalf("HandleConn: %v", err)
+	}
+	if o := inj.outcome(1); o.Kind != OutcomeClosed || !o.NotApplied {
+		t.Fatalf("INCR outcome %+v, want closed and not applied", o)
+	}
+}

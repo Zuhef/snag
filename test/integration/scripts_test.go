@@ -462,7 +462,7 @@ func TestIntegrationScript(t *testing.T) {
 			t.Fatalf("go test got password %q, want the random one", pw)
 		}
 		log := r.stubLog()
-		if !strings.Contains(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/... ./internal/resp/...") {
+		if !strings.Contains(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/... ./internal/...") {
 			t.Fatalf("go test arguments:\n%s", log)
 		}
 		if _, err := os.Stat(filepath.Join(pg, "data", "stub-running")); err == nil {

@@ -87,6 +87,8 @@
 // protocol error or the client's end are bounded by Options.ReplyWait, so
 // a client that hangs up during the first two waits closes at once only
 // when the server answers the half-close by closing, as Redis does.
+// Replies the server sent before it closed without reading the rest of the
+// client's stream still reach the client, for up to half a second.
 //
 // The Injector's Done is called exactly once for every token it returned,
 // whatever ends the connection, before HandleConn returns. A connection

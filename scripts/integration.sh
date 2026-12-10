@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the end-to-end tests in test/integration against the real snag binary,
-# and the live tests of internal/resp.
+# and the tests of internal/..., whose live tests use the same servers.
 #
 # Usage: scripts/integration.sh [extra go test flags...]
 #   SNAG_TEST_PG_DSN  Postgres for the pg tests (default: the server of
@@ -11,6 +11,16 @@
 #                     scripts/redis-test-server.sh, started and stopped the
 #                     same way when redis-server, or SNAG_REDIS_BIN, is
 #                     installed; without one the redis tests skip)
+#   SNAG_TEST_REDIS_TLS_URL, SNAG_TEST_REDIS_TLS_CA  a TLS-only Redis
+#                     (rediss://...) and its CA file for the upstream TLS
+#                     test (the CA file is required with the URL); without
+#                     the URL the test starts a TLS redis-server of its own
+#                     and skips only when there is none built with TLS
+#   SNAG_PYTHON       a Python with redis-py for the redis-py driver test,
+#                     which fails when it is missing or cannot import redis
+#                     (default: snag/venv/bin/python in the user's cache
+#                     directory, and the test skips when that one is not
+#                     usable)
 #   SNAG_SOAK         e.g. 2m to include the soak test
 # Examples:
 #   scripts/integration.sh
@@ -48,4 +58,4 @@ if [ -z "${SNAG_TEST_REDIS_URL:-}" ] && command -v "${SNAG_REDIS_BIN:-redis-serv
     echo "integration.sh: the test Redis did not start; the redis tests skip" >&2
   fi
 fi
-go test -tags integration -race -count=1 -timeout 30m "$@" ./test/integration/... ./internal/resp/...
+go test -tags integration -race -count=1 -timeout 30m "$@" ./test/integration/... ./internal/...

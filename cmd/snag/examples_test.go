@@ -1,11 +1,17 @@
 package main
 
 import (
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/zuhef/snag/internal/engine"
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -55,5 +61,75 @@ func TestExampleSnagYAMLCoversProtocols(t *testing.T) {
 		if !seen[p] {
 			t.Errorf("examples/snag.yaml has no %s proxy", p)
 		}
+	}
+}
+
+// TestExampleRedisProxyStarts runs examples/snag.yaml with the adapters
+// snag ships, on free ports: its redis proxy starts and relays a command
+// as Redis.
+func TestExampleRedisProxyStarts(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "snag.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := rules.Load(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo := startEcho(t)
+	redisProxies := 0
+	for i := range cfg.Proxies {
+		cfg.Proxies[i].Listen = "127.0.0.1:0"
+		if cfg.Proxies[i].Protocol == rules.ProtocolRedis {
+			cfg.Proxies[i].Upstream = echo
+			redisProxies++
+		}
+	}
+	if redisProxies == 0 {
+		t.Fatal("examples/snag.yaml has no redis proxy")
+	}
+	e, err := engine.New(cfg, engine.Options{Factories: factories(), ShutdownGrace: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err := e.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range e.Status() {
+		i := slices.IndexFunc(cfg.Proxies, func(p rules.ProxySpec) bool { return p.Name == st.Name })
+		if cfg.Proxies[i].Protocol != rules.ProtocolRedis {
+			continue
+		}
+		if !st.Listening || st.Error != "" {
+			t.Fatalf("%s: %+v", st.Name, st)
+		}
+		c, err := net.Dial("tcp", st.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		// The echo upstream answers PING with the command itself, a valid
+		// array reply.
+		const ping = "*1\r\n$4\r\nPING\r\n"
+		if _, err := io.WriteString(c, ping); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(ping))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != ping {
+			t.Fatalf("%s: got %q, %v", st.Name, got, err)
+		}
+		c.Close()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		evs := e.Bus().Recent(events.Query{Kind: events.KindPass, Limit: 100})
+		if len(evs) == redisProxies && evs[0].Protocol == "redis" && evs[0].Method == "ping" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pass events %+v", evs)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -126,12 +126,14 @@ type soakCounters struct {
 	resetOn              atomic.Bool
 	resetGraceUntil      atomic.Int64 // unix nanoseconds
 	pgOK, pgFault, pgErr atomic.Int64
+	redisOK, redisFault  atomic.Int64
+	redisErr             atomic.Int64
 }
 
 func (c *soakCounters) String() string {
-	return fmt.Sprintf("http ok=%d fault=%d err=%d | tcp echo ok=%d err=%d (unexplained by raw-reset %d) | pg ok=%d fault=%d err=%d",
+	return fmt.Sprintf("http ok=%d fault=%d err=%d | tcp echo ok=%d err=%d (unexplained by raw-reset %d) | pg ok=%d fault=%d err=%d | redis ok=%d fault=%d err=%d",
 		c.httpOK.Load(), c.httpFault.Load(), c.httpErr.Load(), c.tcpOK.Load(), c.tcpErr.Load(), c.tcpErrUnexpected.Load(),
-		c.pgOK.Load(), c.pgFault.Load(), c.pgErr.Load())
+		c.pgOK.Load(), c.pgFault.Load(), c.pgErr.Load(), c.redisOK.Load(), c.redisFault.Load(), c.redisErr.Load())
 }
 
 // tcpError records a TCP echo error and whether raw-reset explains it.
@@ -145,9 +147,9 @@ func (c *soakCounters) tcpError(t *testing.T, err error) {
 	}
 }
 
-// soakTraffic runs mixed HTTP, TCP and Postgres traffic until ctx ends and
-// closes every client connection before returning.
-func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.ConnConfig, cnt *soakCounters) {
+// soakTraffic runs mixed HTTP, TCP, Postgres and Redis traffic until ctx
+// ends and closes every client connection before returning.
+func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.ConnConfig, rd *redisServer, cnt *soakCounters) {
 	var wg sync.WaitGroup
 	webAddr, rawAddr := snag.Addr("web"), snag.Addr("raw")
 	tr := &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 8, DisableCompression: true}
@@ -259,8 +261,107 @@ func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.C
 			}()
 		}
 	}
+	if rd != nil {
+		addr := snag.Addr("cache")
+		for w := 0; w < 2; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for ctx.Err() == nil {
+					soakRedisConn(ctx, t, addr, *rd, w, cnt)
+				}
+			}(w)
+		}
+	}
 	wg.Wait()
 	tr.CloseIdleConnections()
+}
+
+// soakRedisConn opens one connection to the redis proxy and sends
+// pipelines of 60 mixed commands until ctx ends or 20 pipelines are done.
+// Every reply is checked against what the rules can produce; ECHO replies
+// carry their position, so a reply out of step counts as an error.
+func soakRedisConn(ctx context.Context, t *testing.T, addr string, srv redisServer, w int, cnt *soakCounters) {
+	fail := func(format string, a ...any) {
+		if ctx.Err() == nil && cnt.redisErr.Add(1) <= 5 {
+			t.Logf("redis soak: "+format, a...)
+		}
+	}
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		fail("dial: %v", err)
+		time.Sleep(50 * time.Millisecond)
+		return
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	r := bufio.NewReader(c)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(c, respCmd("AUTH", srv.user, srv.pass)+respCmd("SELECT", redisTestDB)); err != nil {
+		fail("login: %v", err)
+		return
+	}
+	for i := 0; i < 2; i++ {
+		if s, err := readFrame(r); err != nil || s != "+OK\r\n" {
+			fail("login reply %q, %v", s, err)
+			return
+		}
+	}
+	key := fmt.Sprintf("snag-soak:%d:%d", os.Getpid(), w)
+	for p := 0; p < 20 && ctx.Err() == nil; p++ {
+		var req strings.Builder
+		for i := 0; i < 10; i++ {
+			req.WriteString(respCmd("SET", key, "v"))
+			req.WriteString(respCmd("GET", key))
+			req.WriteString(respCmd("ECHO", strconv.Itoa(p*100+i)))
+			req.WriteString(respCmd("MULTI"))
+			req.WriteString(respCmd("INCR", key+":n"))
+			req.WriteString(respCmd("EXEC"))
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(c, req.String()); err != nil {
+			fail("write: %v", err)
+			return
+		}
+		for i := 0; i < 10; i++ {
+			var got [6]string
+			for j := range got {
+				s, err := readFrame(r)
+				if err != nil {
+					fail("read: %v", err)
+					return
+				}
+				got[j] = s
+			}
+			echo := strconv.Itoa(p*100 + i)
+			faulted := false
+			ok := got[0] == "+OK\r\n" && got[2] == "$"+strconv.Itoa(len(echo))+"\r\n"+echo+"\r\n" &&
+				got[3] == "+OK\r\n" && got[4] == "+QUEUED\r\n"
+			switch got[1] {
+			case "$1\r\nv\r\n":
+			case "$-1\r\n", "-LOADING Redis is loading the dataset in memory\r\n":
+				faulted = true
+			default:
+				ok = false
+			}
+			switch {
+			case got[5] == "*-1\r\n":
+				faulted = true
+			case !strings.HasPrefix(got[5], "*1\r\n:"):
+				ok = false
+			}
+			switch {
+			case !ok:
+				fail("replies out of step: %q", got)
+				return
+			case faulted:
+				cnt.redisFault.Add(1)
+			default:
+				cnt.redisOK.Add(1)
+			}
+		}
+	}
 }
 
 // quiesce waits until snag reports no open client connection.
@@ -318,12 +419,46 @@ func TestSoak(t *testing.T) {
 	} else {
 		t.Log("SNAG_TEST_PG_DSN not set: soak runs without Postgres traffic")
 	}
+	var rd *redisServer
+	redisProxy, redisRules := "", ""
+	if os.Getenv("SNAG_TEST_REDIS_URL") != "" {
+		srv := redisFromEnv(t)
+		rd = &srv
+		redisProxy = yamlf("  - { name: cache, protocol: redis, listen: \"127.0.0.1:0\", upstream: \"%s\" }\n", srv.addr)
+		redisRules = `
+  - name: redis-get-err
+    proxy: cache
+    match: { redis_command: get }
+    trigger: { percent: 5 }
+    actions:
+      - redis_error: { preset: redis_loading }
+  - name: redis-miss
+    proxy: cache
+    match: { redis_command: get }
+    trigger: { percent: 5 }
+    actions:
+      - redis_miss
+  - name: redis-abort
+    proxy: cache
+    match: { redis_command: exec }
+    trigger: { percent: 10 }
+    actions:
+      - redis_watch_abort
+  - name: redis-delay
+    proxy: cache
+    trigger: { percent: 10 }
+    actions:
+      - redis_delay: { ms: 1 }
+`
+	} else {
+		t.Log("SNAG_TEST_REDIS_URL not set: soak runs without Redis traffic")
+	}
 	snag := startSnag(t, yamlf(`version: 1
 seed: 2024
 proxies:
   - { name: web, protocol: http, listen: "127.0.0.1:0", upstream: "%s" }
   - { name: raw, protocol: tcp, listen: "127.0.0.1:0", upstream: "%s" }
-%srules:
+%s%srules:
   - name: web-delay
     proxy: web
     trigger: { percent: 20 }
@@ -349,7 +484,7 @@ proxies:
     enabled: false
     actions:
       - reset_peer: { after_ms: 200 }
-%s`, up.Addr(), echo.Addr(), pgProxy, pgRules))
+%s%s`, up.Addr(), echo.Addr(), pgProxy, redisProxy, pgRules, redisRules))
 	if pgCfg != nil {
 		host, port, _ := net.SplitHostPort(snag.Addr("db"))
 		p, _ := strconv.Atoi(port)
@@ -360,7 +495,7 @@ proxies:
 
 	// Warm up, then take the baseline with no client connection open.
 	warm, cancelWarm := context.WithTimeout(context.Background(), 10*time.Second)
-	soakTraffic(warm, t, snag, pgCfg, cnt)
+	soakTraffic(warm, t, snag, pgCfg, rd, cnt)
 	cancelWarm()
 	if a := quiesce(t, snag); a != 0 {
 		t.Fatalf("after warmup snag still reports %g active connections", a)
@@ -368,6 +503,7 @@ proxies:
 	base := sampleProc(t, snag.PID, "baseline")
 	base.Active = 0
 	t.Log(base)
+	baseG, _, _ := snagGauges(t, snag)
 
 	// Main phase: traffic plus a controller that toggles rules and moves
 	// sliders every second.
@@ -383,6 +519,9 @@ proxies:
 		toggleable := []string{"web-abort", "web-trunc", "raw-reset"}
 		if pgCfg != nil {
 			toggleable = append(toggleable, "db-err")
+		}
+		if rd != nil {
+			toggleable = append(toggleable, "redis-get-err", "redis-abort")
 		}
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
@@ -425,14 +564,16 @@ proxies:
 			} else {
 				toggles.Add(1)
 			}
-			for _, pt := range []struct {
-				rule  string
-				patch string
-			}{
+			type slider struct{ rule, patch string }
+			sliders := []slider{
 				{"web-delay", fmt.Sprintf(`{"actions":[{"delay":{"ms":%d}}]}`, 1+rng.IntN(20))},
 				{"raw-lat", fmt.Sprintf(`{"actions":[{"latency":{"ms":%d}}]}`, 1+rng.IntN(5))},
 				{"web-abort", fmt.Sprintf(`{"trigger":{"percent":%d}}`, 1+rng.IntN(10))},
-			} {
+			}
+			if rd != nil {
+				sliders = append(sliders, slider{"redis-delay", fmt.Sprintf(`{"actions":[{"redis_delay":{"ms":%d}}]}`, 1+rng.IntN(3))})
+			}
+			for _, pt := range sliders {
 				var patch map[string]any
 				if err := json.Unmarshal([]byte(pt.patch), &patch); err != nil {
 					t.Error(err)
@@ -448,7 +589,7 @@ proxies:
 			ccancel()
 		}
 	}()
-	soakTraffic(ctx, t, snag, pgCfg, cnt)
+	soakTraffic(ctx, t, snag, pgCfg, rd, cnt)
 	ctlWG.Wait()
 	if mid.Label != "" {
 		// Taken while traffic runs: open client connections hold fds, so
@@ -468,6 +609,11 @@ proxies:
 	end := sampleProc(t, snag.PID, "end")
 	end.Active = a
 	t.Log(end)
+	endG, _, _ := snagGauges(t, snag)
+	t.Logf("goroutines: baseline %g, end %g", baseG, endG)
+	if endG > baseG+8 {
+		t.Errorf("goroutine count grew from %g to %g", baseG, endG)
+	}
 	t.Logf("traffic: %s", cnt)
 	t.Logf("controller: %d toggles, %d slider PATCHes, %d errors", toggles.Load(), patches.Load(), ctlErrs.Load())
 
@@ -488,6 +634,12 @@ proxies:
 	}
 	if cnt.pgErr.Load() != 0 {
 		t.Errorf("%d unexpected Postgres errors", cnt.pgErr.Load())
+	}
+	if rd != nil && (cnt.redisOK.Load() == 0 || cnt.redisFault.Load() == 0) {
+		t.Errorf("Redis traffic made no progress or saw no fault: %s", cnt)
+	}
+	if cnt.redisErr.Load() != 0 {
+		t.Errorf("%d unexpected Redis errors", cnt.redisErr.Load())
 	}
 	if d := end.FDs - base.FDs; d > 4 {
 		t.Errorf("fd count grew from %d to %d", base.FDs, end.FDs)
