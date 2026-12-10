@@ -73,6 +73,40 @@ type Event struct {
 	// an earlier response that told the client to wait, or its own
 	// response armed a deadline, or both. Publish treats it as immutable.
 	RetryAfter *RetryAfterInfo `json:"retry_after,omitempty"`
+	// SSE is set on the terminal event of an HTTP request whose
+	// event-stream response an sse_* action worked on, or declined to
+	// (see SSEInfo.Passthrough). Publish treats it as immutable.
+	SSE *SSEInfo `json:"sse,omitempty"`
+}
+
+// SSEInfo is what the event-stream stage did to a response. Counts are of
+// data events (blocks with at least one data field); comments and other
+// blocks pass untouched and are not counted.
+type SSEInfo struct {
+	// EventsIn counts the upstream data events parsed.
+	EventsIn int64 `json:"events_in"`
+	// EventsOut counts the data events written to the client,
+	// duplicates and an injected error included.
+	EventsOut  int64 `json:"events_out"`
+	Dropped    int64 `json:"dropped,omitempty"`
+	Duplicated int64 `json:"duplicated,omitempty"`
+	Stripped   int64 `json:"stripped,omitempty"`
+	// DelayedMS is the total time events were held back.
+	DelayedMS float64 `json:"delayed_ms,omitempty"`
+	// ErrorInjected is "<provider>/<type or code>" of an injected error
+	// event (at most 64 bytes).
+	ErrorInjected string `json:"error_injected,omitempty"`
+	// Cut is why snag ended the stream: events (sse_truncate), time
+	// (sse_disconnect) or error (sse_error).
+	Cut string `json:"cut,omitempty"`
+	// End is how snag ended the stream: clean or abort.
+	End string `json:"end,omitempty"`
+	// Passthrough is why the rest of the stream (or all of it) was passed
+	// on untouched: encoded (compressed body), oversize (an event over
+	// the per-event limit), budget (the process-wide event buffer budget
+	// was used up), panic (panic mode turned on) or rule_inactive (the
+	// rules were disabled, changed, deleted or expired).
+	Passthrough string `json:"passthrough,omitempty"`
 }
 
 // RetryAfterInfo is what the Retry-After checker recorded for a request.

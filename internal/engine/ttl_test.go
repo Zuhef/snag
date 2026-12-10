@@ -247,6 +247,41 @@ func TestStaleTimerGenerationDoesNotDeleteRenewedRule(t *testing.T) {
 	}
 }
 
+// Work in flight (an event stream, a Retry-After entry) reads a rule's
+// generation when its request arrives and stops applying the rule once
+// RuleActive reports false for it, checking for changes by rule set
+// pointer. Expiry swaps in a new rule set in which the expired rule's
+// generation is no longer active while other rules keep theirs, and a rule
+// added back under the same name does not revive it.
+func TestExpiryEndsRuleGeneration(t *testing.T) {
+	e, fc := ttlEngine(t, ttlBase+ttlRuleYAML("keep", "")+ttlRuleYAML("r", ", ttl: 200ms"), Options{})
+	rs0 := e.RuleSet()
+	gr, gk := rs0.RuleGen("r"), rs0.RuleGen("keep")
+	if !rs0.RuleActive("r", gr) || !rs0.RuleActive("keep", gk) {
+		t.Fatal("rules not active before the deadline")
+	}
+	fc.Advance(199 * time.Millisecond)
+	if e.RuleSet() != rs0 {
+		t.Fatal("rule set replaced before the deadline")
+	}
+	fc.Advance(time.Millisecond)
+	rs1 := e.RuleSet()
+	if rs1 == rs0 {
+		t.Fatal("rule set not replaced at the deadline")
+	}
+	if rs1.RuleActive("r", gr) {
+		t.Fatal("expired rule still active")
+	}
+	if !rs1.RuleActive("keep", gk) {
+		t.Fatal("rule without a deadline no longer active")
+	}
+	addRule(t, e, `{name: r, proxy: '*', actions: [refuse]}`)
+	rs2 := e.RuleSet()
+	if rs2.RuleActive("r", gr) || !rs2.RuleActive("r", rs2.RuleGen("r")) {
+		t.Fatal("re-added rule shares the expired rule's generation")
+	}
+}
+
 func TestNothingDueNoCommit(t *testing.T) {
 	e, fc := ttlEngine(t, ttlBase+ttlRuleYAML("r", ", ttl: 1h"), Options{})
 	v, n := e.Version(), len(configEvents(e))

@@ -136,6 +136,28 @@ export interface SnagEvent {
   upstream_error?: boolean;
   /** Retry-After bookkeeping for proxies covered by the retry_after block. */
   retry_after?: RetryAfterInfo;
+  /** What the event-stream (sse_*) stage did to the response. */
+  sse?: SSEInfo;
+}
+
+export interface SSEInfo {
+  /** Upstream data events parsed. */
+  events_in: number;
+  /** Data events written to the client, duplicates and an injected error included. */
+  events_out: number;
+  dropped?: number;
+  duplicated?: number;
+  stripped?: number;
+  /** Total time events were held back. */
+  delayed_ms?: number;
+  /** "<provider>/<type or code>" of an injected error event. */
+  error_injected?: string;
+  /** Why snag ended the stream: events, time or error. */
+  cut?: string;
+  /** How snag ended the stream: clean or abort. */
+  end?: string;
+  /** Why the stream passed through untouched: encoded, oversize, budget, panic or rule_inactive. */
+  passthrough?: string;
 }
 
 export interface RetryAfterInfo {

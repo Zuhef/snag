@@ -604,3 +604,36 @@ func TestCaptureConcurrentStreamed(t *testing.T) {
 		clientBodies[string(after)]--
 	}
 }
+
+// TestNestedTruncateProbeThroughCorrupt: on a body of unknown length with
+// three nested truncates and a corrupt_body between the outer two, the
+// outer truncate's probe reads one byte through the inner truncates and
+// the corrupt_body beneath them, which counts it as a flip (only on an
+// event stream is the probe handed down without a byte).
+func TestNestedTruncateProbeThroughCorrupt(t *testing.T) {
+	up := captureUpstream(t, nil, nil, nil)
+	for _, capture := range []bool{false, true} {
+		var opts []harnessOpts
+		if capture {
+			opts = append(opts, harnessOpts{log: rulesLog(true, 4096)})
+		}
+		hs := newHarness(t, up.Listener.Addr().String(), `
+  - {name: n100, proxy: web, match: {path: /chunked/n100}, actions: [{truncate: {bytes: 40}}, {corrupt_body: {percent_bytes: 100}}, {truncate: {bytes: 30}}, {truncate: {bytes: 10}}]}
+  - {name: n30, proxy: web, match: {path: /chunked/n30}, actions: [{truncate: {bytes: 40}}, {corrupt_body: {percent_bytes: 30}}, {truncate: {bytes: 30}}, {truncate: {bytes: 10}}]}
+`, opts...)
+		for i, c := range []struct {
+			path, body, applied, detail string
+		}{
+			{"/chunked/n100", "\x98\xc0\x8cc\xb0\x894^\x81\b", "corrupt_body,truncate", "corrupt_body 11 bytes; truncate at 10 bytes"},
+			// Two flips reach the client; the third is of the probed byte.
+			{"/chunked/n30", "ab\xd4defghqj", "corrupt_body,truncate", "corrupt_body 3 bytes; truncate at 10 bytes"},
+		} {
+			_, got, err := get(t, hs, c.path)
+			e := hs.rec.waitTerminals(t, i+1)[i]
+			if !errors.Is(err, io.ErrUnexpectedEOF) || string(got) != c.body ||
+				strings.Join(appliedKinds(e), ",") != c.applied || e.Detail != c.detail {
+				t.Errorf("capture %v %s: body %q err %v applied %s detail %q", capture, c.path, got, err, strings.Join(appliedKinds(e), ","), e.Detail)
+			}
+		}
+	}
+}

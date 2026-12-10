@@ -212,9 +212,9 @@ func NewBus(opts Options) (*Bus, error) {
 // count every entry, but filters only see the kept ones.
 //
 // Publish copies e.Applied and e.Body, so the caller may reuse them;
-// e.RetryAfter is kept as given and must not be modified afterwards. The
-// event delivered to subscribers and returned by Recent is shared and must
-// be treated as read-only. Publish after Close does nothing.
+// e.RetryAfter and e.SSE are kept as given and must not be modified
+// afterwards. The event delivered to subscribers and returned by Recent is
+// shared and must be treated as read-only. Publish after Close does nothing.
 func (b *Bus) Publish(e Event) {
 	e.Detail = TruncateDetail(e.Detail)
 	e.Path = truncateClean(e.Path, MaxPathBytes)

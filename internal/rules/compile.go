@@ -370,6 +370,8 @@ func expandAction(a Action, defDir Direction) []Action {
 		if p.Message == "" {
 			p.Message = "simulated error injected by snag"
 		}
+	default:
+		expandSSE(&a)
 	}
 	return []Action{a}
 }

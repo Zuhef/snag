@@ -60,8 +60,10 @@ var networkProfiles = []NetworkProfile{
 // HTTPPreset is a named HTTP fault. Trigger and Actions are YAML fragments
 // in the snag rule schema: Trigger is a trigger object ("" means always) and
 // Actions is a list of actions. Response bodies are minimal and marked as
-// simulated, except where the preset reproduces a documented body exactly;
-// every preset also sets an X-Snag-Simulated response header.
+// simulated, except where the preset reproduces a documented body exactly.
+// Every preset that answers for the upstream or changes the response body
+// (an abort or an sse_* action) also sets an X-Snag-Simulated response
+// header; a preset that only delays, such as http-slow-response, does not.
 type HTTPPreset struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -144,6 +146,49 @@ var httpPresets = []HTTPPreset{
     body: '{"message":"You have exceeded a secondary rate limit (simulated by snag)."}'
     retry_after_s: 60
     headers: {X-Snag-Simulated: "true"}`,
+	},
+	{
+		Name: "openai-stream-error",
+		Description: "Simulated OpenAI Chat Completions stream that fails after 3 events with an " +
+			"error event (server_error) and ends cleanly.",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_error: {provider: openai, after_events: 3}`,
+	},
+	{
+		Name: "openai-stream-cut",
+		Description: "OpenAI Chat Completions stream cut after 5 events: the data: [DONE] " +
+			"marker is removed and the stream ends cleanly, so the client sees an unfinished answer.",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_strip_done: {markers: [done]}
+- sse_truncate: {after_events: 5, end: clean}`,
+	},
+	{
+		Name: "openai-responses-stream-error",
+		Description: "Simulated OpenAI Responses API stream that fails after 3 events with an " +
+			"error event (server_error) and ends cleanly.",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_error: {provider: openai-responses, after_events: 3}`,
+	},
+	{
+		Name: "anthropic-stream-overloaded",
+		Description: "Simulated Anthropic Messages stream that fails after 3 events with an " +
+			"overloaded_error error event, as the API sends when overloaded mid-stream.",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_error: {provider: anthropic, type: overloaded_error, message: Overloaded, after_events: 3}`,
+	},
+	{
+		Name: "anthropic-stream-cut",
+		Description: "Anthropic Messages stream whose connection is closed abruptly after 5 " +
+			"events, without the terminating chunk.",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_truncate: {after_events: 5, end: abort}`,
+	},
+	{
+		Name: "llm-stream-slow",
+		Description: "Slow LLM token stream: the first event is held back 5s, every later " +
+			"one 250ms (+/- 100ms).",
+		Actions: `- set_headers: {response: {X-Snag-Simulated: "true"}}
+- sse_delay: {first_ms: 5000, each_ms: 250, jitter_ms: 100}`,
 	},
 }
 

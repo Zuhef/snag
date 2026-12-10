@@ -18,6 +18,8 @@ const (
 	maxCountUI = 1 << 53
 	maxInt64F  = 9.2e18
 	maxReqs    = 1_000_000_000
+	// sseMaxAfterEvents is the largest sse_truncate.after_events.
+	sseMaxAfterEvents = 1_000_000
 )
 
 // knob is one adjustable numeric parameter of a rule: a field of one of
@@ -234,6 +236,27 @@ func actionKnobs(i int, a client.Action) []knob {
 			msKnob(i, "pg_delay.jitter_ms", 5000, func(a *client.Action) int { return a.PGDelay.JitterMS },
 				func(a *client.Action, v int) { a.PGDelay.JitterMS = v }),
 		}
+	case a.SSEDelay != nil:
+		return []knob{
+			msKnob(i, "sse_delay.first_ms", 10000, func(a *client.Action) int { return a.SSEDelay.FirstMS },
+				func(a *client.Action, v int) { a.SSEDelay.FirstMS = v }),
+			msKnob(i, "sse_delay.each_ms", 2000, func(a *client.Action) int { return a.SSEDelay.EachMS },
+				func(a *client.Action, v int) { a.SSEDelay.EachMS = v }),
+		}
+	case a.SSETruncate != nil:
+		return []knob{{label: "sse_truncate.after_events", max: sseMaxAfterEvents, uiMax: 100, step: 1, integer: true, action: i,
+			get: func(r *client.Rule) float64 {
+				if n := act(r).SSETruncate.AfterEvents; n != nil {
+					return float64(*n)
+				}
+				return 0
+			},
+			set: func(r *client.Rule, v float64) { n := int(v); act(r).SSETruncate.AfterEvents = &n }}}
+	case a.SSEDisconnect != nil:
+		k := msKnob(i, "sse_disconnect.after_ms", 30000, func(a *client.Action) int { return a.SSEDisconnect.AfterMS },
+			func(a *client.Action, v int) { a.SSEDisconnect.AfterMS = v })
+		k.min = 1
+		return []knob{k}
 	}
 	return nil
 }
@@ -404,6 +427,26 @@ func actionSummary(a client.Action) string {
 		return "pg_error"
 	case a.PGDelay != nil:
 		return fmt.Sprintf("pg_delay %dms", a.PGDelay.MS)
+	case a.SSETruncate != nil:
+		if n := a.SSETruncate.AfterEvents; n != nil {
+			return fmt.Sprintf("sse_truncate after %d events", *n)
+		}
+		return "sse_truncate"
+	case a.SSEDisconnect != nil:
+		return fmt.Sprintf("sse_disconnect after %dms", a.SSEDisconnect.AfterMS)
+	case a.SSEDelay != nil:
+		return fmt.Sprintf("sse_delay %dms first, %dms each", a.SSEDelay.FirstMS, a.SSEDelay.EachMS)
+	case a.SSEDrop != nil:
+		return "sse_drop " + sseSelect(a.SSEDrop.Percent, a.SSEDrop.EveryNth)
+	case a.SSEDuplicate != nil:
+		return "sse_duplicate " + sseSelect(a.SSEDuplicate.Percent, a.SSEDuplicate.EveryNth)
+	case a.SSEStripDone != nil:
+		if len(a.SSEStripDone.Markers) > 0 {
+			return "sse_strip_done " + strings.Join(a.SSEStripDone.Markers, ",")
+		}
+		return "sse_strip_done"
+	case a.SSEError != nil:
+		return fmt.Sprintf("sse_error %s after %d events", a.SSEError.Provider, a.SSEError.AfterEvents)
 	}
 	return string(a.Kind())
 }
@@ -415,4 +458,16 @@ func actionsSummary(as []client.Action) string {
 		parts = append(parts, actionSummary(a))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// sseSelect describes the percent or every_nth choice of sse_drop and
+// sse_duplicate.
+func sseSelect(pct *float64, nth *int64) string {
+	switch {
+	case pct != nil:
+		return fmtNum(*pct) + "%"
+	case nth != nil:
+		return fmt.Sprintf("every %d", *nth)
+	}
+	return ""
 }

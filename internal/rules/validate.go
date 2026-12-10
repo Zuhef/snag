@@ -528,6 +528,9 @@ func checkHeaderList(errs *ValidationErrors, path string, l []string) {
 }
 
 func validateActionParams(path string, a *Action, target Protocol, wildcard bool, errs *ValidationErrors) {
+	if validateSSEAction(path, a, errs) {
+		return
+	}
 	switch {
 	case a.Latency != nil:
 		p := a.Latency

@@ -115,6 +115,24 @@ const ms = (key: string, label: string, max: number, knob = true, required = fal
   required,
 });
 
+function sseEnd(dflt: 'clean' | 'abort'): ParamDef {
+  return {
+    key: 'end',
+    label: 'End',
+    type: 'select',
+    options: [
+      { value: '', label: `${dflt} (default)` },
+      { value: 'clean', label: 'clean (chunked end)' },
+      { value: 'abort', label: 'abort (close the connection)' },
+    ],
+  };
+}
+
+const SSE_SELECT: ParamDef[] = [
+  { key: 'percent', label: 'Percent of events', type: 'float', min: 0, max: 100, step: 0.5, unit: '%' },
+  { key: 'every_nth', label: 'Every Nth event', type: 'int', min: 1, max: 50, step: 1 },
+];
+
 export const ACTIONS: ActionDef[] = [
   {
     kind: 'latency',
@@ -376,6 +394,82 @@ export const ACTIONS: ActionDef[] = [
     params: [ms('ms', 'Delay', 10000, true, true), ms('jitter_ms', 'Jitter', 5000)],
   },
   { kind: 'pg_terminate', label: 'Postgres terminate', phase: 'statement', protocols: ['pg'], help: 'Send FATAL 57P01, then close.', params: [] },
+  {
+    kind: 'sse_truncate',
+    label: 'Stream: truncate',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'End an event stream (text/event-stream) after N data events.',
+    params: [
+      { key: 'after_events', label: 'After events', type: 'int', min: 0, max: 100, step: 1, knob: true, required: true },
+      sseEnd('abort'),
+    ],
+  },
+  {
+    kind: 'sse_disconnect',
+    label: 'Stream: disconnect',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'End an event stream a time after the response started, on an event boundary.',
+    params: [{ ...ms('after_ms', 'After', 30000, true, true), min: 1 }, sseEnd('abort')],
+  },
+  {
+    kind: 'sse_delay',
+    label: 'Stream: delay events',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'Hold back the first event and every later one of an event stream.',
+    params: [ms('first_ms', 'First event', 10000), ms('each_ms', 'Each later event', 2000), ms('jitter_ms', 'Jitter', 1000, false), DIST],
+  },
+  {
+    kind: 'sse_drop',
+    label: 'Stream: drop events',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'Leave out data events of an event stream (set a percent or every Nth).',
+    params: SSE_SELECT,
+  },
+  {
+    kind: 'sse_duplicate',
+    label: 'Stream: duplicate events',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'Send data events of an event stream twice (set a percent or every Nth).',
+    params: SSE_SELECT,
+  },
+  {
+    kind: 'sse_strip_done',
+    label: 'Stream: strip end marker',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'Remove the end-of-stream events: data: [DONE], message_stop, response.completed.',
+    params: [{ key: 'markers', label: 'Markers', type: 'list', hint: 'One per line: done, message_stop, response.completed (empty: done and message_stop)' }],
+  },
+  {
+    kind: 'sse_error',
+    label: 'Stream: inject error',
+    phase: 'request',
+    protocols: ['http'],
+    help: 'Send a provider-shaped error event after N data events, then end the stream.',
+    params: [
+      {
+        key: 'provider',
+        label: 'Provider',
+        type: 'select',
+        required: true,
+        options: [
+          { value: 'openai', label: 'OpenAI Chat Completions' },
+          { value: 'openai-responses', label: 'OpenAI Responses' },
+          { value: 'anthropic', label: 'Anthropic Messages' },
+        ],
+      },
+      { key: 'after_events', label: 'After events', type: 'int', min: 0, max: 100, step: 1 },
+      sseEnd('clean'),
+      { key: 'type', label: 'Error type', type: 'text', hint: 'Default: the provider\'s usual type' },
+      { key: 'code', label: 'Error code', type: 'text', hint: 'OpenAI providers only' },
+      { key: 'message', label: 'Message', type: 'text' },
+    ],
+  },
 ];
 
 const BY_KIND = new Map(ACTIONS.map((a) => [a.kind, a]));
@@ -489,7 +583,27 @@ export function actionSummary(a: Action): string {
       return `corrupt ${n('percent') ?? 0}% of chunks`;
     case 'rate_limit':
       return `rate limit ${n('requests') ?? 0}/${String(p.per ?? '')}`;
+    case 'sse_truncate':
+      return `stream cut after ${n('after_events') ?? 0} events`;
+    case 'sse_disconnect':
+      return `stream cut after ${n('after_ms') ?? 0} ms`;
+    case 'sse_delay':
+      return `stream delay ${n('first_ms') ?? 0} ms, then ${n('each_ms') ?? 0} ms${p.jitter_ms ? ` ±${n('jitter_ms')}` : ''}`;
+    case 'sse_drop':
+    case 'sse_duplicate': {
+      const verb = kind === 'sse_drop' ? 'drop' : 'duplicate';
+      return p.percent !== undefined ? `stream ${verb} ${n('percent')}% of events` : `stream ${verb} every ${ordinalEvent(p.every_nth)}`;
+    }
+    case 'sse_strip_done':
+      return 'stream strip end marker';
+    case 'sse_error':
+      return `stream ${String(p.provider ?? '')} error after ${n('after_events') ?? 0} events`;
     default:
       return kind.replace(/_/g, ' ');
   }
+}
+
+function ordinalEvent(v: unknown): string {
+  const n = typeof v === 'number' ? v : 0;
+  return n === 1 ? 'event' : `${ordinal(n)} event`;
 }

@@ -143,3 +143,38 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 		t.Error("List() leaked internal storage")
 	}
 }
+
+func TestStreamPresets(t *testing.T) {
+	want := map[string][]string{
+		"openai-stream-error":           {"sse_error: {provider: openai, after_events: 3}"},
+		"openai-stream-cut":             {"sse_strip_done: {markers: [done]}", "sse_truncate: {after_events: 5, end: clean}"},
+		"openai-responses-stream-error": {"sse_error: {provider: openai-responses, after_events: 3}"},
+		"anthropic-stream-overloaded":   {"provider: anthropic, type: overloaded_error, message: Overloaded, after_events: 3"},
+		"anthropic-stream-cut":          {"sse_truncate: {after_events: 5, end: abort}"},
+		"llm-stream-slow":               {"sse_delay: {first_ms: 5000, each_ms: 250, jitter_ms: 100}"},
+	}
+	for name, parts := range want {
+		p, ok := HTTP(name)
+		if !ok {
+			t.Fatalf("missing HTTP preset %q", name)
+		}
+		for _, part := range parts {
+			if !strings.Contains(p.Actions, part) {
+				t.Errorf("%s: missing %q in\n%s", name, part, p.Actions)
+			}
+		}
+	}
+	// Every preset that answers for the upstream or changes the stream
+	// marks the response as simulated, with its first action.
+	for _, p := range HTTPPresets() {
+		if !strings.Contains(p.Actions, "abort") && !strings.Contains(p.Actions, "sse_") {
+			continue
+		}
+		if !strings.Contains(p.Actions, "X-Snag-Simulated") {
+			t.Errorf("%s: not marked simulated", p.Name)
+		}
+		if strings.Contains(p.Actions, "sse_") && !strings.HasPrefix(p.Actions, `- set_headers: {response: {X-Snag-Simulated: "true"}}`) {
+			t.Errorf("%s: the stream preset does not set the header first:\n%s", p.Name, p.Actions)
+		}
+	}
+}

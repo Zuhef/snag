@@ -97,6 +97,7 @@ func (a Action) DeepCopy() Action {
 		PGDelay:      clonePtr(a.PGDelay),
 		PGTerminate:  clonePtr(a.PGTerminate),
 	}
+	deepCopySSE(a, &out)
 	if a.Abort != nil {
 		ab := *a.Abort
 		ab.Headers = maps.Clone(a.Abort.Headers)

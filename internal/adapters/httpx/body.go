@@ -52,13 +52,20 @@ func (h *handler) shapeResponse(st *reqState, resp *http.Response) error {
 	resp.Body = &upstreamBody{ReadCloser: resp.Body, h: h, st: st}
 	var r io.Reader
 	orig := resp.Body
+	src := io.Reader(orig)
+	if sr := h.startSSE(st, resp, src); sr != nil {
+		src = sr
+	}
 	if len(st.bodyOps) > 0 {
 		var err error
-		if r, err = h.mutateBody(st, resp); err != nil {
+		if r, err = h.mutateBodyFrom(st, resp, src); err != nil {
 			return err
 		}
 	} else {
-		r = orig
+		r = src
+	}
+	if st.sseEngaged() && st.after != nil {
+		r = io.TeeReader(r, st.after)
 	}
 	for _, s := range st.delayBodyOps {
 		r = &delayBodyReader{r: r, st: st, s: s, after: s.act.DelayBody.AfterBytes, d: time.Duration(s.act.DelayBody.MS) * time.Millisecond}
@@ -80,10 +87,15 @@ func hasBody(resp *http.Response) bool {
 	return resp.Body != nil && resp.Body != http.NoBody
 }
 
-// mutateBody sets up truncate, corrupt_body and json_mutate for resp and
-// returns the reader of the body to send.
+// mutateBody is mutateBodyFrom on resp.Body.
 func (h *handler) mutateBody(st *reqState, resp *http.Response) (io.Reader, error) {
-	orig := resp.Body
+	return h.mutateBodyFrom(st, resp, resp.Body)
+}
+
+// mutateBodyFrom sets up truncate, corrupt_body and json_mutate for resp,
+// reading the body from src, and returns the reader of the body to send.
+func (h *handler) mutateBodyFrom(st *reqState, resp *http.Response, src io.Reader) (io.Reader, error) {
+	orig := src
 	// json_mutate only applies to identity-encoded JSON.
 	ops := make([]*step, 0, len(st.bodyOps))
 	needBuffer := false
@@ -105,6 +117,11 @@ func (h *handler) mutateBody(st *reqState, resp *http.Response) (io.Reader, erro
 					length = min(length, *t.Bytes)
 				}
 			} else if length < 0 {
+				if st.sseEngaged() {
+					// An event stream is never buffered.
+					st.notes = append(st.notes, "truncate: fraction needs a known length on an event stream; not applied")
+					continue
+				}
 				needBuffer = true
 			}
 		}
@@ -113,14 +130,14 @@ func (h *handler) mutateBody(st *reqState, resp *http.Response) (io.Reader, erro
 	if len(ops) == 0 {
 		return orig, nil
 	}
-	if st.capture > 0 {
+	if st.capture > 0 && st.before == nil {
 		st.before = &capture{max: st.capture}
 		st.after = &capture{max: st.capture}
 	}
 	if needBuffer {
 		return h.bufferedBody(st, resp, ops)
 	}
-	return h.streamedBody(st, resp, ops), nil
+	return h.streamedBody(st, resp, ops, src), nil
 }
 
 // bufferedBody reads the whole body (up to MaxMutateBytes) and applies
@@ -240,11 +257,13 @@ func readCapped(r io.Reader, hint int64, limit int) ([]byte, error) {
 
 // streamedBody chains streaming readers for corrupt_body and truncate.
 // Callers guarantee that every fraction truncate sees a known length.
-func (h *handler) streamedBody(st *reqState, resp *http.Response, ops []*step) io.Reader {
-	var r io.Reader = resp.Body
+func (h *handler) streamedBody(st *reqState, resp *http.Response, ops []*step, src io.Reader) io.Reader {
+	r := src
 	length := resp.ContentLength // -1 when unknown
 	var onCut func()
-	if st.before != nil {
+	// On an event stream the Before capture sits under the event stage
+	// and nothing is read ahead after a cut.
+	if st.before != nil && !st.sseEngaged() {
 		src := &beforeReader{r: r, c: st.before}
 		r = src
 		origLen := length
@@ -277,7 +296,7 @@ func (h *handler) streamedBody(st *reqState, resp *http.Response, ops []*step) i
 		}
 	}
 	setLength(resp, declared, declared >= 0)
-	if st.after != nil {
+	if st.after != nil && !st.sseEngaged() {
 		r = io.TeeReader(r, st.after)
 	}
 	return r
@@ -452,7 +471,7 @@ type upstreamBody struct {
 
 func (u *upstreamBody) Read(p []byte) (int, error) {
 	n, err := u.ReadCloser.Read(p)
-	if err != nil && err != io.EOF && u.st.ctx.Err() == nil && !u.st.readingAhead {
+	if err != nil && err != io.EOF && u.st.ctx.Err() == nil && !u.st.readingAhead && !u.st.sseCut.Load() {
 		u.h.upstreamFailed(u.st, err)
 	}
 	return n, err
@@ -501,12 +520,11 @@ func (t *truncReader) Read(p []byte) (int, error) {
 	if t.n <= 0 {
 		if !t.known {
 			// Probe whether the body continues past the cut.
-			var one [1]byte
 			src := t.probe
 			if src == nil {
 				src = t.r
 			}
-			k, err := io.ReadAtLeast(src, one[:], 1)
+			k, err := probeMore(src)
 			if k == 0 {
 				if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
 					err = io.EOF
@@ -531,6 +549,48 @@ func (t *truncReader) Read(p []byte) (int, error) {
 	k, err := t.r.Read(p)
 	t.n -= int64(k)
 	return k, err
+}
+
+// moreReader is a body reader that can tell whether bytes follow without
+// handing out a byte: the event-stream stage, which would otherwise
+// decide (and delay, count or inject) the next event for a probe whose
+// byte never reaches the client, and a truncate over it.
+type moreReader interface {
+	more() (bool, error)
+}
+
+// probeMore learns whether src has a byte left: it returns 1 when it has.
+// A moreReader is asked; any other reader gives up one byte.
+func probeMore(src io.Reader) (int, error) {
+	if m, ok := src.(moreReader); ok {
+		more, err := m.more()
+		if more {
+			return 1, nil
+		}
+		return 0, err
+	}
+	var one [1]byte
+	return io.ReadAtLeast(src, one[:], 1)
+}
+
+// more lets an outer truncate probe through t: at its own cut t ends the
+// way a read would; before it, on an event stream, the reader beneath is
+// probed. On any other body one byte is read through t, corrupt_body
+// readers beneath included, as a probe always did there.
+func (t *truncReader) more() (bool, error) {
+	if t.done {
+		return false, io.EOF
+	}
+	if t.n <= 0 {
+		_, err := t.Read(nil)
+		return false, err
+	}
+	if m, ok := probeSource(t.r).(moreReader); ok && t.st.sseEngaged() {
+		return m.more()
+	}
+	var one [1]byte
+	k, err := io.ReadAtLeast(t, one[:], 1)
+	return k > 0, err
 }
 
 // corruptReader flips bytes as they stream by.

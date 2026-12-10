@@ -71,6 +71,17 @@ rules:
     actions:
       - abort: { status: 503, body: "simulated outage", retry_after_s: 2 }
 
+  # Live order updates (server-sent events): every 5th stream loses every
+  # 7th event and stops after 20 delivered events without a clean end.
+  # Only text/event-stream responses are touched.
+  - name: order-events-cut
+    proxy: orders-api
+    match: { path: "/v1/orders/*/events" }
+    trigger: { every_nth: 5 }
+    actions:
+      - sse_drop: { every_nth: 7 }
+      - sse_truncate: { after_events: 20, end: abort }
+
   # The gRPC service behaves like it sits behind a 3G link for the first
   # 30 minutes; then the server deletes the rule (ttl) and it is fast again.
   - name: inventory-on-3g
