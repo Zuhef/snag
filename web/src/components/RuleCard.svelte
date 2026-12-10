@@ -155,6 +155,9 @@
     if (m.host) parts.push(`host ${m.host}`);
     if (m.grpc_service || m.grpc_method) parts.push(`/${m.grpc_service ?? '*'}/${m.grpc_method ?? '*'}`);
     if (m.statement) parts.push(`sql ~ ${m.statement}`);
+    if (m.redis_command) parts.push(m.redis_command);
+    if (m.redis_category) parts.push(`@${m.redis_category}`);
+    if (m.redis_key) parts.push(`key ${m.redis_key}`);
     if (m.headers && Object.keys(m.headers).length) parts.push(`${Object.keys(m.headers).length} header match`);
     if (m.direction) parts.push(`direction ${m.direction}`);
     return parts.join(' ');

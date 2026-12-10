@@ -53,6 +53,9 @@ export interface RuleModel {
     grpc_method: string;
     statement: string;
     direction: string;
+    redis_command: string;
+    redis_key: string;
+    redis_category: string;
   };
   actions: ActionModel[];
 }
@@ -70,7 +73,19 @@ export function emptyModel(proxy: string): RuleModel {
     triggerValue: '',
     windowOn: '30s',
     windowOff: '90s',
-    match: { method: '', path: '', host: '', headers: '', grpc_service: '', grpc_method: '', statement: '', direction: '' },
+    match: {
+      method: '',
+      path: '',
+      host: '',
+      headers: '',
+      grpc_service: '',
+      grpc_method: '',
+      statement: '',
+      direction: '',
+      redis_command: '',
+      redis_key: '',
+      redis_category: '',
+    },
     actions: [],
   };
 }
@@ -184,6 +199,9 @@ export function ruleToModel(r: Rule, current = ''): RuleModel {
     grpc_method: mt.grpc_method ?? '',
     statement: mt.statement ?? '',
     direction: mt.direction ?? '',
+    redis_command: mt.redis_command ?? '',
+    redis_key: mt.redis_key ?? '',
+    redis_category: mt.redis_category ?? '',
   };
   m.actions = (r.actions ?? []).map(actionToModel);
   return m;
@@ -328,6 +346,10 @@ export function modelToRule(m: RuleModel): { rule: Rule; errors: FieldError[] } 
   if (mm.grpc_method.trim()) match.grpc_method = mm.grpc_method.trim();
   if (mm.statement.trim()) match.statement = mm.statement;
   if (mm.direction) match.direction = mm.direction;
+  if (mm.redis_command.trim()) match.redis_command = mm.redis_command.trim();
+  // Not trimmed: spaces are significant in a key glob.
+  if (mm.redis_key !== '') match.redis_key = mm.redis_key;
+  if (mm.redis_category) match.redis_category = mm.redis_category;
   if (Object.keys(match).length > 0) rule.match = match;
   rule.actions = m.actions.map((a, i) => modelToAction(a, i, errors));
   switch (m.expiry) {

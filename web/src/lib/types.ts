@@ -1,8 +1,8 @@
 // Wire types of the snag control API (internal/api, internal/rules,
 // internal/events). Fields the server omits when zero are optional.
 
-export type Protocol = 'tcp' | 'http' | 'grpc' | 'pg';
-export const PROTOCOLS: readonly Protocol[] = ['tcp', 'http', 'grpc', 'pg'];
+export type Protocol = 'tcp' | 'http' | 'grpc' | 'pg' | 'redis';
+export const PROTOCOLS: readonly Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis'];
 
 export interface TLSSpec {
   upstream?: boolean;
@@ -43,6 +43,9 @@ export interface Match {
   grpc_method?: string;
   statement?: string;
   direction?: string;
+  redis_command?: string;
+  redis_key?: string;
+  redis_category?: string;
 }
 
 export interface Trigger {
@@ -138,6 +141,21 @@ export interface SnagEvent {
   retry_after?: RetryAfterInfo;
   /** What the event-stream (sse_*) stage did to the response. */
   sse?: SSEInfo;
+  /** Present (possibly empty) on every Redis command event. */
+  redis?: RedisInfo;
+}
+
+export interface RedisInfo {
+  /** Number of keys examined. */
+  keys?: number;
+  /** The first examined key, escaped; only with log.redis_keys. */
+  key?: string;
+  /** Code of the injected error, e.g. READONLY. */
+  error?: string;
+  /** What became of the server's reply: miss, watch_abort, dropped or lost. */
+  reply?: string;
+  /** Why the connection is relayed uninspected from this command on. */
+  passthrough?: string;
 }
 
 export interface SSEInfo {
@@ -253,10 +271,23 @@ export interface PGPreset {
   description: string;
 }
 
+export interface RedisPreset {
+  name: string;
+  code: string;
+  message: string;
+  phase: string;
+  /** Suggested match.redis_category. */
+  category?: string;
+  /** Suggested match.redis_command. */
+  command?: string;
+  description: string;
+}
+
 export interface PresetCatalog {
   network: NetworkProfile[];
   http: HTTPPreset[];
   pg: PGPreset[];
+  redis: RedisPreset[];
 }
 
 export interface EventFilter {

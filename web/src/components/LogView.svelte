@@ -18,7 +18,7 @@
 
   function statusClass(e: SnagEvent): string {
     if (e.kind === 'error') return 'err';
-    if (e.sqlstate) return 'err';
+    if (e.sqlstate || e.redis?.error) return 'err';
     if (!e.status) return '';
     if (e.protocol === 'grpc') return e.status === 0 ? 'ok' : 'err';
     if (e.status >= 500) return 'err';
@@ -93,7 +93,7 @@
               <span><span class="badge kind-{e.kind}">{e.kind}</span></span>
               <span class="mono ell">{printable(e.proxy)}</span>
               <span class="mono ell">{printable(what(e))}</span>
-              <span class="mono st {statusClass(e)}">{e.sqlstate ? printable(e.sqlstate) : e.status ? e.status : ''}</span>
+              <span class="mono ell st {statusClass(e)}">{e.sqlstate || e.redis?.error ? printable(e.sqlstate || e.redis?.error) : e.status ? e.status : ''}</span>
               <span class="mono num">{fmtDur(e.dur_ms)}</span>
               <span class="mono ell">{e.rule ? `${printable(e.rule)}${e.action ? ` · ${printable(e.action)}` : ''}` : ''}{(e.applied?.length ?? 0) > 1 ? ` +${(e.applied?.length ?? 1) - 1}` : ''}</span>
               <span class="ell muted">{#if e.retry_after?.violation}<span class="badge warn" title="Retry sent before the Retry-After wait was over">early retry {fmtDur(e.retry_after.early_ms)}{e.retry_after.refaulted ? ' · refaulted' : ''}</span> {/if}{printable(e.detail)}</span>

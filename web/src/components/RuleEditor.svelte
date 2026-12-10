@@ -5,7 +5,7 @@
   import type { RuleModel } from '../lib/ruleform';
   import { emptyModel, modelToRule, newActionModel, overlayRule, ruleToModel } from '../lib/ruleform';
   import type { Option, ParamDef } from '../lib/schema';
-  import { actionDef, actionsFor, TRIGGER_KINDS } from '../lib/schema';
+  import { actionDef, actionsFor, REDIS_CATEGORIES, REDIS_COMMAND_HINT, TRIGGER_KINDS } from '../lib/schema';
   import type { FieldError, Protocol, Rule } from '../lib/types';
   import { clone, errorsUnder, fieldErrorFor, fmtCountdown, uid } from '../lib/util';
   import Modal from './Modal.svelte';
@@ -57,6 +57,9 @@
     gsvc: uid('r'),
     gmeth: uid('r'),
     stmt: uid('r'),
+    rcmd: uid('r'),
+    rkey: uid('r'),
+    rcat: uid('r'),
     dir: uid('r'),
     raw: uid('r'),
     newKind: uid('r'),
@@ -156,9 +159,14 @@
     return [{ value: '', label: 'none' }, ...(app.presets?.pg ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sqlstate})` }))];
   }
 
+  function redisPresetOptions(): Option[] {
+    return [{ value: '', label: 'none' }, ...(app.presets?.redis ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.code})` }))];
+  }
+
   function optionsFor(kind: string, p: ParamDef): Option[] {
     if (kind === 'profile' && p.key === 'name') return profileOptions();
     if (kind === 'pg_error' && p.key === 'preset') return pgPresetOptions();
+    if (kind === 'redis_error' && p.key === 'preset') return redisPresetOptions();
     const opts = p.options ?? [];
     if (!p.required && !opts.some((o) => o.value === '')) return [{ value: '', label: 'not set' }, ...opts];
     return opts;
@@ -275,6 +283,7 @@
   const showHTTP = $derived(protocol === 'http' || protocol === '*');
   const showGRPC = $derived(protocol === 'grpc' || protocol === '*');
   const showPG = $derived(protocol === 'pg' || protocol === '*');
+  const showRedis = $derived(protocol === 'redis' || protocol === '*');
   const showHeaders = $derived(showHTTP || showGRPC);
   const triggerNumeric = $derived(['percent', 'every_nth', 'first_n', 'after_n'].includes(model.triggerKind));
 </script>
@@ -357,7 +366,7 @@
               <label for={ids.scope}>Counter scope</label>
               <select id={ids.scope} bind:value={model.scope} aria-invalid={!!fe('scope')}>
                 <option value="rule">rule (one counter)</option>
-                <option value="route">route (per route / statement)</option>
+                <option value="route">route (per route / statement / command)</option>
                 <option value="connection">connection</option>
               </select>
               {#if fe('scope')}<span class="field-error">{fe('scope')}</span>{/if}
@@ -484,6 +493,31 @@
                   {#if fe('match.statement')}<span class="field-error">{fe('match.statement')}</span>{/if}
                 </div>
               {/if}
+              {#if showRedis}
+                <div class="field">
+                  <label for={ids.rcmd}>Redis command glob</label>
+                  <input id={ids.rcmd} type="text" bind:value={model.match.redis_command} placeholder="config|set" spellcheck="false" aria-invalid={!!fe('match.redis_command')} />
+                  {#if fe('match.redis_command')}<span class="field-error">{fe('match.redis_command')}</span>{:else}<span class="hint">{REDIS_COMMAND_HINT}</span>{/if}
+                </div>
+                <div class="field">
+                  <label for={ids.rkey}>Redis key glob</label>
+                  <input id={ids.rkey} type="text" bind:value={model.match.redis_key} placeholder="session:*" spellcheck="false" aria-invalid={!!fe('match.redis_key')} />
+                  {#if fe('match.redis_key')}<span class="field-error">{fe('match.redis_key')}</span>{/if}
+                </div>
+                <div class="field">
+                  <label for={ids.rcat}>Redis category</label>
+                  <select id={ids.rcat} bind:value={model.match.redis_category} aria-invalid={!!fe('match.redis_category')}>
+                    <option value="">not set</option>
+                    {#each REDIS_CATEGORIES as c (c)}
+                      <option value={c}>{c}</option>
+                    {/each}
+                    {#if model.match.redis_category && !REDIS_CATEGORIES.includes(model.match.redis_category)}
+                      <option value={model.match.redis_category}>{model.match.redis_category} (unknown)</option>
+                    {/if}
+                  </select>
+                  {#if fe('match.redis_category')}<span class="field-error">{fe('match.redis_category')}</span>{/if}
+                </div>
+              {/if}
               <div class="field">
                 <label for={ids.dir}>Default direction (L4)</label>
                 <select id={ids.dir} bind:value={model.match.direction} aria-invalid={!!fe('match.direction')}>
@@ -566,7 +600,7 @@
               <label for={ids.newKind} class="small muted">Add action</label>
               <select id={ids.newKind} bind:value={newKind}>
                 <option value="">Choose an action…</option>
-                {#each [['conn', 'Connection (L4)'], ['request', 'HTTP / gRPC request'], ['statement', 'Postgres']] as [phase, label] (phase)}
+                {#each [['conn', 'Connection (L4)'], ['request', 'HTTP / gRPC request'], ['statement', 'Postgres'], ['command', 'Redis']] as [phase, label] (phase)}
                   {@const list = kinds.filter((k) => k.phase === phase)}
                   {#if list.length > 0}
                     <optgroup {label}>

@@ -187,7 +187,7 @@ whole configs they are absolute (`rules[2].actions[0].abort.status`):
 | GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
 | PUT | `/v1/config` | Config (YAML or JSON) | `{version, expired}`: the whole config replaced in one step; `expired` lists rules dropped because their deadline had passed |
 | POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
-| GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...]}` |
+| GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none) |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
 | GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `since_seq` |
 | GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind` |
@@ -434,20 +434,21 @@ same event object:
 | `seq` | Monotonic sequence number. |
 | `time` | When the event was published (RFC 3339). |
 | `kind` | `fault`, `pass`, `conn_open`, `conn_close`, `error` or `config`. |
-| `proxy`, `protocol`, `conn_id` | Where it happened. |
-| `req_id` | Set on HTTP request, gRPC call and Postgres statement events. Absent on connection-level events. |
+| `proxy`, `protocol`, `conn_id` | Where it happened. `protocol` is `tcp`, `http`, `grpc`, `pg` or `redis`. |
+| `req_id` | Set on HTTP request, gRPC call, Postgres statement and Redis command events. Absent on connection-level events and on startup faults. |
 | `rule`, `action` | The first rule and action that took effect (mirrors `applied[0]`). |
 | `applied` | Every `{rule, action}` that took effect, in order, up to 64 entries. |
 | `applied_omitted` | Number of further entries left out of `applied` (absent when none). Statistics still count them; `rule` filters only match the entries kept. |
 | `detail` | Redacted detail text, at most 512 bytes. |
-| `method`, `path` | HTTP method and path without query string; for gRPC `method` is `grpc` and `path` is `/pkg.Service/Method`. |
+| `method`, `path` | HTTP method and path without query string; for gRPC `method` is `grpc` and `path` is `/pkg.Service/Method`; for Redis `method` is the command name as Redis names it (`get`, `config\|set`), `unknown` for a command snag's table does not know and for inline requests, and `path` is empty. |
 | `status` | HTTP status or gRPC code sent to the client. |
 | `sqlstate` | SQLSTATE of an injected Postgres error. |
-| `dur_ms` | Duration as seen by snag (request end to end, connection lifetime; for Postgres statements only the injected delay). |
+| `dur_ms` | Duration as seen by snag (request end to end, connection lifetime; for Postgres statements only the injected delay; for Redis commands from the command's first byte to its reply, including injected delays, the wait behind earlier pipelined commands and time spent blocked). |
 | `bytes` | Response body bytes (HTTP), response message bytes (gRPC), bytes relayed in both directions (`conn_close`). |
 | `upstream_error` | `true` on the terminal event of an HTTP request or gRPC call whose upstream could not be reached, failed in the middle of the response or answered with a malformed response (absent otherwise). It can be set on `pass` and `fault` events alike. An `abort` action, a refused `host` override, a body over the mutation cap and a request body the client sent malformed or short do not set it. |
 | `retry_after` | Retry-After checker result on the terminal event of an HTTP request on a proxy covered by the [`retry_after`](CONFIG.md#retry_after) block (absent otherwise): `armed_ms` (the wait this request's own response asked for, at least 1), `violation` with `early_ms` (the retry came this long before the deadline minus the tolerance), `honored` with `waited_ms` (time since the arming response), `armed_req_id` (the request whose response armed the deadline) and `refaulted` (snag answered the early retry again). A violation alone does not make the event a `fault`; a refault does, with `{"rule": "_retry_after", "action": "retry_after_refault"}`. Header values used in the route key never appear. |
 | `sse` | What the [event-stream actions](CONFIG.md#event-stream-sse-actions) did, on the terminal event of an HTTP request for which one fired and the response was an event stream (absent otherwise): `events_in` and `events_out` (data events received and sent; sent counts duplicates and an injected error event, each once its first byte went out), `dropped`, `duplicated`, `stripped`, `delayed_ms` (total time events were held back), `error_injected` (`<provider>/<type or code>`), `cut` (why snag ended the stream: `events`, `time` or `error`), `end` (`clean` or `abort`) and `passthrough` (why the rest of the stream, or all of it, went through untouched: `encoded`, `oversize`, `budget`, `panic` or `rule_inactive`). Counts of zero and empty values are left out, except the two event counts. A cut stream emits no `error` event. |
+| `redis` | On the terminal event of every Redis command (`{}` when nothing is set) and on a Redis startup fault: `keys` (number of keys examined, at most 64), `key` (the first examined key, only with [`log.redis_keys`](CONFIG.md#log); bytes outside printable ASCII and the backslash written as `\xNN`, at most 200 bytes), `error` (code of the injected error, such as `READONLY`), `reply` (what became of the server's reply when the client did not get it as sent: `miss`, `watch_abort`, `dropped`, or `lost` when the connection ended first) and `passthrough` (why the connection is relayed uninspected from this command on: `subscribe`, `monitor`, `client_reply`, `replication`, `inline`, or `framing` and `unsolicited` when the server's reply could not be matched to a command). No other argument and no reply content is ever recorded. A `redis_terminate` event has no `reply`. A `redis_watch_abort` on an EXEC without MULTI is not carried out: the event is a `pass`. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
 A `config` event records every change of the configuration or panic mode.
@@ -458,14 +459,16 @@ mirror the first). A change that also drops expired rules adds `; expired
 a,b` to its detail and the same `applied` entries. Timed panic mode ending
 records `panic off (ttl reached)`. These entries never count as rule fires.
 
-Every HTTP request, gRPC call and inspected Postgres statement produces
-exactly one terminal event: `fault` if at least one action took effect,
-otherwise `pass`. Connection-level faults produce `fault` events without
-`req_id`. Proxy errors (upstream unreachable, body over the mutation cap,
-protocol violations) produce `error` events.
+Every HTTP request, gRPC call, inspected Postgres statement and inspected
+Redis command produces exactly one terminal event: `fault` if at least
+one action took effect, otherwise `pass`. Connection-level faults produce
+`fault` events without `req_id`. Proxy errors (upstream unreachable, body
+over the mutation cap, protocol violations) produce `error` events.
 
 ```json
 {"seq":13,"time":"2026-12-09T00:02:30.735966069Z","kind":"fault","proxy":"raw","protocol":"tcp","conn_id":4,"rule":"raw-lat","action":"latency","detail":"latency up","applied":[{"rule":"raw-lat","action":"latency"}]}
+{"seq":8,"time":"2026-12-10T17:43:19.082258604Z","kind":"fault","proxy":"cache","protocol":"redis","conn_id":3,"req_id":2,"rule":"cold-cache","action":"redis_miss","method":"get","dur_ms":0.294275,"applied":[{"rule":"cold-cache","action":"redis_miss"}],"redis":{"keys":1,"key":"session:42","reply":"miss"}}
+{"seq":17,"time":"2026-12-10T17:43:45.529593313Z","kind":"pass","proxy":"cache","protocol":"redis","conn_id":6,"req_id":5,"method":"ping","dur_ms":0.247447,"redis":{}}
 ```
 
 ## WebSocket stream

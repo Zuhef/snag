@@ -78,7 +78,9 @@ func TestGlobCases(t *testing.T) {
 		{"Exact", "exact", true, true},
 		{"Exact", "exact", false, false},
 		{"a?c*", "abcdef", false, true},
-		{"x\xffy", "x\xfey", false, true}, // both invalid bytes are U+FFFD
+		{"x\xffy", "x\xfey", false, true},      // both invalid bytes are U+FFFD
+		{"k:\uFFFD*", "k:\xfe:1", false, true}, // a literal U+FFFD matches an invalid byte
+		{"k:\uFFFD", "k:\xef\xbf\xbd", false, true},
 		{"日本*", "日本語", false, true},
 		{"*語", "日本語", false, true},
 		{"[a]", "[a]", false, true}, // no character classes

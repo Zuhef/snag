@@ -35,7 +35,7 @@ snag: bad.yaml: 5 problem(s)
 - [match](#match)
 - [trigger](#trigger)
 - [scope](#scope)
-- [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions)
+- [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions), [Redis](#redis-actions)
 - [Presets](#presets)
 - [expect](#expect) (checks of `snag run`)
 - [Limits](#limits)
@@ -83,7 +83,7 @@ snag: bad.yaml: 5 problem(s)
 version: 1
 seed: 42
 api: { listen: 127.0.0.1:8475 }
-log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, file: "" }
+log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, redis_keys: false, file: "" }
 proxies: []     # see proxies below
 rules: []       # see rules below
 retry_after: {} # optional; see retry_after below (checks clients honour Retry-After)
@@ -104,8 +104,8 @@ expect: {}      # optional; see expect below (only snag run evaluates it)
 How the seed is used: every rule has its own random generator seeded with
 `fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
 jitter and body corruption use a generator seeded from the seed and the
-request ID, and connection shaping uses one seeded from the seed and the
-connection ID. With the same seed, the same traffic in the same order gets
+request ID, and connection shaping and `redis_delay` jitter use one
+seeded from the seed and the connection ID. With the same seed, the same traffic in the same order gets
 the same decisions.
 
 ## api
@@ -121,10 +121,11 @@ the same decisions.
 | `capture_bodies` | bool | `false` | HTTP only: when a body action (`truncate`, `corrupt_body`, `json_mutate`) changed a response body, the event records the body before and after (`body.before`, `body.after`). Bodies are not redacted. |
 | `max_body_bytes` | int | `4096` | Cap for each captured side, in bytes. `0..67108864` (64 MiB). `0` means the default. Retained bodies are also bounded in total (see README, Limitations): with a raised cap, older events may carry `body: {"truncated": true}` with no `before`/`after`. `GET /v1/log` answers (dashboard, TUI, `snag log`) are also limited to 32 MiB of JSON, in which bodies can take up to six times their size, so there too older events may show the placeholder. |
 | `pg_statements` | bool | `false` | Record Postgres statement text in the event `detail`, normalized: string and numeric literals become `?`, comments are dropped, whitespace is collapsed, at most 200 characters. |
+| `redis_keys` | bool | `false` | Record the first examined key of each Redis command in the event (`redis.key`), escaped (bytes outside printable ASCII, and the backslash, become `\xNN`) and cut to at most 200 bytes. Keys are your application's data. Without it, a Redis event records only the command name (`unknown` for a command snag's table does not know) and the number of keys, never an argument or a reply. |
 | `file` | path | `""` | Append every event as one JSON object per line to this file (created with mode 0600; an existing file is narrowed to 0600). `""` disables. On Unix snag refuses to start if the path is a symbolic link, a FIFO, socket or device (other than `/dev/null`), a file owned by another user, or a file with more than one hard link. The file must be one you trust: a config that names any of your files (for example a shell startup file) makes snag append event text to it. Read once at start: changing it at runtime has no effect until snag restarts. If the writer falls behind, events are dropped from the file only (counted in `snag_sink_dropped_total`). |
 
-`capture_bodies`, `max_body_bytes` and `pg_statements` can be changed at
-runtime.
+`capture_bodies`, `max_body_bytes`, `pg_statements` and `redis_keys` can
+be changed at runtime.
 
 ## proxies
 
@@ -148,13 +149,13 @@ proxies:
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among proxies. |
-| `protocol` | string | required | `tcp`, `http`, `grpc` or `pg`. |
+| `protocol` | string | required | `tcp`, `http`, `grpc`, `pg` or `redis`. |
 | `listen` | host:port | required | Port `0..65535` (`0` = any free port; the bound address is shown by `snag proxy ls`). A bare `:port` means `127.0.0.1:port`. `localhost` binds `127.0.0.1` without a name lookup. A host that is not `localhost` or a loopback IP needs `allow_remote: true`; without it, a listener that ends up on a non-loopback address is refused. |
 | `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. |
 | `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
 | `max_conns` | int | `0` | Maximum concurrent client connections, `0..1000000`. `0` means unlimited. A connection over the limit is closed at once and produces an `error` event. |
 | `enabled` | bool | `true` | `false` means no listener: connections are refused by the OS ("down"). |
-| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` passthrough, where it relays it). |
+| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` passthrough, where it relays it); a `redis` proxy closes a connection whose first byte starts a TLS handshake, with an `error` event. |
 | `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
 | `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
@@ -168,7 +169,10 @@ Validation:
   be combined with `tls.upstream: true`.
 - On `grpc` proxies, upstream TLS negotiates HTTP/2 (ALPN `h2`). On `pg`
   proxies, snag sends SSLRequest upstream, requires the server to accept and
-  never falls back to plaintext.
+  never falls back to plaintext. On `redis` proxies, snag dials the
+  upstream (and runs the TLS handshake) only once the client has sent its
+  first byte, so an unreachable upstream shows as an `error` event on the
+  first command, and a port probe never opens a server connection.
 
 Changing a proxy at runtime restarts only that proxy's listener. Its
 in-flight connections get 2 seconds to finish. Changing rules never
@@ -202,8 +206,10 @@ rules:
 
 Phases. Every action runs in one phase: `conn` (once per client connection:
 the connection-level actions), `request` (once per HTTP request or gRPC
-call), `statement` (once per Postgres statement execution) or `startup`
-(once per Postgres connection startup, before authentication completes).
+call), `statement` (once per Postgres statement execution), `command`
+(once per inspected Redis command) or `startup` (once per Postgres
+connection startup, before authentication completes, and once per
+accepted Redis connection, before anything is read from it).
 All actions of a rule must run in the same phase. Split a rule in two to
 combine, say, `latency` and `abort`. Match fields and triggers that need
 another phase are errors.
@@ -291,6 +297,9 @@ All fields are optional. All set fields must match (AND).
 | `headers` | http, grpc | Map of header name to glob on its value. Names are case-insensitive; every listed header must be present and match. For gRPC these are the request metadata (repeated keys joined with `", "`). At most 64 entries per rule. |
 | `grpc_service` | grpc | Glob on `pkg.Service` of `/pkg.Service/Method`. |
 | `grpc_method` | grpc | Glob on `Method` of `/pkg.Service/Method`. |
+| `redis_command` | redis | Case-insensitive glob on the command name as Redis names it: lower-case, with `\|` between a command and its subcommand (`get`, `config\|set`, `client\|kill`). A command snag's table does not know is matched by its own lower-cased name. Printable ASCII without spaces only. |
+| `redis_key` | redis | Case-sensitive glob; matches when any examined key of the command matches (at most 64 keys, all within the first 64 KiB of the command). A command without keys never matches. Each byte that is not valid UTF-8 counts as one character for `?`, and a literal U+FFFD in the pattern matches any such byte. |
+| `redis_category` | redis | One Redis ACL category, without `@` (`write`, `read`, `string`, ...): the command must belong to it. A command snag's table does not know belongs to none. The categories are those of Redis 7.0: `admin`, `bitmap`, `blocking`, `connection`, `dangerous`, `fast`, `geo`, `hash`, `hyperloglog`, `keyspace`, `list`, `pubsub`, `read`, `scripting`, `set`, `slow`, `sortedset`, `stream`, `string`, `transaction`, `write`. |
 | `statement` | pg | Go RE2 regular expression, matched case-insensitively against the statement text (a simple-protocol Query, or the Parse of the prepared statement being executed). Unanchored: use `^` to anchor. At most 4096 bytes. Only the first 16 KiB of a statement are matched (cut back to a UTF-8 character boundary); on longer statements `$`, `\z` and `\b` see the cut point as the end of the text, and text after it never matches. The distinct statement patterns of a config share limits on length, wide character ranges and compiled size (see [Limits](#limits)). |
 | `direction` | any (conn phase only) | `up` (client to upstream), `down` or `both`. Not a filter: it sets the default direction of `latency`, `bandwidth`, `limit_data` and `corrupt_bytes` actions that do not set their own, and the direction of `slicer` and `stall`. Default `both`. |
 
@@ -302,13 +311,15 @@ Matching is linear in the input.
 Literal globs (`/health`), prefix globs (`/v1/*`), suffix globs
 (`*.json`) and `*` are compared directly and match values of any length.
 Every other glob (one with `?`, a `*` inside the pattern or at both ends,
-and every `host` glob, which is case-insensitive) runs a small automaton
+and every `host` and `redis_command` glob, which are case-insensitive)
+runs a small automaton
 whose cost is the value length times one *word* per 64 pattern
 characters. Such a glob is matched only against values of at most 64 KiB:
 a longer path, host or header value does not match it. The distinct
 automaton globs of a config may use at most 4096 words together, counted
 once for each field they are on (`path`, `host`, `grpc_service`,
-`grpc_method`, or a header name, case-insensitive); identical globs on the
+`grpc_method`, `redis_command`, `redis_key`, or a header name,
+case-insensitive); identical globs on the
 same field, such as a YAML alias reused by many rules, count and match
 once per request. A short glob such as `/users/*/orders` is one word.
 
@@ -317,7 +328,18 @@ match: { method: POST, path: "/v1/orders*" }
 match: { host: "*.internal", headers: { x-tenant: "acme" } }
 match: { grpc_service: "inventory.v1.*", grpc_method: "Get*" }
 match: { statement: '^\s*(insert|update|delete)\b' }
+match: { redis_command: get, redis_key: "session:*" }
+match: { redis_category: write }
 ```
+
+Protected Redis commands. The commands that set up a connection or open a
+transaction, `auth`, `hello`, `select`, `reset`, `quit`, `multi`,
+`client|setname` and `client|setinfo`, are matched only by a rule whose
+`redis_command` is exactly that name (no `*` or `?`). A glob such as `*`,
+a `redis_category` or a rule without `redis_command` never matches them
+and does not count them, so a catch-all rule cannot break logins or make
+a transaction's commands run one by one. Other match fields, such as
+`redis_key`, still apply to them.
 
 ## trigger
 
@@ -342,6 +364,11 @@ retry skips rule evaluation, so later counters and random draws shift);
 `sse_disconnect` (where the time-based cut lands); and SSE pass-through
 for lack of buffer budget (it depends on other concurrent streams). SSE
 drop, duplicate, jitter, truncate and error placement are deterministic.
+On Redis connections: which commands are inspected once more than 1024
+await their replies on one connection (it depends on how fast replies
+arrive), when a `redis_delay` ends early because panic mode turned on or
+its rule went away, and decisions abandoned when the server sends a reply
+snag did not expect.
 
 Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
 that pass the rule's proxy, protocol, phase and match checks, in the
@@ -373,7 +400,7 @@ bucket used by `rate_limit`.
 | Scope | Counter |
 |---|---|
 | `rule` | one counter for everything the rule sees (default) |
-| `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres. Only for request- and statement-phase rules. |
+| `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres, the command name for Redis (`get`, `config\|set`; every command snag's table does not know shares the route `unknown`). Only for request-, statement- and command-phase rules. |
 | `connection` | one counter per client connection |
 
 Route and connection counters (and `rate_limit` buckets) are bounded: a
@@ -704,11 +731,128 @@ How errors are injected without desynchronizing the driver, and what that
 means for COMMIT and the server log, is described under
 [Limitations](../README.md#limitations).
 
+### Redis actions
+
+Phase `command` (once per inspected Redis command) or, for `redis_error`
+only, `startup` (once per accepted connection, before anything is read
+from it or the upstream is dialed). Protocol `redis` only.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `redis_error` | `code` (an upper-case error prefix: `A-Z`, `0-9`, `_`, at most 32 characters, starting with a letter; not `MOVED` or `ASK`), `message` (at most 512 bytes of UTF-8 text without control characters), `phase` (`command` or `startup`), `preset` (a Redis preset name) | The client gets `-<code> <message>` in the command's place, and the command does not run. Inside MULTI the transaction is flagged, so the client's EXEC gets the server's own `-EXECABORT`. On EXEC or DISCARD the server discards the transaction. At phase `startup` the line is written as soon as the connection is accepted and the connection closes, as Redis does with `-ERR max number of clients reached`. |
+| `redis_delay` | `ms`, `jitter_ms` (default 0) | Holds the command, and every command pipelined after it on the connection, before forwarding it. The wait ends early when panic mode turns on or the rule is disabled, deleted or expires. |
+| `redis_miss` | none | The command runs against keys that cannot exist, so the client gets the server's own answer for missing keys: nil, an empty collection, `0`, `-2` for TTL, `none` for TYPE. Only for read-only commands with keys that are not scripts. XREAD only without `BLOCK` or with a `BLOCK` of at least 1 ms, after which the client gets the server's timeout reply. With client-side caching (`CLIENT TRACKING`, outside `BCAST` mode) the server tracks the renamed key, not the real one, so the client can keep the cached miss until something else invalidates it. |
+| `redis_watch_abort` | none | Only on EXEC: the server discards the transaction and the client gets the null EXEC returns after a WATCHed key changed (`*-1` in RESP2, `_` in RESP3). |
+| `redis_drop` | none | The command is forwarded and runs. Its reply, and every reply after it, never reaches the client, and both connections close once the reply has arrived (or after 30 s). Commands the client sends after it are not forwarded and get no event; only commands forwarded before it run. This is the lost reply: the client cannot tell whether the command ran. |
+| `redis_terminate` | none | Both connections close at once. The command is not sent, and replies still on their way are lost. Commands forwarded before it still run. |
+
+`redis_error` without a preset uses code `ERR`, message `injected fault`
+and phase `command`. A preset fills `code`, `message` and `phase`; fields
+you set yourself win. `redis_error` at phase `startup` cannot be combined
+with `redis_*` match fields (`rules[0].match.redis_command: needs phase
+command, but the rule's actions run in phase startup`).
+
+Delays of every rule that fires add up. Of the other actions, the first
+one in rule order that can apply to the command wins; later ones are
+ignored and not listed in the event. An action that cannot apply is
+skipped, so a later one can still win: `redis_miss` on a command that is
+not read-only or has keys snag could not examine, `redis_watch_abort` on
+anything but EXEC, and `redis_drop` on a command that stops inspection
+(below). When `redis_command` is a literal, validation refuses the
+combinations that can never apply: `rules[0].actions[0].redis_miss: set is
+not a read-only command` and `redis_watch_abort applies only to exec`.
+
+What the client sees in particular states:
+
+- Inside MULTI: `redis_error` on a queued command answers it with the
+  error, and EXEC then gets `-EXECABORT`, as after a real READONLY or OOM
+  rejection. `redis_miss` answers `+QUEUED` and puts the miss value in the
+  EXEC array. `redis_drop` and `redis_terminate` close the connection, so
+  nothing of the transaction runs. On EXEC itself, `redis_drop` lets the
+  transaction run and loses its reply.
+- `redis_watch_abort` on an EXEC without MULTI is not carried out: the
+  client gets the server's `-ERR EXEC without MULTI`, and the event is a
+  `pass`.
+- A rule that names `multi` literally and answers it with `redis_error`
+  leaves the server outside a transaction, so the commands the client
+  pipelined after MULTI run one by one, as when the server refuses MULTI
+  with `-NOPERM`.
+- Before AUTH, `redis_error` still answers with the injected error, while
+  `redis_miss` gets the server's `-NOAUTH`.
+- Blocking commands (BLPOP, XREAD BLOCK, WAIT): `redis_error` answers at
+  once, and the event of a command that blocks appears when it returns.
+
+Some commands get a number of replies snag cannot know from the request:
+SUBSCRIBE and its relatives, MONITOR, CLIENT REPLY OFF or SKIP, REPLCONF,
+SYNC and PSYNC, and every inline request (a plain text line such as
+`PING` typed into telnet). Once one of them is forwarded, the rest of the
+connection is relayed byte for byte: later commands produce no events and
+see no rules, and RESET does not bring inspection back. Its event carries
+`redis.passthrough` (`subscribe`, `monitor`, `client_reply`,
+`replication`, `inline`). `redis_error` and `redis_terminate` on one of
+these commands still apply (the command is then not forwarded, and after
+`redis_error` inspection goes on); `redis_miss` and `redis_drop` do
+not. No rule sees an inline request.
+
+```yaml
+rules:
+  - name: replica-failover
+    proxy: cache
+    match: { redis_category: write }
+    trigger: { percent: 5 }
+    actions:
+      - redis_error: { preset: redis_readonly }
+
+  - name: cold-cache
+    proxy: cache
+    match: { redis_command: get, redis_key: "session:*" }
+    trigger: { every_nth: 3 }
+    actions:
+      - redis_miss
+
+  - name: slow-hgetall
+    proxy: cache
+    match: { redis_command: hgetall }
+    actions:
+      - redis_delay: { ms: 250, jitter_ms: 50 }
+
+  - name: lost-reply
+    proxy: cache
+    match: { redis_command: "incr*" }
+    trigger: { first_n: 1 }
+    scope: connection
+    actions:
+      - redis_drop
+
+  - name: cas-conflict
+    proxy: cache
+    match: { redis_command: exec }
+    trigger: { percent: 20 }
+    actions:
+      - redis_watch_abort
+
+  - name: max-clients
+    proxy: cache
+    trigger: { first_n: 2 }
+    actions:
+      - redis_error: { preset: redis_max_clients }    # startup phase
+```
+
+How errors are injected without desynchronizing the client, and what the
+server records of it, is described under
+[Limitations](../README.md#limitations).
+
 ## Presets
 
 `snag preset ls` and `GET /v1/presets` list them. `snag preset apply NAME
 --proxy P` adds a rule built from one (the rule is named after the preset,
 with `_` replaced by `-`, unless `--name` is given).
+
+Names: network profiles keep their usual names (`3g`, `slow-4g`), HTTP
+and stream presets are hyphenated (`http-503-burst`), Postgres presets
+are PostgreSQL's condition names (`deadlock_detected`), and Redis presets
+are `redis_` and the lower-cased error prefix (`redis_readonly`), except
+`redis_max_clients`, whose prefix is the generic `ERR`.
 
 Network profiles, for `profile: { name: ... }`. RTT is split in half per
 direction:
@@ -772,6 +916,30 @@ sent at a statement boundary with severity FATAL and close the connection:
 | `idle_in_transaction_session_timeout` | 25P03 | session | FATAL |
 | `connection_failure` | 08006 | session | FATAL |
 
+Redis presets, for `redis_error: { preset: ... }`. The message is the
+server's own text (Redis 7.0). Some presets suggest a match:
+`snag preset apply`, the dashboard and the terminal UI copy it into the
+rule, and `snag rule add --preset` copies it when no `--match` is given.
+A preset without one applies to every command except the protected ones
+(see [match](#match)), so `redis_noauth` never answers AUTH itself.
+`redis_oom` approximates the commands Redis refuses when out of memory
+(those flagged `denyoom`) by the `write` category, and `redis_misconf`
+reaches only writes, although a real server in that state also refuses
+PING.
+
+| Name | Code | Phase | Suggested match | Message |
+|---|---|---|---|---|
+| `redis_readonly` | READONLY | command | `redis_category: write` | You can't write against a read only replica. |
+| `redis_loading` | LOADING | command | | Redis is loading the dataset in memory |
+| `redis_busy` | BUSY | command | | Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE. |
+| `redis_oom` | OOM | command | `redis_category: write` | command not allowed when used memory > 'maxmemory'. |
+| `redis_misconf` | MISCONF | command | `redis_category: write` | Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled, ... (the full text of Redis) |
+| `redis_masterdown` | MASTERDOWN | command | | Link with MASTER is down and replica-serve-stale-data is set to 'no'. |
+| `redis_noreplicas` | NOREPLICAS | command | `redis_category: write` | Not enough good replicas to write. |
+| `redis_noscript` | NOSCRIPT | command | `redis_command: evalsha*` | No matching script. Please use EVAL. |
+| `redis_noauth` | NOAUTH | command | | Authentication required. |
+| `redis_max_clients` | ERR | startup | | max number of clients reached |
+
 ## retry_after
 
 Checks that HTTP clients wait as long as a `Retry-After` header asks
@@ -798,7 +966,7 @@ retry_after:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `proxies` | list | every `http` proxy | Names of `http` proxies of the config, unique. gRPC, Postgres and TCP proxies have no `Retry-After`. A proxy named here cannot be deleted or renamed while the block names it (`DELETE /v1/proxies/{name}` answers 422 with field `retry_after.proxies[i]`). |
+| `proxies` | list | every `http` proxy | Names of `http` proxies of the config, unique. gRPC, Postgres, Redis and TCP proxies have no `Retry-After`. A proxy named here cannot be deleted or renamed while the block names it (`DELETE /v1/proxies/{name}` answers 422 with field `retry_after.proxies[i]`). |
 | `statuses` | list of int | `[429, 503]` | 1..16 distinct codes, each `300..599`, kept in the order written. |
 | `source` | string | `any` | `any`: every response the client receives can arm, the upstream's included. `injected`: only responses snag made up (`abort`, `rate_limit`). |
 | `key_headers` | list | `[]` | At most 4 distinct request header names (case-insensitive), at most 64 bytes each. A missing header is a value of its own. `Host` is the host the client sent (with its port), so it tells virtual hosts apart. |
@@ -912,9 +1080,9 @@ expect:
       min_requests: 1          # not subject to min_samples
       min_samples: 50          # overrides the block's min_samples for this proxy
       max_error_rate: 0.01     # http and grpc
-      min_fault_rate: 0.02     # http, grpc and pg
-      max_fault_rate: 0.10     # http, grpc and pg; >= min_fault_rate
-      max_latency:             # http and grpc
+      min_fault_rate: 0.02     # http, grpc, pg and redis
+      max_fault_rate: 0.10     # http, grpc, pg and redis; >= min_fault_rate
+      max_latency:             # http, grpc and redis
         - {quantile: 0.99, max_ms: 1000}
       max_retry_after_violations: 0  # http; the proxy must be covered by retry_after
 ```
@@ -953,7 +1121,7 @@ during the run does not clear.
 | `rule_fired` (`rules[]`) | how often the rule fired, or applied `action` | inside / outside the bounds | rule statistics overflowed (more than 4096 rule names fired) and the rule has no entry of its own |
 | `unfired` (`fail_unfired`) | how often each ever-enabled rule fired | `>= 1` / `0` | same overflow; or more than 4096 rules were enabled during the run (one `unfired:_overflow` check) |
 | `min_requests` | requests | `>=` / `<` | the proxy is `tcp`; proxy statistics overflowed |
-| `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg` or `tcp`; proxy statistics overflowed |
+| `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg`, `redis` or `tcp`; proxy statistics overflowed |
 | `fault_rate` (`min_fault_rate`, `max_fault_rate`) | requests that got a fault / requests | inside / outside | requests `< min_samples`; the proxy is `tcp`; proxy statistics overflowed |
 | `latency` (`max_latency`) | latency histogram (below) | see below | observations `< min_samples`; the proxy is `pg` or `tcp`; the protocol is unknown (the proxy is in neither the start nor the final config); proxy statistics overflowed |
 | `retry_after_violations` (`max_retry_after_violations`) | early retries (`retry_after.violations`) | `<=` / `>` (an exact count: FAIL needs no `min_samples`) | not FAIL and no retry was ever checked (no honoured retry and no violation); the proxy is not `http`; proxy statistics overflowed |
@@ -962,7 +1130,8 @@ during the run does not clear.
 traffic during the run, so the proxy's traffic was counted under `_other`
 and it has no entry of its own.
 
-A request is an HTTP request, a gRPC call or a Postgres statement. A
+A request is an HTTP request, a gRPC call, a Postgres statement or a
+Redis command that has an event. A
 request has an upstream error when snag could not complete the exchange
 with the upstream: dial or TLS failure, connection reset or timeout, a
 failed read of the upstream body, a malformed upstream response (the
@@ -978,18 +1147,31 @@ Latency checks use the latency histogram, whose buckets end at
 With `need = ceil(quantile × count)`, the check passes when at least
 `need` requests took at most `max_ms`; `observed` is the smallest bucket
 bound that holds `need` requests (`null` when only +Inf does). A run whose
-true quantile is above `max_ms` therefore never passes. HTTP and gRPC
-durations are end to end as seen by snag, injected delays included.
+true quantile is above `max_ms` therefore never passes. HTTP, gRPC and
+Redis durations are end to end as seen by snag, injected delays included.
+A Redis command's duration runs from its first byte to its reply, so it
+also includes the wait behind commands pipelined before it and the time a
+blocking command (BLPOP, XREAD BLOCK, WAIT) spent blocked: give a proxy
+that carries blocking commands its own latency bound, or none.
 
 Which proxies support which checks: `pg` durations are only the injected
-delay and `tcp` proxies have no requests. So `max_latency` and
-`max_error_rate` need an `http` or `grpc` proxy, and `min_requests` and
-the fault rates need `http`, `grpc` or `pg`. For proxies of the file,
+delay, `tcp` proxies have no requests, and only `http` and `grpc` proxies
+tell an upstream failure apart from an answer (a Redis error reply is an
+answer). So `max_error_rate` needs an `http` or `grpc` proxy,
+`max_latency` an `http`, `grpc` or `redis` proxy, and `min_requests` and
+the fault rates `http`, `grpc`, `pg` or `redis`. For proxies of the file,
 `snag run` (exit 125) and `snag validate` (exit 1) report such a check as
-an error, for example `expect.proxies[0].max_latency: only http and grpc
-proxies have this check (proxy "db" is pg)`. Proxies the command adds
-are only known at the end; there such a check is INCONCLUSIVE (`not
-measured for tcp proxies`), never FAIL. `max_retry_after_violations` on a
+an error:
+
+```
+expect.proxies[0].max_error_rate: only http and grpc proxies report upstream errors (proxy "cache" is redis)
+expect.proxies[1].max_latency: only http, grpc and redis proxies have this check (proxy "db" is pg)
+expect.proxies[2].min_requests: only http, grpc, pg and redis proxies count requests (proxy "raw" is tcp)
+```
+
+Proxies the command adds are only known at the end; there such a check
+is INCONCLUSIVE (`not measured for tcp proxies (only http, grpc, pg and
+redis count requests)`), never FAIL. `max_retry_after_violations` on a
 proxy of the file is an error unless the proxy is `http` and covered by
 `retry_after` (`proxy "api" is not covered by retry_after`).
 
@@ -1036,13 +1218,18 @@ require that streams were actually cut, name the action:
 | `expect` counts (`min_fired`, `max_fired`, `min_requests`) | 0..2^53 |
 | `expect` `min_samples` | 1..1,000,000,000 |
 | Header values in actions | 8192 bytes |
-| Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
+| Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` and `redis_command` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
 | `match.headers` | 64 entries per rule |
 | `match.statement` | 4096 bytes. The distinct patterns of a config together (identical patterns count once): at most 32 KiB; at most 64 `-` characters followed by `\` or a non-ASCII character (a character-class range with an escaped or non-ASCII upper end, which case folding expands code point by code point; the count is textual, so `--\s` counts too); at most 8192 RE2 instructions when compiled (counted repetitions are expanded: `[^z]{1000}` is about 1000 instructions, `.{0,200}` about 400). Matched against the first 16 KiB of each statement. |
 | `json_mutate` paths | 1024 bytes, 64 elements, index at most 2^20 |
 | `json_mutate` response body | 8 MiB and 262,144 values (not configurable) |
 | `sse_truncate.after_events`, `sse_error.after_events` | 0..1,000,000 |
 | `sse_error.message` | 4096 bytes |
+| `redis_error.code`, `redis_error.message` | 32 characters, 512 bytes |
+| Redis commands awaiting a reply, per connection | 1024 inspected; commands past that are forwarded without rules or events |
+| Redis keys examined | 64 per command, within its first 64 KiB |
+| Redis request argument | 512 MiB, as in Redis (a longer one gets Redis's protocol error and the connection closes); never buffered whole |
+| `redis_drop` wait for the reply | 30 s (not configurable) |
 | Event-stream buffer | 1 MiB per event, 64 MiB for all streams of the process (not configurable) |
 | `log.max_body_bytes` | 0..64 MiB |
 | Config document | 8 MiB, 200,000 values and 16 MiB of keys and values after alias expansion, depth 64 (through the API: 1 MiB body, 1 MiB of keys and values after alias expansion) |

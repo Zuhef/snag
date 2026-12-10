@@ -1,12 +1,14 @@
 # snag
 
 snag is a reverse proxy that you put between a service and the things it
-depends on (an HTTP API, a gRPC service, a Postgres database, any TCP
-server) on your own machine or in CI. It forwards traffic unchanged until a
-rule tells it to inject a fault: latency, a bandwidth cap, a reset
-connection, an HTTP 503, a gRPC `UNAVAILABLE`, a corrupted body, a Postgres
-`40001 serialization_failure`. Rules are matched per protocol (HTTP method
-and path, gRPC service and method, SQL statement text) and can be changed
+depends on (an HTTP API, a gRPC service, a Postgres database, a Redis
+server, any TCP server) on your own machine or in CI. It forwards traffic
+unchanged until a rule tells it to inject a fault: latency, a bandwidth
+cap, a reset connection, an HTTP 503, a gRPC `UNAVAILABLE`, a corrupted
+body, a Postgres `40001 serialization_failure`, a Redis `READONLY` error
+or a lost reply. Rules are matched per protocol (HTTP method and path,
+gRPC service and method, SQL statement text, Redis command, key and ACL
+category) and can be changed
 while traffic flows, from the CLI, a terminal UI, a web dashboard, a REST
 API or a Go client. The point is to find out, before production does,
 whether your retries, timeouts, pools and error handling behave the way you
@@ -33,6 +35,7 @@ think they do.
 | `http` | HTTP/1.x, plaintext | HTTP/1.1, plaintext or TLS |
 | `grpc` | HTTP/2 cleartext (h2c, prior knowledge) | h2c, or HTTP/2 over TLS |
 | `pg` | Postgres wire protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
+| `redis` | RESP2 and RESP3, plaintext (TLS from the client is refused) | plaintext or TLS |
 | `tcp` | any TCP stream | plaintext or TLS |
 
 **Faults.** Every action is listed with all its parameters in
@@ -44,19 +47,25 @@ think they do.
 | HTTP | `http` | `delay`, `abort` (status, body, headers, `Retry-After`), `rate_limit` (token bucket), `delay_body`, `truncate`, `corrupt_body`, `json_mutate`, `set_headers`, `remove_headers`, `drop` |
 | gRPC | `grpc` | `delay`, `abort` (gRPC status code and message), `deadline` (`DEADLINE_EXCEEDED` after the call's own `grpc-timeout`), `reset_stream`, `set_headers`, `remove_headers` |
 | Postgres | `pg` | `pg_error` (any SQLSTATE, at startup or per statement, ERROR or FATAL), `pg_delay`, `pg_terminate` |
+| Redis | `redis` | `redis_error` (any error prefix and message, per command or when the connection is accepted), `redis_delay`, `redis_miss` (read commands see missing keys), `redis_watch_abort` (EXEC fails as after a WATCH conflict), `redis_drop` (the command runs, its reply is lost), `redis_terminate` |
 | Event streams (SSE) | `http` | `sse_truncate`, `sse_disconnect`, `sse_delay`, `sse_drop`, `sse_duplicate`, `sse_strip_done` (`data: [DONE]`, `message_stop`, `response.completed`), `sse_error` (OpenAI and Anthropic error events), applied event by event to `text/event-stream` responses such as LLM token streams |
 
 **Matching.** HTTP method, path glob, host glob and header globs; gRPC
 service and method globs and metadata globs; Postgres statement regexp
-(RE2, case-insensitive). A rule targets one proxy or every proxy (`"*"`).
+(RE2, case-insensitive); Redis command glob, key glob (any key of the
+command) and ACL category (`write`, `read`, ...). Commands that set up a
+Redis connection or open a transaction (`auth`, `hello`, `select`,
+`reset`, `quit`, `multi`, `client|setname`, `client|setinfo`) are matched
+only by a rule that names them exactly. A rule targets one proxy or every
+proxy (`"*"`).
 
 **Triggers.** `always`, `percent`, `every_nth`, `first_n`, `after_n`,
 `window` (on/off duty cycle) and `header` (opt-in per request; the header
 value can override the status or delay, as in `x-snag-fault: abort=503`).
 
 **Counter scopes.** `every_nth`, `first_n`, `after_n` and `rate_limit`
-count per rule, per route (HTTP method and path, gRPC method, or SQL
-statement fingerprint) or per client connection.
+count per rule, per route (HTTP method and path, gRPC method, SQL
+statement fingerprint, or Redis command) or per client connection.
 
 **Presets.** Run `snag preset ls` for the full table.
 
@@ -80,6 +89,12 @@ statement fingerprint) or per client connection.
   `cannot_connect_now` (57P03, startup), `admin_shutdown` (57P01),
   `idle_in_transaction_session_timeout` (25P03), `connection_failure`
   (08006).
+- Redis errors, with the server's own messages: `redis_readonly`,
+  `redis_loading`, `redis_busy`, `redis_oom`, `redis_misconf`,
+  `redis_masterdown`, `redis_noreplicas`, `redis_noscript`,
+  `redis_noauth` and `redis_max_clients` (refused at connect). Some suggest
+  a match (`redis_readonly` only hits the `write` category), which is
+  copied into the rule.
 
 **Live control.** Every change goes through one control API and is applied
 atomically. A rule change never touches a listener or drops a connection.
@@ -128,9 +143,9 @@ connection ID. With a fixed seed, the same traffic in the same order gets
 the same faults. `snag up` prints the seed, and `snag run` records it in
 its report.
 
-**Observability.** Every HTTP request, gRPC call and inspected Postgres
-statement produces exactly one decision event (`pass` or `fault`, naming
-the rules and actions that took effect). Connections produce
+**Observability.** Every HTTP request, gRPC call, inspected Postgres
+statement and inspected Redis command produces exactly one decision
+event (`pass` or `fault`, naming the rules and actions that took effect). Connections produce
 `conn_open`/`conn_close` events, proxy problems produce `error` events, and
 configuration changes produce `config` events. Events are kept in a
 10,000-entry ring buffer (`snag log`, `GET /v1/log`), streamed over
@@ -168,14 +183,22 @@ screen in Chromium (Playwright) against a real snag. Its screenshots go
 to `SNAG_E2E_SHOTS` if set, used as given; otherwise each run makes a new
 private directory with mkdtemp (`$TMPDIR/snag-e2e-shots-XXXXXX`, mode
 0700), never a fixed name in a shared `/tmp` that another local user
-could create first. The run prints the directory and keeps it.
+could create first. The run prints the directory and keeps it. It also
+starts a private `redis-server` (7.0 or later) for its `redis` proxy,
+from `PATH` or from `SNAG_REDIS_BIN`, and fails without one.
 
 `bash scripts/integration.sh` runs the end-to-end tests in
 `test/integration`. The Postgres tests use `SNAG_TEST_PG_DSN`; when it is
 unset, the script starts the throwaway server of
 `scripts/pg-test-server.sh` and stops it again when the tests end (a
 server that was already running is left running). `pg-test-server.sh
-start` prints the DSN of that server. The driver tests
+start` prints the DSN of that server. The Redis tests use
+`SNAG_TEST_REDIS_URL`; when it is unset, the script starts and stops the
+server of `scripts/redis-test-server.sh` the same way, if `redis-server`
+(or `SNAG_REDIS_BIN`) is installed, and the Redis tests skip without one.
+The redis-py test runs the Python in `SNAG_PYTHON` (default below),
+which needs redis-py; it fails when a set `SNAG_PYTHON` lacks it and
+skips when the default Python is not usable. The driver tests
 (`go test -tags drivers ./internal/adapters/pg/`) run the Python
 interpreter (with psycopg 3) in `SNAG_PYTHON` and the pgJDBC jar in
 `SNAG_JDBC_JAR`; by default `snag/venv/bin/python` and
@@ -394,6 +417,42 @@ snag export -o snag-live.yaml
 exported configuration to snag-live.yaml
 ```
 
+**12. Fault a Redis cache.** With an empty Redis server on port 6379, add a
+`redis` proxy and make every write fail as on a read-only replica (the
+preset's suggested match, `redis_category: write`, is copied into the
+rule):
+
+```sh
+snag proxy add --name cache --protocol redis --listen 127.0.0.1:16379 --upstream 127.0.0.1:6379
+snag preset apply redis_readonly --proxy cache
+redis-cli -p 16379 set greeting hello
+redis-cli -p 16379 get greeting
+```
+
+```
+added proxy cache (redis) 127.0.0.1:16379 -> 127.0.0.1:6379 [listening]
+added rule redis-readonly on cache: on, trigger always, actions redis_error
+(error) READONLY You can't write against a read only replica.
+(nil)
+```
+
+Point an application at `redis://127.0.0.1:16379` the same way. As
+config:
+
+```yaml
+proxies:
+  - name: cache
+    protocol: redis
+    listen: 127.0.0.1:16379
+    upstream: 127.0.0.1:6379
+rules:
+  - name: redis-readonly
+    proxy: cache
+    match: { redis_category: write }
+    actions:
+      - redis_error: { preset: redis_readonly }
+```
+
 Stop snag with Ctrl-C in its terminal, and stop the Python server with
 `kill %1`.
 
@@ -444,7 +503,8 @@ proxy with these three rules (`mobile-3g` starts disabled there). Variations:
   per client connection. Narrow the rule with `match`, for example
   `match: { method: POST, path: "/v1/orders*" }`.
 - For gRPC use `delay` the same way. For Postgres use
-  `pg_delay: { ms: 3000 }`, which delays every 4th statement.
+  `pg_delay: { ms: 3000 }`, which delays every 4th statement, and for
+  Redis `redis_delay: { ms: 3000 }`, which delays every 4th command.
 - `corrupt_body` is HTTP only. On any protocol,
   `corrupt_bytes: { percent: 5 }` flips one byte in 5% of the chunks read
   from the connection. Against TLS streams that only produces handshake or
@@ -530,6 +590,18 @@ such a proxy are rejected. `passthrough` cannot be combined with
 
 Drivers tested against the pg proxy: pgx (Go), psycopg 3 (Python),
 node-postgres and pgJDBC. gRPC has been tested with grpc-go clients only.
+
+**Redis and TLS.** Clients speak plaintext RESP2 or RESP3 to snag
+(`HELLO 3` works). A client that starts a TLS handshake (`rediss://`,
+`redis-cli --tls`) is closed with an `error` event: `client sent a TLS
+handshake; this redis proxy relays plaintext (use protocol tcp to relay
+TLS untouched)`. For a server that only accepts TLS, set
+`tls: { upstream: true }`. `AUTH` and `HELLO ... AUTH` are relayed
+untouched, so the server's own password or ACL applies. Only standalone
+Redis is supported (no Cluster or Sentinel). Clients tested against the
+redis proxy: redis-cli, redis-benchmark and redis-py (RESP2 and RESP3),
+with Redis 7.0; upstream TLS was tested against a real TLS-only
+redis-server. Valkey has not been tested.
 
 ## CI: snag run
 
@@ -802,7 +874,13 @@ hosts, so its control API is locked to the local user by default.
   `database` startup parameters are recorded, password and SASL messages
   are never inspected, and statement text is recorded only with
   `log.pg_statements: true` (normalized: literals replaced by `?`, at most
-  200 characters).
+  200 characters). For Redis, events record the command name of a command
+  snag's table knows and `unknown` for anything else, so a secret sent as
+  the first word never reaches the log. With `log.redis_keys: true` they
+  also record the first key of each command (escaped, at most 200 bytes);
+  keys are your application's data. No other argument (values, `AUTH` and
+  `HELLO` passwords, `CONFIG SET` values, script bodies) and no reply is
+  ever recorded.
 - **Body capture is off by default.** With `log.capture_bodies: true`, HTTP
   responses changed by a body action record the body before and after the
   change, each capped at `log.max_body_bytes` (default 4096). Bodies are not
@@ -899,8 +977,8 @@ hosts, so its control API is locked to the local user by default.
   to validate and compile (`POST /v1/panic` waits for an apply in progress
   to finish); ordinary patterns cost microseconds.
 - **Glob cost.** Literal, prefix (`/v1/*`), suffix (`*.json`) and `*`
-  globs are plain string comparisons. Other globs, and every `host` glob,
-  run an automaton whose cost is the value length times one word per 64
+  globs are plain string comparisons. Other globs, and every `host` and
+  `redis_command` glob, run an automaton whose cost is the value length times one word per 64
   pattern characters, and paths and header values can be up to 1 MiB. So
   that a small hostile config cannot pin a core per request, the distinct
   automaton globs of a config may use at most 4096 words together
@@ -919,6 +997,22 @@ hosts, so its control API is locked to the local user by default.
   together at most 16384 routes and 65536 connections (measured: about
   4 MiB and 14 MiB), so a config with many keyed rules cannot multiply
   the per-rule limits.
+- **Redis relay.** A Redis command's arguments are never held in memory
+  whole: snag reads at most the first 64 KiB of a command to find its name
+  and keys and streams the rest, and replies are streamed without being
+  parsed into values. Per connection it keeps at most 1024 commands
+  awaiting a reply. An HTTP request sent to a `redis` proxy (for example
+  by a web page) ends the connection before any of its lines runs as a
+  command, also when a rule would fault every command: request lines sent
+  as inline requests reach the server untouched, and Redis closes the
+  connection, and `POST` or `Host:` sent as a command makes snag close it
+  itself, with an `error` event. Injected errors and misses are
+  carried out by the real server (see [Limitations](#limitations)), so
+  they show in its statistics. A loopback `redis` proxy gives other local
+  users no access the server does not already give them, but each
+  connection costs memory (measured with a test client, about 90 KiB
+  per idle connection and about 520 KiB with 1024 commands awaiting
+  replies), so set `max_conns` on proxies that untrusted local users can reach.
 - **Event-stream cost.** The upstream decides what an event stream
   holds, so the `sse_*` actions parse it incrementally, inspecting each
   byte once however the stream is split into reads, and buffer at most
@@ -948,6 +1042,16 @@ stop`) and delete the directory. `scripts/integration.sh` takes the DSN
 from the script, not from whatever listens on the port, and stops a server
 it started when the tests end.
 
+`scripts/redis-test-server.sh` does the same for Redis: a random password
+per data directory (kept in owner-only files, passed to `redis-cli` in
+`REDISCLI_AUTH`, never on a command line), a directory under
+`$XDG_STATE_HOME/snag/redis-test` (`SNAG_REDIS_DIR` overrides it) that
+must be a real directory of yours with mode 0700, and a random port kept
+in that directory. Before it prints the URL with the password, it checks
+that the listener on the port is the server it started, so a port another
+local user bound first never receives the password. It stops only the
+server it started.
+
 **`--allow-remote-api`.** This flag exposes the control API on a
 non-loopback address over plain HTTP. Anyone who can reach the port and
 read the token, which travels unencrypted, can add proxies that listen on
@@ -975,7 +1079,7 @@ loopback API instead.
   peer fails, or a fault such as `limit_data` fires, while those bytes are
   delivered, the connection ends at once, still with a reset; so does a
   failed write to the aborting side that snag sees before the failed read.
-  The http, grpc and postgres proxies handle a client abort at their
+  The http, grpc, postgres and redis proxies handle a client abort at their
   protocol level instead.
 - `scope: route` and `scope: connection` counters and rate-limit buckets
   are kept for at most 4096 routes and 16384 connections per rule, and
@@ -995,7 +1099,12 @@ loopback API instead.
   `sse_disconnect` (where the time-based cut lands); and SSE pass-through
   for lack of buffer budget (it depends on other concurrent streams). SSE
   drop, duplicate, jitter, truncate and error placement are
-  deterministic.
+  deterministic. On Redis connections, three things depend on timing:
+  which commands are inspected once more than 1024 await their replies on
+  one connection (it depends on how fast replies arrive), when a
+  `redis_delay` ends early because panic mode turned on or its rule went
+  away, and decisions abandoned when the server sends a reply snag did not
+  expect.
 - Event-stream actions need an uncompressed `text/event-stream` response:
   a stream the upstream compresses anyway passes through untouched. An
   event over 1 MiB, or more than 64 MiB of buffered events across all
@@ -1057,10 +1166,10 @@ loopback API instead.
   last 60 seconds divided by 60, also during the first minute after start
   or reset.
 - A glob that needs the automaton (one with `?`, a `*` inside the
-  pattern or at both ends, or any `host` glob) does not match a path,
-  host or header value longer than 64 KiB, even one it would otherwise
-  match. Literal, prefix, suffix and `*` globs match values of any
-  length.
+  pattern or at both ends, or any `host` or `redis_command` glob) does
+  not match a path, host or header value longer than 64 KiB, even one it
+  would otherwise match. Literal, prefix, suffix and `*` globs match
+  values of any length.
 - Seeds are unsigned 64-bit integers. Generated seeds are usually above
   2^53, which JavaScript's `JSON.parse` cannot represent exactly. The
   dashboard reads the exact value from the raw response (and marks the
@@ -1100,7 +1209,9 @@ loopback API instead.
 - The `Host` check of `http` proxies only stops pages that use DNS
   rebinding from reading responses. A web page can still send blind
   cross-origin requests to `http://127.0.0.1:<port>` (like any local
-  service), and `grpc`, `pg` and `tcp` proxies check nothing. Proxies with
+  service), and `grpc`, `pg`, `redis` and `tcp` proxies check nothing
+  (a `redis` proxy closes a connection that sends an HTTP request, as
+  Redis does). Proxies with
   `allow_remote: true` accept any `Host`.
 - Requests that Go's HTTP server rejects before snag's handler runs
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
@@ -1186,6 +1297,97 @@ loopback API instead.
   that pass produce no event.
 - With `client_tls: passthrough`, only connection-level actions apply.
 
+**Redis**
+
+- Standalone Redis only: no Cluster or Sentinel, and `MOVED` and `ASK`
+  cannot be injected. Tested with Redis 7.0; Valkey has not been tested.
+- Clients must speak plaintext to snag. A client that starts a TLS
+  handshake (`rediss://`) is refused with an `error` event; snag can still
+  speak TLS to the server (`tls.upstream`).
+- Throughput: a `redis` proxy inspects every command and publishes an
+  event for each, and costs far more than a `tcp` proxy. Measured with
+  `redis-benchmark -c 50 -t get,set,lpush,lpop,mset` on 4 cores, its
+  throughput was 51-57% below the `tcp` proxy's for the single-key
+  commands and 33% below for MSET with 16 commands pipelined (56-60% and
+  37% with 10 rules that do not match), and 26-30% below without
+  pipelining. That misses the target of at most 15% below a `tcp` proxy.
+  See
+  [docs/PERFORMANCE.md](docs/PERFORMANCE.md#redis).
+- snag never fakes transaction state. To inject an error it sends the
+  server, in the command's place, a command the server answers at exactly
+  the same position: the unknown command `snag.<nonce>` (or `DISCARD`
+  for EXEC and DISCARD), and swaps only that reply. `redis_miss` sends the
+  command with every key renamed to one that cannot exist (the original
+  key followed by a suffix). So the server sees the substitutes:
+  `snag.<nonce>` does not show in MONITOR or the command statistics, but
+  counts in `errorstat_ERR` and the error totals of `INFO stats`, and
+  `DISCARD` substitutes show in MONITOR and `cmdstat_discard`. Renamed
+  keys start with the original key, so ACL key patterns usually still
+  match; when one does not, the client gets the server's real `-NOPERM`.
+- `redis_error` needs a server whose unknown-command error repeats the
+  command name, as Redis does. snag checks every swapped reply, and when
+  the server's answers do not line up with the commands (any other
+  answer, or one that names the nonce where it should not), it closes the
+  connection with an `error` event rather than let the client see a reply
+  out of place.
+- SUBSCRIBE and its relatives, MONITOR, CLIENT REPLY OFF or SKIP,
+  REPLCONF, SYNC, PSYNC and inline requests (plain text lines) switch the
+  connection to a byte-for-byte relay once forwarded, and so does a reply
+  snag cannot attribute to a command: later commands on that connection
+  get no rules and no events, and RESET does not switch it back.
+- Module commands that send no reply or more than one are not supported:
+  the client still receives the server's bytes unchanged, but replies are
+  attributed to the wrong commands, and once an injected fault is
+  involved the connection is closed. `SCRIPT DEBUG YES` or
+  `SCRIPT DEBUG SYNC` sessions break the matching the same way.
+- Commands that scripts and functions run (EVAL, FCALL) are not seen:
+  rules see the EVAL or FCALL command itself.
+- Commands snag's table (Redis 7.0's) does not know, such as newer or
+  module commands, are logged as `unknown`, have no ACL category, share
+  the route `unknown`, and are assumed to get exactly one reply.
+- At most 1024 inspected commands await their reply per connection.
+  Commands sent past that are forwarded without rules and get no event.
+- Keys beyond the first 64 of a command, or beyond its first 64 KiB, are
+  not examined: `redis_key` does not see them, and `redis_miss` does not
+  apply to such a command.
+- `redis_miss` applies only to read-only commands. Simulating an empty
+  queue with LPOP or BLPOP is not supported (they are write commands),
+  and XREAD only without `BLOCK` or with a timeout of at least 1 ms.
+- With client-side caching (`CLIENT TRACKING`, outside `BCAST` mode), the
+  server tracks the renamed key of a `redis_miss`, not the real one, so a client can keep
+  the cached miss for the real key until something else invalidates it.
+- `redis_delay` also holds every command pipelined after the delayed one.
+- `redis_drop` waits at most 30 seconds for the reply it drops (not
+  configurable); a drop on a blocking command can wait that long.
+  Commands the client sends after the dropped one are not forwarded and
+  get no event; only commands forwarded before it run.
+- `redis_watch_abort` closes the connection when HELLO was sent inside
+  MULTI earlier on it (the protocol version, and so the null to answer,
+  is then unknown). On an EXEC whose transaction the server already
+  refuses (a queued command was rejected, an injected error included),
+  it returns the null of a WATCH conflict where the server would answer
+  `-EXECABORT`; the transaction runs in neither case.
+- When the client stops sending, snag passes the half-close on and still
+  delivers the replies due (for at most 30 seconds after a `redis_drop`,
+  a protocol error or the end of the client's stream). A client that
+  resets the connection ends it at once, and replies still due are lost.
+  When the server closes without reading the rest of the client's
+  stream, the replies it sent before still reach the client for up to
+  half a second.
+- snag frames requests more strictly than Redis: a CR not followed by LF,
+  or a payload not followed by CRLF, gets Redis's `-ERR Protocol error`
+  and closes the connection. Its `expected '$'` error does not quote the
+  client's byte, and a NUL inside a count or length line is refused at
+  once where Redis waits for more bytes. A command answered with an
+  injected error is not checked against Redis's limits for clients that
+  have not authenticated: a long request before AUTH does not close the
+  connection.
+- Startup-phase rules (`redis_error` with phase `startup`) are evaluated
+  when a connection is accepted, so they also see and count port probes
+  that never send anything.
+- The event of a blocking command (BLPOP, XREAD BLOCK, WAIT) appears when
+  it returns, and its `dur_ms` includes the time it was blocked.
+
 **Control API and dashboard**
 
 - A service worker that another server registered on the API port before
@@ -1248,17 +1450,18 @@ loopback API instead.
 `TERM=xterm-256color` only.
 
 **Not implemented.** snag does not terminate client TLS (no local CA or
-HTTPS interception), has no scenario timelines that chain rules over time
-(only the per-rule `window` trigger), no record and replay, no
-frame-level WebSocket faults, no per-message faults inside gRPC
-streams, no OpenTelemetry export and no kernel-level packet loss.
+HTTPS interception, no TLS from Redis clients), has no scenario
+timelines that chain rules over time (only the per-rule `window`
+trigger), no record and replay, no frame-level WebSocket faults, no
+per-message faults inside gRPC streams, no Redis Cluster or Sentinel
+support, no OpenTelemetry export and no kernel-level packet loss.
 
 ## Project layout
 
 ```
 cmd/snag/                 CLI (cobra); wires the packages together
 internal/rules/           config schema, strict decoding, validation, compiled RuleSet, triggers, seeded RNG
-internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE presets (data only)
+internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE and Redis error presets (data only)
 internal/events/          events, ring buffer, pub/sub, JSONL sink, statistics, Prometheus output, redaction
 internal/l4/              connection shaping: latency, bandwidth, slicer, stall, reset, limit, corrupt
 internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS
@@ -1267,17 +1470,20 @@ internal/adapters/httpx/  HTTP/1.1 reverse proxy and HTTP faults, including even
 internal/sse/             server-sent event splitter (incremental, bounded buffer, process-wide budget)
 internal/adapters/grpcx/  gRPC proxy (h2c in; h2c or TLS out) and gRPC faults
 internal/adapters/pg/     Postgres wire-protocol relay and error injection
-internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres fault bridge
+internal/adapters/redis/  Redis (RESP2/RESP3) relay and fault injection
+internal/resp/            RESP request and reply framing (bounded, streaming), Redis command table, key extraction
+internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres and Redis fault bridges
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)
 internal/tui/             terminal UI; talks only to pkg/client
 pkg/client/               public Go client for the control API
 web/                      dashboard source (Svelte, TypeScript, Vite)
-scripts/                  build-web.sh, pg-test-server.sh, integration.sh, bench.sh
-test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, TCP,
-                          snag run, security, determinism, soak, benchmark) and Postgres driver
-                          checks (psycopg, node-postgres, pgJDBC)
+scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh, integration.sh, bench.sh
+test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, Redis,
+                          TCP, snag run, security, determinism, soak, benchmark), Postgres driver
+                          checks (psycopg, node-postgres, pgJDBC) and Redis client checks
+                          (redis-cli, redis-benchmark, redis-py)
 examples/                 example configs
 docs/                     reference documentation
 ```

@@ -188,8 +188,9 @@ When the config has an [`expect` block](CONFIG.md#expect) (or
 The block is taken from the config file when the run starts: the command
 can replace the running config (`PUT /v1/config`, `snag import`) but not
 what it is checked against. Before the command starts, checks that a
-proxy of the config cannot measure (a latency or error rate check on a
-`pg` or `tcp` proxy, request counts on a `tcp` proxy,
+proxy of the config cannot measure (a latency check on a `pg` or `tcp`
+proxy, an error rate check on a proxy that is not `http` or `grpc`,
+request counts on a `tcp` proxy,
 `max_retry_after_violations` on a proxy that is not `http` or not covered
 by the config's `retry_after` block) are a snag failure (125).
 
@@ -338,13 +339,13 @@ Only the affected listener restarts.
 ### snag proxy add
 
 ```
-snag proxy add --name NAME --protocol tcp|http|grpc|pg --listen ADDR --upstream HOST:PORT [flags]
+snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis --listen ADDR --upstream HOST:PORT [flags]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--name` | Proxy name (`[a-z0-9][a-z0-9-]{0,62}`). |
-| `--protocol` | `tcp`, `http`, `grpc` or `pg` (default `tcp`). |
+| `--protocol` | `tcp`, `http`, `grpc`, `pg` or `redis` (default `tcp`). |
 | `--listen` | Listen address; a bare `:port` means `127.0.0.1:port`. |
 | `--upstream` | Upstream `host:port`. |
 | `--max-conns N` | Maximum concurrent client connections (`0` = unlimited). |
@@ -360,6 +361,8 @@ snag proxy add --name NAME --protocol tcp|http|grpc|pg --listen ADDR --upstream 
 $ snag proxy add --name db --protocol pg --listen :15432 --upstream 127.0.0.1:5432
 added proxy db (pg) 127.0.0.1:15432 -> 127.0.0.1:5432 [listening]
 $ snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream
+$ snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379
+added proxy cache (redis) 127.0.0.1:16379 -> 127.0.0.1:6379 [listening]
 ```
 
 ### snag proxy ls
@@ -409,12 +412,14 @@ Three forms:
 | `--preset NAME` | Build the rule from a preset. |
 | `--action SPEC` | Action, repeatable: `kind`, `kind.param=value` or `kind={json}`. Several `--action` flags naming the same kind fill one action. |
 | `--trigger SPEC` | `always` or `kind=value` (`percent=5`, `every_nth=4`, `window.on=30s`); repeatable for nested fields. |
-| `--match SPEC` | `field=value` (`method=POST`, `path=/v1/*`, `statement=^update`, `headers.x-user=alice`); repeatable. |
+| `--match SPEC` | `field=value` (`method=POST`, `path=/v1/*`, `statement=^update`, `headers.x-user=alice`, `redis_command=get`, `redis_category=write`); repeatable. |
 | `--scope` | Counter scope: `rule`, `route` or `connection`. |
 | `--disabled` | Add the rule disabled. |
 | `--ttl D` | Delete the rule D after it is added (`10ms`..`168h`, for example `10m`). With `-f` it applies to every rule of the file and replaces any `expires_at` the file sets. |
 
-`--trigger`, `--match` and `--scope` also adjust a preset.
+`--trigger`, `--match` and `--scope` also adjust a preset. A preset's
+suggested match (the MATCH column of `snag preset ls`) is used only when
+no `--match` is given; any `--match` replaces it.
 
 Prefer `--ttl` for faults added by hand or by a script: if the script fails
 before it removes the rule, the server still does. The rule's deadline is
@@ -445,6 +450,10 @@ $ snag rule add --name flaky --proxy web --action abort.status=503 --trigger per
 $ snag rule add --name mobile --proxy web --preset 3g --ttl 10m
 added rule mobile on web: on, trigger always, actions profile, expires 2026-12-09T17:40:00.000Z
 $ snag rule add --name pg-retry --proxy db --match 'statement=^\s*update' --trigger percent=5 --action pg_error.preset=serialization_failure
+$ snag rule add --name ro --proxy cache --match redis_category=write --action redis_error.preset=redis_readonly
+$ snag rule add --name cold --proxy cache --match redis_command=get --match 'redis_key=session:*' --action redis_miss
+added rule cold on cache: on, trigger always, actions redis_miss
+$ snag rule add --name lost --proxy cache --match 'redis_command=incr*' --action redis_drop
 $ snag rule add -f rule.yaml
 ```
 
@@ -518,10 +527,25 @@ snag rule off NAME...    # alias: disable
 snag preset ls [--json]
 ```
 
-Alias `list`. Prints three tables: network profiles (RTT and down/up
-Kbps), HTTP presets (trigger, actions, description) and Postgres presets
-(SQLSTATE, phase, severity, description). The values are listed in
+Alias `list`. Prints four tables: network profiles (RTT and down/up
+Kbps), HTTP presets (trigger, actions, description), Postgres presets
+(SQLSTATE, phase, severity, description) and Redis presets (error code,
+phase, suggested match, description). The values are listed in
 [CONFIG.md](CONFIG.md#presets).
+
+```
+REDIS              CODE        PHASE    MATCH                   DESCRIPTION
+redis_readonly     READONLY    command  redis_category=write    Writes hitting a replica after failover
+redis_loading      LOADING     command  -                       Server restarting and loading its data
+redis_busy         BUSY        command  -                       A long-running script blocks the server
+redis_oom          OOM         command  redis_category=write    maxmemory reached without eviction
+redis_misconf      MISCONF     command  redis_category=write    Snapshots failing, writes refused
+redis_masterdown   MASTERDOWN  command  -                       Replica lost its primary
+redis_noreplicas   NOREPLICAS  command  redis_category=write    min-replicas-to-write not met
+redis_noscript     NOSCRIPT    command  redis_command=evalsha*  Script cache flushed or server restarted
+redis_noauth       NOAUTH      command  -                       Password set or rotated on the server
+redis_max_clients  ERR         startup  -                       maxclients reached; connection refused
+```
 
 ### snag preset apply
 
@@ -532,13 +556,26 @@ snag preset apply PRESET --proxy P [--name R] [--disabled] [--ttl D]
 Add a rule that applies a preset to a proxy (or `*`). Without `--name`, the
 rule is named after the preset with `_` replaced by `-`
 (`too_many_connections` becomes `too-many-connections`). `--ttl D` deletes
-the rule D after it is added, as with `snag rule add`.
+the rule D after it is added, as with `snag rule add`. A preset's
+suggested match is copied into the rule (`snag rule get` shows it).
 
 ```
 $ snag preset apply 3g --proxy web
 added rule 3g on web: on, trigger always, actions profile
 $ snag preset apply http-500 --proxy web --ttl 5m
 $ snag preset apply serialization_failure --proxy pg-main --name pg-retry
+$ snag preset apply redis_readonly --proxy cache
+added rule redis-readonly on cache: on, trigger always, actions redis_error
+$ snag rule get redis-readonly
+name: redis-readonly
+proxy: cache
+enabled: true
+match:
+    redis_category: write
+scope: rule
+actions:
+    - redis_error:
+        preset: redis_readonly
 ```
 
 ## snag panic
@@ -635,6 +672,27 @@ back), `error` (`<provider>/<type or code>` of an injected error event),
 ```
 $ snag log --proxy llm --kind fault --limit 1
 22:53:17.613 fault      llm conn=1 req=1 [stream-cut/sse_drop stream-cut/sse_truncate] GET /v1/chat status=200 dur=2.1ms bytes=90 sse=in:7,out:6,dropped:1,cut:events,end:abort sse_drop 1 event; sse_truncate after 6 events (abort)
+```
+
+A Redis command shows its name where HTTP shows method and path
+(`unknown` for a command snag's table does not know, and for inline
+requests), and `redis=` lists the parts of the event's `redis` object
+that are set, in this order: `keys` (keys examined), `error` (the
+injected error code), `reply` (`miss`, `watch_abort`, `dropped` or
+`lost`), `passthrough` (why the connection is relayed uninspected from
+this command on) and `key` (the first key, with `log.redis_keys` only).
+Spaces, commas and bytes outside printable ASCII in a value are written
+as `\xNN`. A startup fault has no request ID and ends with `startup`.
+`--json` carries the `redis` object.
+
+```
+$ snag log --proxy cache --kind fault --limit 3
+17:43:19.074 fault      cache conn=1 [max-clients/redis_error] redis=error:ERR startup
+17:43:19.078 fault      cache conn=2 req=1 [replica-failover/redis_error] set dur=0.3ms redis=keys:1,error:READONLY,key:session:42
+17:43:19.082 fault      cache conn=3 req=2 [cold-cache/redis_miss] get dur=0.3ms redis=keys:1,reply:miss,key:session:42
+$ snag log --proxy cache --kind pass --limit 2
+17:43:19.086 pass       cache conn=4 req=3 get dur=0.2ms redis=keys:1,key:user\x207
+17:43:19.089 pass       cache conn=5 req=4 unknown dur=0.2ms redis=passthrough:inline
 ```
 
 ## snag export

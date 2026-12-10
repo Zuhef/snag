@@ -35,13 +35,23 @@ export interface ParamDef {
 export interface ActionDef {
   kind: string;
   label: string;
-  phase: 'conn' | 'request' | 'statement';
+  phase: 'conn' | 'request' | 'statement' | 'command';
   protocols: Protocol[];
   params: ParamDef[];
   help: string;
 }
 
-const ALL: Protocol[] = ['tcp', 'http', 'grpc', 'pg'];
+const ALL: Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis'];
+
+/** Redis ACL categories, the values of match.redis_category. */
+export const REDIS_CATEGORIES: readonly string[] = [
+  'admin', 'bitmap', 'blocking', 'connection', 'dangerous', 'fast', 'geo', 'hash', 'hyperloglog', 'keyspace', 'list',
+  'pubsub', 'read', 'scripting', 'set', 'slow', 'sortedset', 'stream', 'string', 'transaction', 'write',
+];
+
+/** Help for match.redis_command: commands that only their literal name matches. */
+export const REDIS_COMMAND_HINT =
+  'Glob on the lower-case command name, "config|set" for subcommands. auth, hello, select, reset, quit, multi, client|setname and client|setinfo match only their exact name.';
 
 const DIRECTION: ParamDef = {
   key: 'direction',
@@ -395,6 +405,61 @@ export const ACTIONS: ActionDef[] = [
   },
   { kind: 'pg_terminate', label: 'Postgres terminate', phase: 'statement', protocols: ['pg'], help: 'Send FATAL 57P01, then close.', params: [] },
   {
+    kind: 'redis_error',
+    label: 'Redis error',
+    phase: 'command',
+    protocols: ['redis'],
+    help: 'Answer the command with an error instead of running it (choose a preset or a code).',
+    params: [
+      { key: 'preset', label: 'Preset', type: 'select', options: [] },
+      { key: 'code', label: 'Code', type: 'text', hint: 'Default: ERR' },
+      { key: 'message', label: 'Message', type: 'text' },
+      {
+        key: 'phase',
+        label: 'Phase',
+        type: 'select',
+        options: [
+          { value: '', label: 'default' },
+          { value: 'command', label: 'command' },
+          { value: 'startup', label: 'startup (on connect, then close)' },
+        ],
+      },
+    ],
+  },
+  {
+    kind: 'redis_delay',
+    label: 'Redis delay',
+    phase: 'command',
+    protocols: ['redis'],
+    help: 'Hold the command, and everything pipelined after it, before forwarding it.',
+    params: [ms('ms', 'Delay', 10000, true, true), ms('jitter_ms', 'Jitter', 5000)],
+  },
+  {
+    kind: 'redis_miss',
+    label: 'Redis miss',
+    phase: 'command',
+    protocols: ['redis'],
+    help: 'Run a read-only command against keys that cannot exist, so it gets what Redis returns for missing keys.',
+    params: [],
+  },
+  {
+    kind: 'redis_watch_abort',
+    label: 'Redis watch abort',
+    phase: 'command',
+    protocols: ['redis'],
+    help: 'Fail EXEC as when a watched key changed; the server discards the transaction.',
+    params: [],
+  },
+  {
+    kind: 'redis_drop',
+    label: 'Redis drop reply',
+    phase: 'command',
+    protocols: ['redis'],
+    help: 'Forward the command, then lose its reply and close the connection.',
+    params: [],
+  },
+  { kind: 'redis_terminate', label: 'Redis terminate', phase: 'command', protocols: ['redis'], help: 'Close both connections without sending the command.', params: [] },
+  {
     kind: 'sse_truncate',
     label: 'Stream: truncate',
     phase: 'request',
@@ -564,7 +629,8 @@ export function actionSummary(a: Action): string {
       return `latency ${n('ms') ?? 0} ms${p.jitter_ms ? ` ±${n('jitter_ms')}` : ''}`;
     case 'delay':
     case 'pg_delay':
-      return `${kind === 'pg_delay' ? 'pg delay' : 'delay'} ${n('ms') ?? 0} ms${p.jitter_ms ? ` ±${n('jitter_ms')}` : ''}`;
+    case 'redis_delay':
+      return `${kind.replace('_', ' ')} ${n('ms') ?? 0} ms${p.jitter_ms ? ` ±${n('jitter_ms')}` : ''}`;
     case 'abort':
       if (p.status) return `abort ${n('status')}`;
       if (p.code !== undefined) return `abort gRPC ${n('code')}`;
@@ -575,6 +641,8 @@ export function actionSummary(a: Action): string {
       return `profile ${String(p.name ?? '')}`;
     case 'pg_error':
       return `pg error ${String(p.preset || p.sqlstate || '')}`.trim();
+    case 'redis_error':
+      return `redis error ${String(p.code || p.preset || '')}`.trim();
     case 'truncate':
       return p.fraction !== undefined ? `truncate to ${n('fraction')}` : `truncate to ${n('bytes') ?? 0} B`;
     case 'corrupt_body':

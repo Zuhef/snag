@@ -578,6 +578,64 @@ indicative only.
   chunks. That is needed to apply latency without serializing
   throughput.
 
+## Redis
+
+Measured on 2026-12-10 on the same kind of container (4 vCPUs, Linux
+6.18), idle apart from the benchmark (1-minute load average below 1
+before the run), with redis-server 7.0.15 (no persistence) on loopback
+and one `snag up` holding three proxies to it: a `tcp` proxy, a `redis`
+proxy without rules, and a `redis` proxy with 10 rules that never match
+the benchmark's commands (five with a `redis_command` glob and five with
+a `redis_key` glob, so every command is matched against all 10). A `tcp`
+proxy has no match field that selects traffic, so it was measured
+without rules only.
+`redis-benchmark -c 50 -t get,set,lpush,lpop,mset -q` ran against four
+targets: the server directly, the `tcp` proxy and both `redis` proxies,
+with 16 commands pipelined per connection (`-P 16 -n 3000000`) and
+without pipelining (`-P 1 -n 400000`). Each MSET sets 10 keys. The
+targets were run alternately, five rounds; the table shows the medians
+of the five rounds (throughput, and p50 latency as redis-benchmark
+reports it). Absolute rates on this shared container vary from run to
+run; compare the targets within the table.
+
+| workload | direct req/s | `tcp` proxy req/s | `redis` proxy req/s | `redis`, 10 rules req/s | `redis` vs `tcp` | `redis`, 10 rules vs `tcp` | `redis` vs direct | p50 ms direct / `tcp` / `redis` / `redis`, 10 rules |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SET, `-P 16` | 1143729 | 911300 | 402685 | 375752 | -56% | -59% | -65% | 0.535 / 0.727 / 1.599 / 1.743 |
+| GET, `-P 16` | 1352570 | 966184 | 411466 | 390269 | -57% | -60% | -70% | 0.447 / 0.663 / 1.567 / 1.655 |
+| LPUSH, `-P 16` | 1145913 | 899550 | 402468 | 377169 | -55% | -58% | -65% | 0.583 / 0.743 / 1.607 / 1.711 |
+| LPOP, `-P 16` | 966495 | 825310 | 400909 | 363152 | -51% | -56% | -59% | 0.687 / 0.839 / 1.591 / 1.791 |
+| MSET, `-P 16` | 411692 | 363769 | 243962 | 228519 | -33% | -37% | -41% | 1.727 / 2.023 / 2.871 / 2.983 |
+| SET, `-P 1` | 109709 | 89787 | 66258 | 64072 | -26% | -29% | -40% | 0.223 / 0.359 / 0.575 / 0.591 |
+| GET, `-P 1` | 108637 | 91158 | 66811 | 66489 | -27% | -27% | -39% | 0.223 / 0.351 / 0.583 / 0.575 |
+| LPUSH, `-P 1` | 110162 | 92060 | 66957 | 64579 | -27% | -30% | -39% | 0.215 / 0.359 / 0.575 / 0.599 |
+| LPOP, `-P 1` | 111669 | 89706 | 64537 | 63786 | -28% | -29% | -42% | 0.215 / 0.359 / 0.591 / 0.599 |
+| MSET, `-P 1` | 124844 | 80923 | 56306 | 54385 | -30% | -33% | -55% | 0.303 / 0.423 / 0.679 / 0.695 |
+
+The round-to-round spread was small next to these gaps: with `-P 16`
+the `redis` proxy without rules stayed between 373274 and 442347 SET/s
+and between 385802 and 419522 GET/s, and with 10 rules between 342818
+and 396668 SET/s.
+
+**The `redis` proxy misses its target.** The target was a throughput loss
+of at most 15% against a `tcp` proxy with 16 commands pipelined; the
+measured loss is 51-57% for the single-key commands and 33% for MSET,
+and 56-60%
+and 37% with 10 non-matching rules. Without pipelining it is 26-30%
+(27-33% with the rules). With 16 commands pipelined, the proxy with
+the 10 rules was slower than the one without in every round, by 1-13%
+(medians 5-9% lower); without pipelining the difference (medians 0-4%
+lower) was within the round-to-round spread.
+
+Measured cause. The `redis` proxy is CPU-bound where the `tcp` proxy
+only copies bytes: it frames and classifies every command, frames every
+reply and publishes one event per command. In a CPU profile of the
+`redis` proxy taken in an earlier run with the same kind of workload
+(`redis-benchmark -c 50 -P 16 -t get,set`, no rules), publishing events
+on the process-wide event bus took 15-18% of the samples, framing and
+classifying commands about 10%, system calls about 21%, and reading and
+framing the replies about 1%; allocation and garbage collection also
+showed in the profile.
+
 ## Soak (leak check)
 
 `SNAG_SOAK=2m go test -tags integration -count=1 -timeout 15m -run '^TestSoak$' -v ./test/integration/`

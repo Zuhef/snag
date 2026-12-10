@@ -3,7 +3,7 @@
   import { api, ApiError, errorMessage } from '../lib/api';
   import { app } from '../lib/app.svelte';
   import { actionSummary, triggerSummary } from '../lib/schema';
-  import type { Action, FieldError, Rule, Trigger } from '../lib/types';
+  import type { Action, FieldError, Match, Protocol, Rule, Trigger } from '../lib/types';
   import { ttlProblem, uid } from '../lib/util';
   import Modal from './Modal.svelte';
 
@@ -15,13 +15,18 @@
 
   let { open, defaultProxy, onclose }: Props = $props();
 
-  type Group = 'network' | 'http' | 'pg';
+  type Group = 'network' | 'http' | 'pg' | 'redis';
+  /** Proxy protocols a group's presets apply to; network presets apply to every proxy. */
+  const groupProtocols: Record<Exclude<Group, 'network'>, Protocol> = { http: 'http', pg: 'pg', redis: 'redis' };
+  const fits = (g: Group, proto: Protocol) => g === 'network' || groupProtocols[g] === proto;
   interface Item {
     group: Group;
     name: string;
     title: string;
     description: string;
     trigger?: Trigger;
+    /** The preset's suggested match. */
+    match?: Match;
     actions: Action[];
   }
 
@@ -41,6 +46,7 @@
     { id: 'network', label: 'Network' },
     { id: 'http', label: 'HTTP' },
     { id: 'pg', label: 'Postgres' },
+    { id: 'redis', label: 'Redis' },
   ];
 
   // Reset whenever the dialog opens; state refreshes must not reset it.
@@ -65,6 +71,7 @@
     const proto = app.state?.proxies.find((x) => x.name === p)?.protocol;
     if (proto === 'http' || proto === 'grpc') return 'http';
     if (proto === 'pg') return 'pg';
+    if (proto === 'redis') return 'redis';
     return 'network';
   }
 
@@ -94,6 +101,21 @@
           description: `${p.severity} in ${p.phase} phase. ${p.description}`,
           actions: [{ pg_error: { preset: p.name } }],
         }));
+      case 'redis':
+        return c.redis.map((p) => {
+          const it: Item = {
+            group,
+            name: p.name,
+            title: `${p.name} (${p.code})`,
+            description: `${p.phase} phase. ${p.description}`,
+            actions: [{ redis_error: { preset: p.name } }],
+          };
+          const m: Match = {};
+          if (p.category) m.redis_category = p.category;
+          if (p.command) m.redis_command = p.command;
+          if (p.category || p.command) it.match = m;
+          return it;
+        });
     }
     return [];
   });
@@ -101,9 +123,7 @@
   const current = $derived(items.find((i) => i.name === selected) ?? null);
   const ttlError = $derived(ttl.trim() === '' ? '' : ttlProblem(ttl));
   const proxies = $derived(app.state?.proxies ?? []);
-  const compatible = $derived(
-    proxies.filter((p) => group === 'network' || (group === 'http' ? p.protocol === 'http' : p.protocol === 'pg')),
-  );
+  const compatible = $derived(proxies.filter((p) => fits(group, p.protocol)));
 
   function pick(name: string) {
     selected = name;
@@ -116,6 +136,7 @@
     if (!current) return;
     const rule: Rule = { name: ruleName.trim(), proxy, enabled: true, scope: 'rule', actions: current.actions };
     if (current.trigger) rule.trigger = current.trigger;
+    if (current.match) rule.match = current.match;
     if (ttl.trim() !== '') rule.ttl = ttl.trim();
     saving = true;
     error = '';
@@ -141,7 +162,7 @@
     // "*" (every proxy) is offered for network profiles only.
     if (g !== 'network' && proxy === '*') {
       const all = app.state?.proxies ?? [];
-      const ok = all.filter((p) => (g === 'http' ? p.protocol === 'http' : p.protocol === 'pg'));
+      const ok = all.filter((p) => fits(g, p.protocol));
       proxy = ok[0]?.name ?? all[0]?.name ?? '';
     }
   }
@@ -197,6 +218,9 @@
         <h3 class="mono">{current.title}</h3>
         <p class="small">{current.description}</p>
         <p class="small"><span class="muted">Trigger:</span> {triggerSummary(current.trigger)}</p>
+        {#if current.match}
+          <p class="small"><span class="muted">Match:</span> <code>{Object.entries(current.match).map(([k, v]) => `${k}=${v}`).join(' ')}</code></p>
+        {/if}
         <p class="small"><span class="muted">Actions:</span> {current.actions.map(actionSummary).join(', ')}</p>
         <div class="field">
           <label for={ids.proxy}>Apply to proxy</label>

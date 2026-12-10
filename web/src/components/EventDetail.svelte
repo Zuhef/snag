@@ -77,6 +77,12 @@
       if (sse.cut) r.push(['stream cut', `by ${sse.cut}, ${sse.end ?? ''} end`]);
       if (sse.passthrough) r.push(['stream passed through', sse.passthrough]);
     }
+    const rd = e.redis;
+    if (rd?.keys) r.push(['redis keys', String(rd.keys)]);
+    if (rd?.key) r.push(['redis key', rd.key]);
+    if (rd?.error) r.push(['redis error', rd.error]);
+    if (rd?.reply) r.push(['redis reply', rd.reply]);
+    if (rd?.passthrough) r.push(['redis passthrough', rd.passthrough]);
     return r;
   });
 

@@ -5,9 +5,11 @@
 //   SNAG_BIN=/path/to/snag npm run e2e
 // Optional: SNAG_E2E_SHOTS=<dir> for screenshots (default: a new private
 //           directory made with mkdtemp, see shotsdir.cjs; it is kept),
-//           SNAG_E2E_HEADED=1 to watch the browser.
+//           SNAG_E2E_HEADED=1 to watch the browser,
+//           SNAG_REDIS_BIN=<path> (redis-server 7.0 or later; default:
+//           redis-server on PATH).
 //
-// It starts a local HTTP upstream, runs "snag up" with a temporary config
+// It starts a local HTTP upstream and a private redis-server, runs "snag up" with a temporary config
 // and state directory, opens the printed Dashboard URL in Chromium and
 // drives every screen. It fails on any CSP violation, console error,
 // page error, failed same-origin request or unexpected HTTP error status.
@@ -148,6 +150,50 @@ async function traffic(port, n, concurrency = 4) {
   return codes;
 }
 
+// A private redis-server for the redis proxy's upstream; the relay checks
+// the server's real replies, so a stand-in would not do.
+async function startRedis(dir, port) {
+  const bin = process.env.SNAG_REDIS_BIN || 'redis-server';
+  // --enable-protected-configs makes a pre-7.0 server, which lets any local
+  // client CONFIG SET dir, refuse to start.
+  const p = spawn(bin, ['--port', String(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no', '--dir', dir, '--enable-protected-configs', 'no'], { stdio: 'ignore' });
+  let failed = null;
+  p.on('error', (e) => (failed = e));
+  p.on('exit', (c, sig) => (failed ||= new Error(`exited (${c ?? sig})`)));
+  cleanups.push(() => {
+    if (p.exitCode === null && p.signalCode === null) p.kill('SIGTERM');
+  });
+  await poll(`${bin} on port ${port}`, async () => {
+    if (failed) throw new Error(`cannot start ${bin} 7.0 or later (set SNAG_REDIS_BIN): ${failed.message}`);
+    // Another server may own the port; only ours reports our pid.
+    return (await redisCmd(port, ['INFO', 'server'], /process_id:(\d+)\r\n/)) === String(p.pid);
+  });
+}
+
+// Sends one command and resolves with the first line of the reply, or with
+// the first group of re once the reply matches it.
+function redisCmd(port, args, re = /^(.*?)\r\n/s) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1');
+    let buf = '';
+    s.setTimeout(5000, () => {
+      s.destroy();
+      reject(new Error(`no reply to ${args[0]}`));
+    });
+    s.on('error', reject);
+    // Settles on a peer that closes without a matching reply.
+    s.on('close', () => reject(new Error(`connection closed before a reply to ${args[0]}`)));
+    s.on('data', (d) => {
+      buf += d;
+      const m = buf.match(re);
+      if (!m) return;
+      s.destroy();
+      resolve(m[1]);
+    });
+    s.write(`*${args.length}\r\n` + args.map((a) => `$${Buffer.byteLength(a)}\r\n${a}\r\n`).join(''));
+  });
+}
+
 function apiClient(base, token) {
   return async function api(method, p, body) {
     const res = await fetch(base + p, {
@@ -186,6 +232,9 @@ async function main() {
   const upPort = upstream.address().port;
   const proxyPort = await freePort();
   const apiPort = await freePort();
+  const redisPort = await freePort();
+  const cachePort = await freePort();
+  await startRedis(tmp, redisPort);
   const base = `http://127.0.0.1:${apiPort}`;
 
   const cfgPath = path.join(tmp, 'snag.yaml');
@@ -194,12 +243,16 @@ async function main() {
     [
       'version: 1',
       `seed: ${SEED}`,
-      'log: { capture_bodies: true }',
+      'log: { capture_bodies: true, redis_keys: true }',
       'proxies:',
       '  - name: web',
       '    protocol: http',
       `    listen: 127.0.0.1:${proxyPort}`,
       `    upstream: 127.0.0.1:${upPort}`,
+      '  - name: cache',
+      '    protocol: redis',
+      `    listen: 127.0.0.1:${cachePort}`,
+      `    upstream: 127.0.0.1:${redisPort}`,
       'retry_after: { proxies: [web], statuses: [429], source: injected, refault: true }',
       'rules:',
       '  - name: slow-half',
@@ -233,6 +286,15 @@ async function main() {
       '    proxy: "*"',
       '    enabled: false',
       '    actions: [ { latency: { ms: 5 } } ]',
+      '  - name: cache-match',
+      '    proxy: cache',
+      '    match: { redis_command: "get", redis_category: read, redis_key: " session:* " }',
+      '    trigger: { every_nth: 2 }',
+      '    actions: [ { redis_delay: { ms: 1 } } ]',
+      '  - name: cache-err',
+      '    proxy: cache',
+      '    match: { redis_command: strlen }',
+      '    actions: [ { redis_error: { code: READONLY, message: replica } } ]',
       '',
     ].join('\n'),
   );
@@ -771,6 +833,118 @@ async function main() {
   await sseCard.waitFor({ state: 'detached' });
   log('event-stream actions saved from the form unchanged');
 
+  // 8e. Redis. A rule loaded from the config keeps its redis match through a
+  // form save that changes another field.
+  await nav.getByText('cache', { exact: true }).click();
+  const rmCard = page.locator('article[data-rule="cache-match"]');
+  await rmCard.getByText('get @read key  session:* ').waitFor();
+  const rmBefore = await api('GET', '/v1/rules/cache-match');
+  assert(rmBefore.match.redis_key === ' session:* ', `redis match as loaded: ${JSON.stringify(rmBefore.match)}`);
+  await page.getByRole('button', { name: 'Edit rule cache-match' }).click();
+  const rmDlg = page.getByRole('dialog', { name: 'Edit rule cache-match' });
+  await rmDlg.getByText('✓ Valid').waitFor();
+  assert((await rmDlg.getByLabel('Redis command glob').inputValue()) === 'get', 'redis command in the form');
+  assert((await rmDlg.getByLabel('Redis key glob').inputValue()) === ' session:* ', 'redis key in the form');
+  assert((await rmDlg.getByLabel('Redis category').inputValue()) === 'read', 'redis category in the form');
+  assert((await rmDlg.locator('optgroup[label="Redis"] option[value="redis_error"]').count()) === 1, 'Redis actions offered');
+  // A startup-phase redis_error conflicts with the redis match: the server's
+  // message shows under the command field and the save is refused.
+  expect4xx('PUT', '/v1/rules/cache-match', 422);
+  await rmDlg.getByLabel('Add action').selectOption('redis_error');
+  await rmDlg.getByRole('button', { name: 'Add', exact: true }).click();
+  await rmDlg.getByLabel('Phase (optional)', { exact: true }).selectOption('startup');
+  await rmDlg.getByRole('button', { name: 'Remove action 1' }).click();
+  const phaseErr = "needs phase command, but the rule's actions run in phase startup";
+  const rcmdField = rmDlg.locator('.field', { has: page.getByLabel('Redis command glob') });
+  await rcmdField.locator('.field-error', { hasText: phaseErr }).waitFor();
+  await rmDlg.getByRole('button', { name: 'Save rule' }).click();
+  await rmDlg.getByTestId('rule-errors').waitFor();
+  await rcmdField.locator('.field-error', { hasText: phaseErr }).waitFor();
+  assert(await rmDlg.isVisible(), 'rule editor closed after a refused save');
+  await rmDlg.getByRole('button', { name: 'Cancel' }).click();
+  await rmDlg.waitFor({ state: 'hidden' });
+  assert(require('node:util').isDeepStrictEqual(await api('GET', '/v1/rules/cache-match'), rmBefore), 'refused save changed the rule');
+  log('redis phase conflict shown under the command field');
+  await page.getByRole('button', { name: 'Edit rule cache-match' }).click();
+  await rmDlg.getByText('✓ Valid').waitFor();
+  await rmDlg.getByLabel('Add action').selectOption('redis_error');
+  await rmDlg.getByRole('button', { name: 'Add', exact: true }).click();
+  await rmDlg.getByLabel('Preset').locator('option', { hasText: 'redis_readonly (READONLY)' }).waitFor({ state: 'attached' });
+  await rmDlg.getByRole('button', { name: 'Remove action 2' }).click();
+  assert((await rmDlg.getByLabel('Path glob').count()) === 0, 'HTTP match fields hidden on a redis proxy');
+  await shot('rule-form-redis');
+  await rmDlg.getByLabel('N', { exact: true }).fill('3');
+  await rmDlg.getByText('✓ Valid').waitFor();
+  await rmDlg.getByRole('button', { name: 'Save rule' }).click();
+  await rmDlg.waitFor({ state: 'hidden' });
+  const rmAfter = await api('GET', '/v1/rules/cache-match');
+  assert(rmAfter.trigger.every_nth === 3, `unrelated field not saved: ${JSON.stringify(rmAfter.trigger)}`);
+  assert(require('node:util').isDeepStrictEqual(rmAfter.match, rmBefore.match), `redis match changed by a form save: ${JSON.stringify(rmAfter.match)}`);
+  log('redis match saved from the form unchanged');
+
+  // A Redis preset offers only redis proxies and brings its suggested match.
+  await page.getByRole('button', { name: 'From preset…' }).click();
+  await presetDlg.getByRole('tab', { name: 'Redis', selected: true }).waitFor();
+  await presetDlg.getByRole('button', { name: /redis_readonly/ }).click();
+  await presetDlg.getByText('redis_category=write').waitFor();
+  const presetProxy = presetDlg.getByLabel('Apply to proxy');
+  const proxyOpts = (await presetProxy.locator('option').allTextContents()).map((t) => t.trim());
+  assert(proxyOpts.includes('cache (redis)') && proxyOpts.includes('web (http, not compatible)'), `preset proxies: ${proxyOpts}`);
+  assert((await presetProxy.inputValue()) === 'cache', 'redis proxy chosen for a Redis preset');
+  await presetDlg.getByRole('button', { name: 'Create rule' }).click();
+  await presetDlg.waitFor({ state: 'hidden' });
+  const rp = await api('GET', '/v1/rules/redis-readonly');
+  assert(
+    rp.proxy === 'cache' &&
+      require('node:util').isDeepStrictEqual(rp.match, { redis_category: 'write' }) &&
+      require('node:util').isDeepStrictEqual(rp.actions, [{ redis_error: { preset: 'redis_readonly' } }]),
+    `redis preset rule: ${JSON.stringify(rp)}`,
+  );
+  await api('DELETE', '/v1/rules/redis-readonly');
+  log('redis preset applied with its suggested match');
+
+  // A key with markup in an event renders as text.
+  const scriptKey = '<script>alert(1)</script>';
+  const rReply = await redisCmd(cachePort, ['STRLEN', scriptKey]);
+  assert(rReply === '-READONLY replica', `redis_error reply: ${rReply}`);
+  await page.getByRole('tab', { name: 'Request log' }).click();
+  const rRow = page.locator('button.row', { hasText: 'cache-err' }).first();
+  await rRow.waitFor();
+  assert((await rRow.locator('.st.err').textContent()).trim() === 'READONLY', 'redis error code shown as an error');
+  await shot('log-redis');
+  await rRow.click();
+  const rEv = page.getByRole('dialog', { name: /^Event #\d+$/ });
+  await rEv.getByText(scriptKey, { exact: true }).waitFor();
+  const rFields = await rEv.locator('.fields').textContent();
+  assert(/redis keys\s*1(?!\d)/.test(rFields) && /redis error\s*READONLY/.test(rFields), `redis detail: ${rFields}`);
+  assert((await rEv.locator('script').count()) === 0, 'markup from a redis key');
+  await shot('event-redis');
+  await rEv.getByRole('button', { name: 'Close dialog' }).click();
+  await rEv.waitFor({ state: 'hidden' });
+  await page.getByRole('tab', { name: 'Rules' }).click();
+  log('redis event detail renders the key as text');
+
+  // Create a redis proxy from the dialog: upstream TLS offered, client TLS never.
+  const cache2Port = await freePort();
+  await nav.getByRole('button', { name: '+ Add' }).click();
+  const rpDlg = page.getByRole('dialog', { name: 'Add proxy' });
+  await rpDlg.getByLabel('Name', { exact: true }).fill('cache2');
+  await rpDlg.getByLabel('Protocol').selectOption('redis');
+  assert((await rpDlg.getByLabel('Listen', { exact: true }).getAttribute('placeholder')) === '127.0.0.1:16379', 'redis listen hint');
+  await rpDlg.getByLabel('Listen', { exact: true }).fill(`127.0.0.1:${cache2Port}`);
+  await rpDlg.getByLabel('Upstream', { exact: true }).fill(`127.0.0.1:${redisPort}`);
+  await rpDlg.getByText('Connect to the upstream over TLS').waitFor();
+  assert((await rpDlg.getByText(/client tls/i).count()) === 0, 'client TLS offered for a redis proxy');
+  await rpDlg.getByRole('button', { name: 'Create proxy' }).click();
+  await rpDlg.waitFor({ state: 'hidden' });
+  const c2 = await api('GET', '/v1/proxies/cache2');
+  assert(c2.protocol === 'redis' && c2.status.listening === true && !c2.pg, `redis proxy: ${JSON.stringify(c2)}`);
+  assert((await redisCmd(cache2Port, ['PING'])) === '+PONG', 'redis proxy relays');
+  await api('DELETE', '/v1/proxies/cache2');
+  await nav.getByText('cache2', { exact: true }).waitFor({ state: 'hidden' });
+  await nav.getByText('web', { exact: true }).click();
+  log('redis proxy created from the dialog');
+
   // 9. Traffic: events in the log, charts update.
   await page.getByRole('tab', { name: 'Request log' }).click();
   const codes = await traffic(proxyPort, 60);
@@ -873,7 +1047,7 @@ async function main() {
       await sleep(400);
     }
   })();
-  await page.locator('svg polyline.line').first().waitFor({ timeout: 10000 });
+  await page.locator('section[aria-label="Traffic of web"] svg polyline.line').first().waitFor({ timeout: 10000 });
   await load;
   await page.locator('figure svg rect.bar').first().waitFor();
   const totalReq = await page.locator('.stat', { hasText: 'requests since reset' }).locator('.v').textContent();
@@ -1113,6 +1287,7 @@ async function main() {
   const putRes = await fetch(`${base}/v1/config`, { method: 'PUT', headers: { ...auth, 'Content-Type': 'application/yaml' }, body: noRA });
   assert(putRes.ok, `PUT config without retry_after: ${putRes.status} ${await putRes.text()}`);
   await api('DELETE', '/v1/proxies/web');
+  await api('DELETE', '/v1/proxies/cache');
   await page.getByText('No proxies yet').first().waitFor();
   await shot('empty-proxies');
   await page.getByRole('tab', { name: 'Live' }).click();
