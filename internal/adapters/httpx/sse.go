@@ -224,6 +224,7 @@ type sseReader struct {
 	endCut     string
 	finished   bool
 	injected   bool
+	heldCut    bool   // the disconnect timer discarded an event held back by a delay
 	errName    string // provider/type (or code) of the injected error
 
 	pass   io.Reader // pass-through source, once the stage stopped
@@ -378,8 +379,9 @@ func (r *sseReader) count(k sseOutKind) {
 
 // more reports whether the stream goes on past the bytes read so far; a
 // truncate that ends on an event boundary asks it. It never decides the
-// next event: bytes queued or held back by a delay count as more (the
-// delay is not waited), and otherwise it waits only for the upstream's
+// next event: bytes queued, or held back by a delay before the
+// disconnect timer cuts, count as more (the delay is not waited), and
+// otherwise it waits only for the upstream's
 // next bytes or its end. An end already due (sse_truncate, sse_error,
 // the disconnect timer) takes effect as a read would have made it.
 //
@@ -393,14 +395,16 @@ func (r *sseReader) count(k sseOutKind) {
 // handed out later), or when nothing is queued or held back and the
 // splitter has no byte left, so that Next ends without a block (the
 // upstream's end or error, or a pass-through when no buffer could be
-// reserved). A held event counts as more even when the disconnect timer
-// has cut meanwhile; the next Read then ends the stream.
+// reserved). A held event counts as more only while the disconnect timer
+// has not cut: once it has, the cut is taken here as Read takes it, and
+// the held event is discarded. A queued entry still counts, as Read
+// hands out the queue before it takes the cut.
 func (r *sseReader) more() (bool, error) {
 	if r.pass == nil && !r.finished && !r.st.sseCut.Load() && r.liveCheck() && !r.started && !r.endPending {
 		r.started = true
 		r.cutAt(0)
 	}
-	if len(r.queue) > 0 || r.pending != nil {
+	if len(r.queue) > 0 || (r.pending != nil && !r.st.sseCut.Load()) {
 		return true, nil
 	}
 	if r.pass == nil {
@@ -563,6 +567,7 @@ func (r *sseReader) cutByTimer() {
 		r.endPending = true
 		return
 	}
+	r.heldCut = r.pending != nil
 	r.startEnd(r.disc, r.disc.s.act.SSEDisconnect.End, "time")
 }
 
@@ -591,7 +596,8 @@ func (r *sseReader) cutAt(delivered int64) {
 // finish ends the stream once the queue is drained: the upstream request
 // is canceled and, for end abort, the connection is closed after the
 // bytes already written. A cut that comes after the upstream already
-// ended changes nothing and is not effective.
+// ended changes nothing and is not effective, unless an error event was
+// injected or the timer discarded an event held back by a delay.
 func (r *sseReader) finish() error {
 	if r.finished {
 		return io.EOF
@@ -602,7 +608,7 @@ func (r *sseReader) finish() error {
 	if ss == nil {
 		return io.EOF
 	}
-	if !r.injected && r.sp.AtEOF() {
+	if !r.injected && !r.heldCut && r.sp.AtEOF() {
 		return io.EOF
 	}
 	r.st.sseCut.Store(true)
@@ -660,7 +666,8 @@ func (r *sseReader) liveCheck() bool {
 // event boundary. A cut by the timer has begun: it canceled the upstream
 // request. While the stage goes on, an end still due at the same count
 // (sse_truncate behind a withdrawn sse_error) takes the withdrawn one's
-// place.
+// place. heldCut needs no reset here: only a cut by the timer sets it,
+// and that end is never withdrawn.
 func (r *sseReader) takeBack(all bool) {
 	off := func(ss *sseStep) bool { return all || !ss.on() }
 	q := r.queue[:0]

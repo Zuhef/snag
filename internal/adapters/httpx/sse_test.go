@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/zuhef/snag/internal/clock"
@@ -1838,5 +1839,273 @@ func TestSSEMoreTakesDueEnd(t *testing.T) {
 	}
 	if info.Cut != "events" || info.End != "abort" || info.EventsOut != 1 || !st.abortAfter || !effective(st, rules.KindSSETruncate) {
 		t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+	}
+}
+
+// An event is held back by a delay when the disconnect timer cuts the
+// stream, and more() is asked as a truncate asks it at its cut: it takes
+// the cut as a read would, so the held event is discarded and nothing
+// follows (no delay waited, nothing counted, no byte taken), and the
+// disconnect ends the stream. The event is held by a read straight from
+// the stage; a truncate leaves one held at its cut only when the read it
+// caps hands out just a leading byte order mark (see
+// TestSSETruncateAtMarkHeldTimerCut).
+func TestSSEMoreHeldEventAfterTimerCut(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: clean}\n"
+	hs := newHarness(t, upstream, rule)
+	evs := numbered(3)
+	// The second event comes with the first, so the delay holds it; the
+	// third is still upstream.
+	src := strings.NewReader(evs[2])
+	st, r, budget := sseStage(t, hs, io.MultiReader(strings.NewReader(evs[0]+evs[1]), src))
+	buf := make([]byte, 64)
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != evs[0] || r.pending == nil {
+		t.Fatalf("first read %q %v held %v", buf[:n], err, r.pending != nil)
+	}
+	// The timer cuts the stream as it does when it fires.
+	st.sseCut.Store(true)
+	st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+	left := src.Len()
+	more, rest, info, err := moreThenRest(t, st, r, budget, 64, 100*time.Millisecond)
+	if more || err != nil || rest != "" {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if r.pending != nil || src.Len() != left || left == 0 {
+		t.Fatalf("held %v, upstream read %d bytes", r.pending != nil, left-src.Len())
+	}
+	if info.Cut != "time" || info.End != "clean" || info.EventsOut != 1 || st.abortAfter || !effective(st, rules.KindSSEDisconnect) {
+		t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+	}
+}
+
+// A copy waits in the queue when the disconnect timer cuts the stream:
+// more() reports it, as a read hands out the queue before it takes the
+// cut, and the stream then ends on the cut.
+func TestSSEMoreQueuedAfterTimerCut(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_duplicate: {every_nth: 1}\n      - sse_disconnect: {after_ms: 3600000, end: clean}\n"
+	hs := newHarness(t, upstream, rule)
+	first := numbered(1)[0]
+	st, r, budget := sseStage(t, hs, strings.NewReader(strings.Join(numbered(3), "")))
+	buf := make([]byte, len(first))
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || len(r.queue) != 1 {
+		t.Fatalf("first read %q %v queue %d", buf[:n], err, len(r.queue))
+	}
+	st.sseCut.Store(true)
+	st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+	more, rest, info, err := moreThenRest(t, st, r, budget, len(first), 100*time.Millisecond)
+	if !more || err != nil || rest != first {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if info.Cut != "time" || info.End != "clean" || info.EventsOut != 2 || info.Duplicated != 1 || st.abortAfter || !effective(st, rules.KindSSEDisconnect) {
+		t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+	}
+}
+
+// An event is held back by a delay and the disconnect timer has not cut:
+// more() reports it without waiting the delay, and the stream then goes
+// on complete.
+func TestSSEMoreHeldEventBeforeTimerCut(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: clean}\n"
+	hs := newHarness(t, upstream, rule)
+	body := strings.Join(numbered(3), "")
+	st, r, budget := sseStage(t, hs, strings.NewReader(body))
+	buf := make([]byte, 64)
+	first := numbered(1)[0]
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || r.pending == nil {
+		t.Fatalf("first read %q %v held %v", buf[:n], err, r.pending != nil)
+	}
+	more, rest, info, err := moreThenRest(t, st, r, budget, 64, 100*time.Millisecond)
+	if !more || err != nil || first+rest != body {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if info.Cut != "" || info.End != "" || info.EventsOut != 3 || st.abortAfter || st.sseCut.Load() || effective(st, rules.KindSSEDisconnect) {
+		t.Fatalf("sse %+v abort %v cut %v", info, st.abortAfter, st.sseCut.Load())
+	}
+}
+
+// heldAtEOF builds the stage over two events that the upstream returns
+// with its end, under a delay and a disconnect with the given end, and
+// reads the first event: the second is held back by the delay and the
+// splitter has seen the upstream's end with no byte left. The timer then
+// cuts the stream as it does when it fires.
+func heldAtEOF(t *testing.T, end string) (*reqState, *sseReader, *sse.Budget) {
+	t.Helper()
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: " + end + "}\n"
+	hs := newHarness(t, upstream, rule)
+	evs := numbered(2)
+	st, r, budget := sseStage(t, hs, iotest.DataErrReader(strings.NewReader(evs[0]+evs[1])))
+	buf := make([]byte, 64)
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != evs[0] || r.pending == nil || !r.sp.AtEOF() || r.finished {
+		t.Fatalf("first read %q %v held %v upstream ended %v", buf[:n], err, r.pending != nil, r.sp.AtEOF())
+	}
+	st.sseCut.Store(true)
+	st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+	return st, r, budget
+}
+
+// The disconnect timer cuts the stream while the last event is held back
+// by a delay and the upstream has already ended: the held event is
+// discarded, so the cut is the disconnect's, with its end, although no
+// byte is left upstream.
+func TestSSETimerCutHeldEventAtEOF(t *testing.T) {
+	for _, end := range []string{"clean", "abort"} {
+		t.Run(end, func(t *testing.T) {
+			st, r, budget := heldAtEOF(t, end)
+			rest, info, err := readStage(st, r, budget, 64)
+			if err != nil || rest != "" || r.pending != nil {
+				t.Fatalf("rest %q %v held %v", rest, err, r.pending != nil)
+			}
+			if info.Cut != "time" || info.End != end || info.EventsOut != 1 || st.abortAfter != (end == "abort") || !effective(st, rules.KindSSEDisconnect) {
+				t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+			}
+		})
+	}
+}
+
+// As TestSSETimerCutHeldEventAtEOF, with more() asked first as a
+// truncate asks it at its cut: it reports that nothing follows, and the
+// cut is the disconnect's.
+func TestSSEMoreTimerCutHeldEventAtEOF(t *testing.T) {
+	for _, end := range []string{"clean", "abort"} {
+		t.Run(end, func(t *testing.T) {
+			st, r, budget := heldAtEOF(t, end)
+			more, rest, info, err := moreThenRest(t, st, r, budget, 64, 100*time.Millisecond)
+			if more || err != nil || rest != "" || r.pending != nil {
+				t.Fatalf("more %v rest %q %v held %v", more, rest, err, r.pending != nil)
+			}
+			if info.Cut != "time" || info.End != end || info.EventsOut != 1 || st.abortAfter != (end == "abort") || !effective(st, rules.KindSSEDisconnect) {
+				t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+			}
+		})
+	}
+}
+
+// The disconnect timer cuts the stream when nothing is held back and the
+// upstream has already ended with no byte left: the cut changes nothing
+// and is not effective, whether a read or more() takes it.
+func TestSSETimerCutNothingHeldAtEOF(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: abort}\n"
+	for _, viaMore := range []bool{false, true} {
+		name := "read"
+		if viaMore {
+			name = "more"
+		}
+		t.Run(name, func(t *testing.T) {
+			hs := newHarness(t, upstream, rule)
+			first := numbered(1)[0]
+			st, r, budget := sseStage(t, hs, iotest.DataErrReader(strings.NewReader(first)))
+			buf := make([]byte, len(first))
+			if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || r.pending != nil || !r.sp.AtEOF() || r.finished {
+				t.Fatalf("first read %q %v held %v upstream ended %v", buf[:n], err, r.pending != nil, r.sp.AtEOF())
+			}
+			st.sseCut.Store(true)
+			st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+			var (
+				more bool
+				rest string
+				info events.SSEInfo
+				err  error
+			)
+			if viaMore {
+				more, rest, info, err = moreThenRest(t, st, r, budget, len(first), 100*time.Millisecond)
+			} else {
+				rest, info, err = readStage(st, r, budget, len(first))
+			}
+			if more || err != nil || rest != "" {
+				t.Fatalf("more %v rest %q %v", more, rest, err)
+			}
+			if info.Cut != "" || info.End != "" || info.EventsOut != 1 || st.abortAfter || effective(st, rules.KindSSEDisconnect) {
+				t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+			}
+		})
+	}
+}
+
+// A truncate of bytes, set up as streamedBody sets it up over the stage,
+// ends at the first event, and the disconnect timer cuts the stream
+// before the truncate looks past its cut: the truncate asks more(), which
+// takes the cut, so the disconnect ends the stream and the truncate is
+// not effective (no abort from it), with nothing more read upstream.
+// Here the cut falls after a whole event, so nothing is held back there.
+func TestSSEMoreTruncateAtTimerCut(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: clean}\n"
+	hs := newHarness(t, upstream, rule)
+	evs := numbered(3)
+	src := strings.NewReader(evs[2])
+	st, r, budget := sseStage(t, hs, io.MultiReader(strings.NewReader(evs[0]+evs[1]), src))
+	limit := int64(len(evs[0]))
+	ts := &step{rule: "t", kind: rules.KindTruncate, act: rules.Action{Truncate: &rules.TruncateAction{Bytes: &limit}}}
+	resp := &http.Response{ContentLength: -1, Header: http.Header{}}
+	body := (&handler{}).streamedBody(st, resp, []*step{ts}, r)
+	if _, ok := body.(*truncReader); !ok {
+		t.Fatalf("body %T, want the truncate", body)
+	}
+	buf := make([]byte, 64)
+	if n, err := body.Read(buf); err != nil || string(buf[:n]) != evs[0] || r.pending != nil {
+		t.Fatalf("first read %q %v held %v", buf[:n], err, r.pending != nil)
+	}
+	st.sseCut.Store(true)
+	st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+	left := src.Len()
+	start := time.Now()
+	n, err := body.Read(buf)
+	if took := time.Since(start); n != 0 || err != io.EOF || took >= 100*time.Millisecond {
+		t.Fatalf("read %q %v in %v", buf[:n], err, took)
+	}
+	info, _ := st.finishSSE()
+	st.sseCleanup()
+	if u := budget.Used(); u != 0 {
+		t.Fatalf("budget holds %d bytes", u)
+	}
+	if ts.effective || st.abortAfter || src.Len() != left || left == 0 {
+		t.Fatalf("truncate effective %v abort %v, upstream read %d bytes", ts.effective, st.abortAfter, left-src.Len())
+	}
+	if info.Cut != "time" || info.End != "clean" || info.EventsOut != 1 || !effective(st, rules.KindSSEDisconnect) {
+		t.Fatalf("sse %+v", *info)
+	}
+}
+
+// A truncate of three bytes over a stream that starts with a byte order
+// mark: the read it caps hands out only the mark, and the event behind it
+// is held back by a delay when the disconnect timer cuts, after the
+// upstream has ended. The truncate asks more(), which takes the cut: the
+// disconnect ends the stream as configured (abort) and the truncate is
+// not effective.
+func TestSSETruncateAtMarkHeldTimerCut(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	rule := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 200, each_ms: 200}\n      - sse_disconnect: {after_ms: 3600000, end: abort}\n"
+	hs := newHarness(t, upstream, rule)
+	ev := numbered(1)[0]
+	st, r, budget := sseStage(t, hs, iotest.DataErrReader(strings.NewReader(string(byteOrderMark)+ev)))
+	limit := int64(len(byteOrderMark))
+	ts := &step{rule: "t", kind: rules.KindTruncate, act: rules.Action{Truncate: &rules.TruncateAction{Bytes: &limit}}}
+	body := (&handler{}).streamedBody(st, &http.Response{ContentLength: -1, Header: http.Header{}}, []*step{ts}, r)
+	if _, ok := body.(*truncReader); !ok {
+		t.Fatalf("body %T", body)
+	}
+	buf := make([]byte, 64)
+	if n, err := body.Read(buf); err != nil || string(buf[:n]) != string(byteOrderMark) || r.pending == nil || !r.sp.AtEOF() {
+		t.Fatalf("first read %q %v held %v at end %v", buf[:n], err, r.pending != nil, r.sp.AtEOF())
+	}
+	st.sseCut.Store(true)
+	st.sse.wakeOnce.Do(func() { close(st.sse.wake) })
+	start := time.Now()
+	n, err := body.Read(buf)
+	if n != 0 || err != io.EOF || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("second read %q %v after %v", buf[:n], err, time.Since(start))
+	}
+	info, _ := st.finishSSE()
+	st.sseCleanup()
+	if ts.effective || info.Cut != "time" || info.End != "abort" || info.EventsOut != 0 || !st.abortAfter || !effective(st, rules.KindSSEDisconnect) {
+		t.Fatalf("truncate effective %v abort %v sse %+v", ts.effective, st.abortAfter, *info)
+	}
+	if used := budget.Used(); used != 0 {
+		t.Fatalf("budget %d", used)
 	}
 }

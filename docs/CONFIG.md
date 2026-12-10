@@ -573,7 +573,8 @@ duplicated event counts once, dropped and stripped events do not count.
 When `sse_error` and `sse_truncate` are due at the same count, the error
 event is sent first and the error's `end` applies. A cut due after the
 upstream already finished its stream changes nothing and does not count as
-applied.
+applied, except an `sse_disconnect` cut that discards an event still held
+back by `sse_delay`: that cut applies with its `end`.
 
 Body actions see what the event-stream actions produced: `corrupt_body`,
 `truncate` by `bytes` and `delay_body` apply to the stream as the client

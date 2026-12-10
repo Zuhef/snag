@@ -194,7 +194,9 @@
 // headers arrived, on an event boundary: a partly read event is not sent.
 // An end of "clean" finishes the chunked body; "abort" closes the
 // connection without the final chunk. A cut that comes after the upstream
-// already ended its stream changes nothing and is not counted.
+// already ended its stream changes nothing and is not counted, except a
+// disconnect cut that discards an event still held back by a delay: that
+// cut applies with its end.
 //
 // Parameters are fixed when the request arrives. After everything the
 // stage waits on (the upstream, a delay slice, the caller's write) and
