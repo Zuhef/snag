@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("*-\r\n$3\r790X\r\ny")
+[]byte("7")
+bool(false)

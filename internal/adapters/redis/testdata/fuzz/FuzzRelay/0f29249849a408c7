@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("*1\r\n$4\r\nA000\r\n00")
+[]byte("\xa620")
+bool(true)
