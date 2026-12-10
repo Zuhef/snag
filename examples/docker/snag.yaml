@@ -1,0 +1,11 @@
+# snag config for the Compose example (compose.yaml next to this file).
+version: 1
+proxies:
+  - name: pg
+    protocol: pg
+    listen: 0.0.0.0:15432
+    upstream: postgres:5432
+    # Needed so other containers on this bridge network can connect.
+    # Never use with network_mode: host, and publish only as 127.0.0.1:PORT:PORT.
+    # On http proxies this also turns off the DNS-rebinding Host check.
+    allow_remote: true

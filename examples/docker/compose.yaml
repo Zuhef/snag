@@ -1,0 +1,59 @@
+# snag as a sidecar between an app and Postgres.
+#
+#   docker compose up -d
+#   docker compose exec snag snag preset apply deadlock_detected --proxy pg --ttl 5m
+#   docker compose exec snag snag log --follow
+#
+# The app reaches Postgres through snag (snag:15432). snag's control API
+# stays on the container's loopback interface: drive it with
+# "docker compose exec snag snag ...". Nothing is reachable from other
+# machines: the only published port is bound to 127.0.0.1.
+#
+# Use bridge networks only; never network_mode: host, which would put the
+# proxy (listening on 0.0.0.0) on the host's interfaces. Docker-published
+# ports bypass host firewalls, so publish only as 127.0.0.1:PORT:PORT.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      # Test-only default. Set POSTGRES_PASSWORD for anything you keep.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-snag-example-only}
+
+  snag:
+    build: ../..
+    init: true          # reaps child processes ("snag run" in the image)
+    volumes:
+      - ./snag.yaml:/etc/snag/snag.yaml:ro
+    ports:
+      - "127.0.0.1:15432:15432"
+      # - "127.0.0.1:8475:8475"   # remote control API (see below)
+    depends_on:
+      - postgres
+
+    # Remote control API (off by default). This makes the API reachable from
+    # EVERY container on the same network, including the app under test, not
+    # just from the host. Prefer "docker compose exec", or put snag's API on
+    # a dedicated network. Keep the same port on both sides: the API checks
+    # the Host port, so a remapping such as 18475:8475 is refused by design.
+    # From the host: SNAG_API=http://127.0.0.1:8475 snag rule ls
+    # To turn it on, uncomment the three lines below and the 8475 line under
+    # "ports:" above.
+    #
+    # command: ["up", "-c", "/etc/snag/snag.yaml", "--no-ui", "--api", "0.0.0.0:8475", "--allow-remote-api"]
+    # environment:
+    #   SNAG_TOKEN: ${SNAG_TOKEN:?set SNAG_TOKEN to 32+ random characters}
+
+    # Read-only root filesystem: keep the state directory (token file) in
+    # memory.
+    # read_only: true
+    # tmpfs:
+    #   - /var/lib/snag:uid=65532,gid=65532,mode=0700
+
+  app:
+    image: alpine:3      # placeholder: replace with your application
+    command: ["sleep", "infinity"]
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-snag-example-only}@snag:15432/postgres?sslmode=disable
+    depends_on:
+      snag:
+        condition: service_healthy

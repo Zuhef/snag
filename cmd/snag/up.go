@@ -19,6 +19,10 @@ import (
 // It is a variable so that tests can observe it.
 var forceExit = os.Exit
 
+// envPrintToken names the environment variable that, set to exactly "0",
+// keeps snag up from printing the token in the dashboard URL.
+const envPrintToken = "SNAG_PRINT_TOKEN"
+
 // upOptions holds the flags of snag up.
 type upOptions struct {
 	config         string
@@ -42,7 +46,12 @@ from the dashboard. The API listens on api.listen of the config, or
 --api (default 127.0.0.1:8475). snag up prints the dashboard login URL
 (it carries the API token: do not share it) or, with --no-ui, the API URL.
 The token comes from SNAG_TOKEN, or is generated and written to the token
-file that client commands read.`,
+file that client commands read. With SNAG_PRINT_TOKEN=0 the dashboard URL
+shows <token> instead of the token, followed by where to find it (for
+logs others can read, such as a container's).
+
+With --allow-remote-api a token from SNAG_TOKEN must be at least 32
+characters.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger, err := g.logger(cmd.ErrOrStderr(), slog.LevelInfo)
@@ -110,8 +119,16 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	out := cmd.OutOrStdout()
 	if o.noUI {
 		fmt.Fprintf(out, "API: %s\n", in.baseURL())
+	} else if os.Getenv(envPrintToken) == "0" {
+		fmt.Fprintf(out, "Dashboard: %s/auth?t=<token>\n", in.baseURL())
+		if f := in.srv.TokenFile(); f != "" {
+			fmt.Fprintf(out, "(token not printed: use $%s or the token file %s)\n", client.EnvToken, clean(f))
+		} else {
+			fmt.Fprintf(out, "(token not printed: use $%s)\n", client.EnvToken)
+		}
 	} else {
-		// The only place the token is ever printed (see README "Security model").
+		// The only place the token is ever printed (see README "Security
+		// model"), and not even here with SNAG_PRINT_TOKEN=0.
 		fmt.Fprintf(out, "Dashboard: %s/auth?t=%s\n", in.baseURL(), url.QueryEscape(in.srv.Token()))
 	}
 	printProxies(out, in)
