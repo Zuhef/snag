@@ -228,8 +228,8 @@
     gap: var(--s2);
   }
   .logo {
-    width: 22px;
-    height: 22px;
+    width: 32px;
+    height: 32px;
     border-radius: 6px;
     background: url('/favicon.svg') center / contain no-repeat;
   }
