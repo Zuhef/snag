@@ -4,20 +4,25 @@ package integration
 
 import (
 	"bytes"
+	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
-// The tests in this file run scripts/pg-test-server.sh and
-// scripts/integration.sh against stub initdb, pg_ctl, su and go commands, so
-// they never start a real Postgres or touch a running one.
+// The tests in this file run scripts/pg-test-server.sh,
+// scripts/redis-test-server.sh and scripts/integration.sh against stub
+// initdb, pg_ctl, su, redis-server, redis-cli and go commands, so they never
+// start a real Postgres or Redis or touch a running one.
 
 const stubPGCtl = `#!/bin/bash
 printf 'pg_ctl %s\n' "$*" >> "$STUB_LOG"
@@ -68,7 +73,20 @@ exit 1
 const stubGo = `#!/bin/bash
 printf 'go %s\n' "$*" >> "$STUB_LOG"
 printf '%s' "${SNAG_TEST_PG_DSN:-}" > "$STUB_DSN"
+printf '%s' "${SNAG_TEST_REDIS_URL-unset}" > "$STUB_REDIS_URL"
 exit "${STUB_GO_EXIT:-0}"
+`
+
+// stubRedisServer and stubRedisCLI log their command line and run the fakes
+// of redisfake_test.go.
+const stubRedisServer = `#!/bin/bash
+printf 'redis-server %s\n' "$*" >> "$STUB_LOG"
+SNAG_INTEG_CHILD=redis-server exec "$STUB_TESTBIN" "$@"
+`
+
+const stubRedisCLI = `#!/bin/bash
+printf 'redis-cli auth=%s %s\n' "${REDISCLI_AUTH:+env}" "$*" >> "$STUB_LOG"
+SNAG_INTEG_CHILD=redis-cli exec "$STUB_TESTBIN" "$@"
 `
 
 type scriptRig struct {
@@ -76,6 +94,9 @@ type scriptRig struct {
 	dir, bin, pathDir string
 	log, pw, dsnFile  string
 	repo              string
+	// rdir is the test Redis directory. It lives in its own short temporary
+	// directory, since its unix socket path must fit in a socket address.
+	rdir, redisURL, redisPIDs string
 }
 
 func newScriptRig(t *testing.T) *scriptRig {
@@ -94,13 +115,24 @@ func newScriptRig(t *testing.T) *scriptRig {
 	writeExec(t, filepath.Join(r.bin, "initdb"), stubInitdb)
 	writeExec(t, filepath.Join(r.pathDir, "su"), stubSu)
 	writeExec(t, filepath.Join(r.pathDir, "go"), stubGo)
+	writeExec(t, filepath.Join(r.pathDir, "redis-server"), stubRedisServer)
+	writeExec(t, filepath.Join(r.pathDir, "redis-cli"), stubRedisCLI)
+	short, err := os.MkdirTemp("", "snag-rd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	r.rdir = filepath.Join(short, "redis")
+	r.redisURL = filepath.Join(d, "stub.redis-url")
+	r.redisPIDs = filepath.Join(short, "pids")
+	t.Cleanup(r.killFakeRedis)
 	root, err := moduleRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	// integration.sh runs from its parent directory: give it a copy with no
 	// go.mod, so even a real go command could not run the suite again.
-	for _, s := range []string{"pg-test-server.sh", "integration.sh"} {
+	for _, s := range []string{"pg-test-server.sh", "redis-test-server.sh", "integration.sh"} {
 		b, err := os.ReadFile(filepath.Join(root, "scripts", s))
 		if err != nil {
 			t.Fatal(err)
@@ -121,25 +153,68 @@ func writeExec(t *testing.T, path, body string) {
 }
 
 // env returns a clean environment for the scripts: none of the caller's
-// Postgres settings leak in, and extra (KEY=VALUE) entries come last.
+// Postgres or Redis settings leak in, and extra (KEY=VALUE) entries come
+// last.
 func (r *scriptRig) env(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		switch {
 		case strings.HasPrefix(k, "SNAG_PG_"), strings.HasPrefix(k, "SNAG_TEST_PG"), strings.HasPrefix(k, "STUB_"),
+			strings.HasPrefix(k, "SNAG_REDIS_"), strings.HasPrefix(k, "SNAG_TEST_REDIS"),
 			k == "PATH", k == "HOME", k == "XDG_STATE_HOME":
 			continue
 		}
 		env = append(env, kv)
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		r.t.Fatal(err)
 	}
 	env = append(env,
 		"PATH="+r.pathDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"HOME="+filepath.Join(r.dir, "home"),
 		"XDG_STATE_HOME="+filepath.Join(r.dir, "state"),
 		"SNAG_PG_BIN="+r.bin, "SNAG_PG_PORT=55987",
-		"STUB_LOG="+r.log, "STUB_PW="+r.pw, "STUB_DSN="+r.dsnFile)
+		"SNAG_REDIS_DIR="+r.rdir,
+		"STUB_LOG="+r.log, "STUB_PW="+r.pw, "STUB_DSN="+r.dsnFile,
+		"STUB_TESTBIN="+testBin, "STUB_REDIS_URL="+r.redisURL, "STUB_REDIS_PIDS="+r.redisPIDs)
 	return append(env, extra...)
+}
+
+// fakeRedisPIDs returns the fake servers started so far that still run.
+func (r *scriptRig) fakeRedisPIDs() []int {
+	b, _ := os.ReadFile(r.redisPIDs)
+	testBin, _ := os.Executable()
+	var pids []int
+	for _, f := range strings.Fields(string(b)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil || !procRunning(pid) {
+			continue
+		}
+		// Only a process still running the test binary is one of ours.
+		if cmd, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil &&
+			strings.HasPrefix(string(cmd), testBin+"\x00") {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func (r *scriptRig) killFakeRedis() {
+	for _, pid := range r.fakeRedisPIDs() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
+// procRunning reports whether pid exists and is not a zombie.
+func procRunning(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	i := bytes.LastIndexByte(b, ')')
+	return i >= 0 && i+2 < len(b) && b[i+2] != 'Z'
 }
 
 func (r *scriptRig) run(script string, env []string, args ...string) (string, int) {
@@ -387,7 +462,7 @@ func TestIntegrationScript(t *testing.T) {
 			t.Fatalf("go test got password %q, want the random one", pw)
 		}
 		log := r.stubLog()
-		if !strings.Contains(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/...") {
+		if !strings.Contains(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/... ./internal/resp/...") {
 			t.Fatalf("go test arguments:\n%s", log)
 		}
 		if _, err := os.Stat(filepath.Join(pg, "data", "stub-running")); err == nil {
@@ -426,6 +501,435 @@ func TestIntegrationScript(t *testing.T) {
 		}
 		if strings.Contains(r.stubLog(), "pg_ctl") {
 			t.Fatalf("integration.sh touched the test server:\n%s", r.stubLog())
+		}
+	})
+}
+
+// redisURLOf parses the URL redis-test-server.sh prints and returns it with
+// its password and port.
+func redisURLOf(t *testing.T, out string) (u *url.URL, pw string, port int) {
+	t.Helper()
+	u, err := url.Parse(strings.TrimSpace(out))
+	if err != nil || u.Scheme != "redis" || u.User == nil || u.Hostname() != "127.0.0.1" || u.Path != "/0" {
+		t.Fatalf("start printed %q, want redis://:<password>@127.0.0.1:<port>/0", out)
+	}
+	pw, _ = u.User.Password()
+	if u.User.Username() != "" || len(pw) < 64 || strings.Trim(pw, "0123456789abcdef") != "" {
+		t.Fatalf("URL %q: want an empty user and a random password of 64 hex digits", out)
+	}
+	port, err = strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("URL %q: bad port", out)
+	}
+	return u, pw, port
+}
+
+// holdPort listens on a random loopback port for the rest of the test.
+func holdPort(t *testing.T) (net.Listener, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln, ln.Addr().(*net.TCPAddr).Port
+}
+
+// stillAccepts checks that ln, held by the test, was left alone.
+func stillAccepts(t *testing.T, ln net.Listener) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("the test's own listener stopped accepting: %v", err)
+	}
+	c.Close()
+}
+
+func (r *scriptRig) countLines(prefix string) int {
+	n := 0
+	for _, l := range strings.Split(r.stubLog(), "\n") {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestRedisTestServerScript checks that scripts/redis-test-server.sh gives
+// each directory its own random password, keeps it out of command lines and
+// in owner-only files, keeps its random port across restarts and picks
+// another when that one is taken, prints the password only once it has
+// checked that the listener on the port belongs to the server it started,
+// stops only that server, and refuses a directory that another local user
+// could have planted or can write to.
+func TestRedisTestServerScript(t *testing.T) {
+	t.Run("random password and port", func(t *testing.T) {
+		r := newScriptRig(t)
+		env := r.env()
+		out, code := r.run("redis-test-server.sh", env, "start")
+		if code != 0 {
+			t.Fatalf("start: exit %d\n%s", code, out)
+		}
+		_, pw, port := redisURLOf(t, out)
+		if port < 20000 || port > 60999 {
+			t.Fatalf("port %d outside 20000-60999", port)
+		}
+		log := r.stubLog()
+		if strings.Contains(log, pw) {
+			t.Fatalf("password appears on a command line:\n%s", log)
+		}
+		if strings.Contains(log, "redis-cli auth= ") {
+			t.Fatalf("redis-cli ran without REDISCLI_AUTH:\n%s", log)
+		}
+		if m, _ := modeOf(t, r.rdir); m.Perm() != 0o700 {
+			t.Fatalf("directory mode %v, want 0700", m)
+		}
+		ents, err := os.ReadDir(r.rdir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			if m, _ := modeOf(t, filepath.Join(r.rdir, e.Name())); m.Perm()&0o077 != 0 {
+				t.Fatalf("%s mode %v, want no group or other access", e.Name(), m)
+			}
+		}
+		conf, err := os.ReadFile(filepath.Join(r.rdir, "redis.conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"bind 127.0.0.1", "port " + strconv.Itoa(port), "protected-mode yes", "requirepass " + pw,
+			`save ""`, "appendonly no", "enable-debug-command local",
+			"unixsocket " + filepath.Join(r.rdir, "redis.sock"), "unixsocketperm 700",
+		} {
+			if !strings.Contains("\n"+string(conf)+"\n", "\n"+want+"\n") {
+				t.Fatalf("config lacks %q:\n%s", want, conf)
+			}
+		}
+		if m, _ := modeOf(t, filepath.Join(r.rdir, "redis.conf")); m.Perm() != 0o600 {
+			t.Fatalf("config mode %v, want 0600", m)
+		}
+
+		// A second start while running prints the same URL and does not
+		// start another server.
+		out2, code := r.run("redis-test-server.sh", env, "start")
+		if code != 0 || out2 != out {
+			t.Fatalf("second start: exit %d, %q; want %q", code, out2, out)
+		}
+		if n := r.countLines("redis-server "); n != 1 {
+			t.Fatalf("redis-server ran %d times, want 1:\n%s", n, r.stubLog())
+		}
+		if out, code := r.run("redis-test-server.sh", env, "status"); code != 0 {
+			t.Fatalf("status while running: exit %d\n%s", code, out)
+		}
+		pids := r.fakeRedisPIDs()
+		if len(pids) != 1 {
+			t.Fatalf("%d fake servers running, want 1", len(pids))
+		}
+		if out, code := r.run("redis-test-server.sh", env, "stop"); code != 0 {
+			t.Fatalf("stop: exit %d\n%s", code, out)
+		}
+		if procRunning(pids[0]) {
+			t.Fatalf("server pid %d still running after stop", pids[0])
+		}
+		if out, code := r.run("redis-test-server.sh", env, "status"); code == 0 {
+			t.Fatalf("status after stop: exit 0\n%s", out)
+		}
+		if out, code := r.run("redis-test-server.sh", env, "stop"); code != 0 {
+			t.Fatalf("second stop: exit %d\n%s", code, out)
+		}
+
+		// A restart keeps the password and the port.
+		out3, code := r.run("redis-test-server.sh", env, "start")
+		if code != 0 || out3 != out {
+			t.Fatalf("restart: exit %d, %q; want %q", code, out3, out)
+		}
+
+		// Another directory gets another password.
+		out4, code := r.run("redis-test-server.sh", r.env("SNAG_REDIS_DIR="+r.rdir+"2"), "start")
+		t.Cleanup(func() { os.RemoveAll(r.rdir + "2") })
+		if code != 0 {
+			t.Fatalf("second directory: exit %d\n%s", code, out4)
+		}
+		if _, pw2, _ := redisURLOf(t, out4); pw2 == pw {
+			t.Fatal("two directories got the same password")
+		}
+	})
+
+	t.Run("busy port replaced", func(t *testing.T) {
+		r := newScriptRig(t)
+		ln, busy := holdPort(t)
+		if err := os.Mkdir(r.rdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.rdir, "port"), []byte(strconv.Itoa(busy)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, code := r.run("redis-test-server.sh", r.env(), "start")
+		if code != 0 {
+			t.Fatalf("start with the kept port taken: exit %d\n%s", code, out)
+		}
+		_, _, port := redisURLOf(t, out)
+		if port == busy || r.countLines("redis-server ") != 2 {
+			t.Fatalf("URL names port %d (taken: %d); want a second attempt on another port:\n%s", port, busy, r.stubLog())
+		}
+		if b, _ := os.ReadFile(filepath.Join(r.rdir, "port")); strings.TrimSpace(string(b)) != strconv.Itoa(port) {
+			t.Fatalf("kept port %q, want %d", b, port)
+		}
+		stillAccepts(t, ln)
+	})
+
+	t.Run("fixed busy port fails", func(t *testing.T) {
+		r := newScriptRig(t)
+		ln, busy := holdPort(t)
+		out, code := r.run("redis-test-server.sh", r.env("SNAG_REDIS_PORT="+strconv.Itoa(busy)), "start")
+		if code == 0 || strings.Contains(out, "redis://") || !strings.Contains(out, "did not start on port "+strconv.Itoa(busy)) {
+			t.Fatalf("start on a taken SNAG_REDIS_PORT: exit %d\n%s", code, out)
+		}
+		if n := r.countLines("redis-server "); n != 1 {
+			t.Fatalf("redis-server ran %d times on a fixed port, want 1", n)
+		}
+		stillAccepts(t, ln)
+	})
+
+	t.Run("foreign listener refused", func(t *testing.T) {
+		// The server starts, but the port's listener belongs to another
+		// process: the password must not be printed and the server stops.
+		r := newScriptRig(t)
+		ln, busy := holdPort(t)
+		out, code := r.run("redis-test-server.sh",
+			r.env("SNAG_REDIS_PORT="+strconv.Itoa(busy), "STUB_REDIS_NOLISTEN=1"), "start")
+		if code == 0 || strings.Contains(out, "redis://") || !strings.Contains(out, "does not belong") {
+			t.Fatalf("start with a foreign listener: exit %d\n%s", code, out)
+		}
+		conf, _ := os.ReadFile(filepath.Join(r.rdir, "redis.conf"))
+		if _, pw, ok := strings.Cut(string(conf), "requirepass "); !ok || strings.Contains(out, strings.Fields(pw)[0]) {
+			t.Fatalf("password printed or missing from the config:\n%s", out)
+		}
+		if pids := r.fakeRedisPIDs(); len(pids) != 0 {
+			t.Fatalf("server %v left running after a failed ownership check", pids)
+		}
+		stillAccepts(t, ln)
+	})
+
+	t.Run("failed start", func(t *testing.T) {
+		r := newScriptRig(t)
+		out, code := r.run("redis-test-server.sh", r.env("STUB_REDIS_FAIL=1"), "start")
+		if code == 0 || strings.Contains(out, "redis://") {
+			t.Fatalf("start of a failing server: exit %d\n%s", code, out)
+		}
+		if n := r.countLines("redis-server "); n != 1 {
+			t.Fatalf("redis-server ran %d times for a failure other than a taken port, want 1", n)
+		}
+	})
+
+	t.Run("missing binary", func(t *testing.T) {
+		r := newScriptRig(t)
+		out, code := r.run("redis-test-server.sh", r.env("SNAG_REDIS_BIN=/nonexistent/redis-server"), "start")
+		if code == 0 || !strings.Contains(out, "SNAG_REDIS_BIN") {
+			t.Fatalf("start without a server binary: exit %d\n%s", code, out)
+		}
+	})
+
+	t.Run("stale pid file", func(t *testing.T) {
+		// A pid file naming a process that is not this server (a recycled
+		// PID) must never get that process killed.
+		r := newScriptRig(t)
+		other := exec.Command("sleep", "60")
+		if err := other.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { other.Process.Kill(); other.Wait() })
+		if err := os.Mkdir(r.rdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.rdir, "pid"), []byte(strconv.Itoa(other.Process.Pid)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := r.env()
+		if out, code := r.run("redis-test-server.sh", env, "status"); code == 0 {
+			t.Fatalf("status with a stale pid file: exit 0\n%s", out)
+		}
+		if out, code := r.run("redis-test-server.sh", env, "stop"); code != 0 {
+			t.Fatalf("stop with a stale pid file: exit %d\n%s", code, out)
+		}
+		out, code := r.run("redis-test-server.sh", env, "start")
+		if code != 0 {
+			t.Fatalf("start with a stale pid file: exit %d\n%s", code, out)
+		}
+		if out, code := r.run("redis-test-server.sh", env, "stop"); code != 0 {
+			t.Fatalf("stop: exit %d\n%s", code, out)
+		}
+		if !procRunning(other.Process.Pid) {
+			t.Fatal("the process named by the stale pid file was killed")
+		}
+	})
+
+	t.Run("symlink refused", func(t *testing.T) {
+		r := newScriptRig(t)
+		victim := filepath.Join(r.dir, "victim")
+		if err := os.Mkdir(victim, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, r.rdir); err != nil {
+			t.Fatal(err)
+		}
+		out, code := r.run("redis-test-server.sh", r.env(), "start")
+		if code == 0 {
+			t.Fatalf("start through a symlink succeeded:\n%s", out)
+		}
+		if m, _ := modeOf(t, victim); m.Perm() != 0o755 {
+			t.Fatalf("symlink target mode changed to %v", m)
+		}
+		if ents, _ := os.ReadDir(victim); len(ents) != 0 {
+			t.Fatalf("symlink target got %d entries", len(ents))
+		}
+	})
+
+	t.Run("group writable refused", func(t *testing.T) {
+		r := newScriptRig(t)
+		if err := os.Mkdir(r.rdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(r.rdir, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		out, code := r.run("redis-test-server.sh", r.env(), "start")
+		if code == 0 {
+			t.Fatalf("start in a group-writable directory succeeded:\n%s", out)
+		}
+		if ents, _ := os.ReadDir(r.rdir); len(ents) != 0 {
+			t.Fatalf("directory got %d entries", len(ents))
+		}
+	})
+
+	t.Run("foreign owner refused", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root to create a directory owned by another user")
+		}
+		r := newScriptRig(t)
+		if err := os.Mkdir(r.rdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(r.rdir, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		out, code := r.run("redis-test-server.sh", r.env(), "start")
+		if code == 0 {
+			t.Fatalf("start in another user's directory succeeded:\n%s", out)
+		}
+		if ents, _ := os.ReadDir(r.rdir); len(ents) != 0 {
+			t.Fatalf("directory got %d entries", len(ents))
+		}
+	})
+
+	t.Run("default directory is per user", func(t *testing.T) {
+		r := newScriptRig(t)
+		var env []string
+		for _, kv := range r.env() {
+			if !strings.HasPrefix(kv, "SNAG_REDIS_DIR=") {
+				env = append(env, kv)
+			}
+		}
+		out, code := r.run("redis-test-server.sh", env, "status")
+		if code == 0 {
+			t.Fatalf("status without a server: exit 0\n%s", out)
+		}
+		if want := filepath.Join(r.dir, "state", "snag", "redis-test"); !strings.Contains(out, want) {
+			t.Fatalf("default directory: want %s in\n%s", want, out)
+		}
+	})
+}
+
+// TestIntegrationScriptRedis checks that scripts/integration.sh starts the
+// test Redis when SNAG_TEST_REDIS_URL is unset, hands its URL to go test,
+// stops it afterwards, leaves one it did not start running, and never fails
+// the run because Redis is missing or does not start.
+func TestIntegrationScriptRedis(t *testing.T) {
+	gotURL := func(r *scriptRig) string {
+		b, err := os.ReadFile(r.redisURL)
+		if err != nil {
+			t.Fatalf("go test did not run:\n%s", r.stubLog())
+		}
+		return string(b)
+	}
+	pgEnv := func(r *scriptRig, extra ...string) []string {
+		return r.env(append([]string{"SNAG_PG_DIR=" + filepath.Join(r.dir, "pg")}, extra...)...)
+	}
+
+	t.Run("starts and stops its own server", func(t *testing.T) {
+		r := newScriptRig(t)
+		out, code := r.run("integration.sh", pgEnv(r, "STUB_GO_EXIT=7"))
+		if code != 7 {
+			t.Fatalf("exit %d, want go test's 7\n%s", code, out)
+		}
+		_, pw, _ := redisURLOf(t, gotURL(r))
+		if strings.Contains(r.stubLog(), pw) {
+			t.Fatalf("password appears on a command line:\n%s", r.stubLog())
+		}
+		if pids := r.fakeRedisPIDs(); len(pids) != 0 {
+			t.Fatalf("server %v still running after the suite:\n%s", pids, r.stubLog())
+		}
+	})
+
+	t.Run("leaves a running server alone", func(t *testing.T) {
+		r := newScriptRig(t)
+		env := pgEnv(r)
+		out, code := r.run("redis-test-server.sh", env, "start")
+		if code != 0 {
+			t.Fatalf("start: exit %d\n%s", code, out)
+		}
+		if out2, code := r.run("integration.sh", env); code != 0 {
+			t.Fatalf("integration.sh: exit %d\n%s", code, out2)
+		}
+		if got := gotURL(r); got != strings.TrimSpace(out) {
+			t.Fatalf("go test got %q, want %q", got, strings.TrimSpace(out))
+		}
+		if pids := r.fakeRedisPIDs(); len(pids) != 1 {
+			t.Fatalf("integration.sh stopped a server it did not start:\n%s", r.stubLog())
+		}
+	})
+
+	t.Run("uses SNAG_TEST_REDIS_URL as given", func(t *testing.T) {
+		r := newScriptRig(t)
+		const given = "redis://:p@127.0.0.1:1/0"
+		out, code := r.run("integration.sh", pgEnv(r, "SNAG_TEST_REDIS_URL="+given))
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		if got := gotURL(r); got != given {
+			t.Fatalf("go test got %q, want %q", got, given)
+		}
+		if strings.Contains(r.stubLog(), "redis-") {
+			t.Fatalf("integration.sh touched the test server:\n%s", r.stubLog())
+		}
+	})
+
+	t.Run("runs without a server binary", func(t *testing.T) {
+		r := newScriptRig(t)
+		out, code := r.run("integration.sh", pgEnv(r, "SNAG_REDIS_BIN=/nonexistent/redis-server", "STUB_GO_EXIT=0"))
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		if got := gotURL(r); got != "unset" {
+			t.Fatalf("go test got SNAG_TEST_REDIS_URL %q, want it unset", got)
+		}
+	})
+
+	t.Run("a failed start does not fail the run", func(t *testing.T) {
+		r := newScriptRig(t)
+		out, code := r.run("integration.sh", pgEnv(r, "STUB_REDIS_FAIL=1", "STUB_GO_EXIT=5"))
+		if code != 5 {
+			t.Fatalf("exit %d, want go test's 5\n%s", code, out)
+		}
+		if got := gotURL(r); got != "unset" {
+			t.Fatalf("go test got SNAG_TEST_REDIS_URL %q, want it unset", got)
+		}
+		if _, err := os.Stat(filepath.Join(r.dir, "pg", "data", "stub-running")); err == nil {
+			t.Fatalf("Postgres still running after the suite:\n%s", r.stubLog())
 		}
 	})
 }

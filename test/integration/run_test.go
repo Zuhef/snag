@@ -24,11 +24,16 @@ import (
 //
 // Mode "http-traffic" finds proxy "web" through SNAG_API/SNAG_TOKEN, sends
 // SNAG_INTEG_REQUESTS GET requests through it, prints the status counts and
-// exits with SNAG_INTEG_EXIT.
+// exits with SNAG_INTEG_EXIT. Modes "redis-server" and "redis-cli" are the
+// fakes the test server script tests put on PATH (redisfake_test.go).
 func runChild(mode string) int {
 	switch mode {
 	case "http-traffic":
 		return childHTTPTraffic()
+	case "redis-server":
+		return fakeRedisServer(os.Args[1:])
+	case "redis-cli":
+		return fakeRedisCLI(os.Args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown %s mode %q\n", childEnv, mode)
 		return 2

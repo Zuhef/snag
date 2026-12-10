@@ -1,0 +1,5 @@
+go test fuzz v1
+[]byte("01000000")
+uint32(3)
+byte('\a')
+[]byte("0")

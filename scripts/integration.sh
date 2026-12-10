@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Run the end-to-end tests in test/integration against the real snag binary.
+# Run the end-to-end tests in test/integration against the real snag binary,
+# and the live tests of internal/resp.
 #
 # Usage: scripts/integration.sh [extra go test flags...]
 #   SNAG_TEST_PG_DSN  Postgres for the pg tests (default: the server of
 #                     scripts/pg-test-server.sh, with its random password;
 #                     started if it is not running, and then stopped again
 #                     when the tests end)
+#   SNAG_TEST_REDIS_URL  Redis for the redis tests (default: the server of
+#                     scripts/redis-test-server.sh, started and stopped the
+#                     same way when redis-server, or SNAG_REDIS_BIN, is
+#                     installed; without one the redis tests skip)
 #   SNAG_SOAK         e.g. 2m to include the soak test
 # Examples:
 #   scripts/integration.sh
@@ -14,16 +19,33 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOTOOLCHAIN="${GOTOOLCHAIN:-go1.27.5}"
 started=
-stop_pg() { if [ -n "$started" ]; then bash scripts/pg-test-server.sh stop || true; fi; }
+redis_started=
+stop_servers() {
+  if [ -n "$redis_started" ]; then bash scripts/redis-test-server.sh stop || true; fi
+  if [ -n "$started" ]; then bash scripts/pg-test-server.sh stop || true; fi
+}
+trap stop_servers EXIT
 if [ -z "${SNAG_TEST_PG_DSN:-}" ]; then
   # Ask the script whether its own data directory has a running server;
   # whatever else answers on the port is never trusted with the password.
   if ! bash scripts/pg-test-server.sh status >/dev/null 2>&1; then
     started=1
-    trap stop_pg EXIT
   fi
   SNAG_TEST_PG_DSN="$(bash scripts/pg-test-server.sh start)" ||
     { echo "integration.sh: no test Postgres; set SNAG_TEST_PG_DSN (or SNAG_PG_PORT)" >&2; exit 1; }
   export SNAG_TEST_PG_DSN
 fi
-go test -tags integration -race -count=1 -timeout 30m "$@" ./test/integration/...
+# Redis is optional: without a server binary, or when it does not start, the
+# redis tests skip and the run goes on.
+if [ -z "${SNAG_TEST_REDIS_URL:-}" ] && command -v "${SNAG_REDIS_BIN:-redis-server}" >/dev/null 2>&1; then
+  if ! bash scripts/redis-test-server.sh status >/dev/null 2>&1; then
+    redis_started=1
+  fi
+  if SNAG_TEST_REDIS_URL="$(bash scripts/redis-test-server.sh start)"; then
+    export SNAG_TEST_REDIS_URL
+  else
+    unset SNAG_TEST_REDIS_URL
+    echo "integration.sh: the test Redis did not start; the redis tests skip" >&2
+  fi
+fi
+go test -tags integration -race -count=1 -timeout 30m "$@" ./test/integration/... ./internal/resp/...
