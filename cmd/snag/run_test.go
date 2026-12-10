@@ -130,8 +130,8 @@ type expectRun struct {
 	child  string
 }
 
-// runWithExpect writes cfg (with %s replaced by the HTTP upstream
-// address) and runs snag run with flags and the test binary as the child,
+// runWithExpect writes cfg (with %s replaced by the upstream address)
+// and runs snag run with flags and the test binary as the child,
 // configured by env.
 func runWithExpect(t *testing.T, upstream, cfg string, flags []string, env map[string]string) expectRun {
 	t.Helper()
@@ -148,7 +148,7 @@ func runWithExpect(t *testing.T, upstream, cfg string, flags []string, env map[s
 	report, junit := filepath.Join(dir, "report.json"), filepath.Join(dir, "junit.xml")
 	t.Setenv(envChild, "env")
 	t.Setenv(envChildOut, childOut)
-	for _, k := range []string{envChildDial, envChildHTTP, envChildReset, envChildPut, envChildSleep} {
+	for _, k := range []string{envChildDial, envChildHTTP, envChildRedis, envChildReset, envChildPut, envChildSleep} {
 		t.Setenv(k, env[k])
 	}
 	exit := env[envChildExit]
@@ -222,11 +222,18 @@ proxies:
   - {name: api, protocol: http, listen: 127.0.0.1:0, upstream: %q}
 `
 
+const expectRedisProxy = `version: 1
+seed: 3
+proxies:
+  - {name: cache, protocol: redis, listen: 127.0.0.1:0, upstream: %q}
+`
+
 // TestRunExpectations runs snag run end to end with expect blocks.
 func TestRunExpectations(t *testing.T) {
 	isolateHome(t)
 	checkGoroutines(t)
 	up := startHTTPUpstream(t)
+	rup := startRedisUpstream(t)
 
 	t.Run("pass", func(t *testing.T) {
 		r := runWithExpect(t, up, expectProxies+`rules:
@@ -360,6 +367,49 @@ expect:
 		}
 	})
 
+	t.Run("redis requests, faults and latency pass", func(t *testing.T) {
+		r := runWithExpect(t, rup, expectRedisProxy+`rules:
+  - {name: ro, proxy: cache, match: {redis_command: set}, actions: [{redis_error: {preset: redis_readonly}}]}
+expect:
+  rules: [{name: ro, action: redis_error, min_fired: 5, max_fired: 5}]
+  proxies: [{name: cache, min_samples: 5, min_requests: 5, min_fault_rate: 1, max_latency: [{quantile: 0.99, max_ms: 10000}]}]
+`, nil, map[string]string{envChildRedis: "cache:5:SET k v"})
+		if r.code != 0 || r.verdict() != "PASS" || !strings.Contains(r.child, "redis=map[-READONLY:5]") {
+			t.Fatalf("exit %d verdict %q\nstderr %s\nchild %s\nreport %v", r.code, r.verdict(), r.stderr, r.child, r.report["expectations"])
+		}
+		for _, id := range []string{"rule:ro:redis_error:fired", "proxy:cache:min_requests", "proxy:cache:min_fault_rate", "proxy:cache:max_latency:p99"} {
+			if c := r.check(id); c == nil || c["verdict"] != "PASS" {
+				t.Errorf("check %s = %v", id, c)
+			}
+		}
+	})
+
+	t.Run("redis min_requests fails", func(t *testing.T) {
+		r := runWithExpect(t, rup, expectRedisProxy+`expect:
+  proxies: [{name: cache, min_requests: 4}]
+`, nil, map[string]string{envChildRedis: "cache:3"})
+		if r.code != codeExpectFailed || !strings.Contains(r.child, "redis=map[+OK:3]") {
+			t.Fatalf("exit %d\nstderr %s\nchild %s", r.code, r.stderr, r.child)
+		}
+		if c := r.check("proxy:cache:min_requests"); c == nil || c["verdict"] != "FAIL" || c["observed"] != float64(3) {
+			t.Fatalf("check %v", c)
+		}
+	})
+
+	t.Run("redis latency above the bound fails", func(t *testing.T) {
+		r := runWithExpect(t, rup, expectRedisProxy+`rules:
+  - {name: slow, proxy: cache, actions: [{redis_delay: {ms: 300}}]}
+expect:
+  proxies: [{name: cache, min_samples: 3, max_latency: [{quantile: 0.5, max_ms: 100}]}]
+`, nil, map[string]string{envChildRedis: "cache:3"})
+		if r.code != codeExpectFailed {
+			t.Fatalf("exit %d\nstderr %s\nchild %s", r.code, r.stderr, r.child)
+		}
+		if c := r.check("proxy:cache:max_latency:p50"); c == nil || c["verdict"] != "FAIL" || c["observed"] == nil || c["observed"].(float64) < 500 {
+			t.Fatalf("check %v", c)
+		}
+	})
+
 	t.Run("child failure wins", func(t *testing.T) {
 		r := runWithExpect(t, up, expectProxies+`expect:
   rules: [{name: nothing}]
@@ -392,6 +442,12 @@ proxies:
 expect:
   proxies: [{name: db, max_latency: [{quantile: 0.99, max_ms: 100}]}]
 `)
+	redisErrors := write("redis.yaml", `version: 1
+proxies:
+  - {name: cache, protocol: redis, listen: 127.0.0.1:0, upstream: "127.0.0.1:1"}
+expect:
+  proxies: [{name: cache, max_error_rate: 0.1}]
+`)
 	invalid := write("invalid.yaml", "version: 1\nexpect: {inconclusive: maybe}\n")
 	plain := write("plain.yaml", "version: 1\n")
 	marker := filepath.Join(dir, "ran.txt")
@@ -407,6 +463,7 @@ expect:
 		want string
 	}{
 		{[]string{"-c", pgLatency}, "expect.proxies[0].max_latency"},
+		{[]string{"-c", redisErrors}, `expect.proxies[0].max_error_rate: only http and grpc proxies report upstream errors (proxy "cache" is redis)`},
 		{[]string{"-c", invalid}, "expect.inconclusive"},
 		{[]string{"-c", plain, "--no-expect", "--fail-unfired"}, "--no-expect conflicts with --fail-unfired/--inconclusive"},
 		{[]string{"-c", plain, "--no-expect", "--inconclusive", "pass"}, "--no-expect conflicts"},
@@ -435,13 +492,19 @@ func TestValidateExpectRefs(t *testing.T) {
 	if err := os.WriteFile(p, []byte(`version: 1
 proxies:
   - {name: raw, protocol: tcp, listen: 127.0.0.1:0, upstream: "127.0.0.1:1"}
+  - {name: cache, protocol: redis, listen: 127.0.0.1:0, upstream: "127.0.0.1:1"}
 expect:
-  proxies: [{name: raw, min_requests: 1}, {name: later, max_latency: [{quantile: 0.5, max_ms: 1}]}]
+  proxies:
+    - {name: raw, min_requests: 1}
+    - {name: later, max_latency: [{quantile: 0.5, max_ms: 1}]}
+    - {name: cache, min_requests: 1, min_fault_rate: 0, max_latency: [{quantile: 0.5, max_ms: 1}], max_error_rate: 0.5}
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	r := runCLI(t, "validate", "-c", p)
-	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc and pg proxies") {
+	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc, pg and redis proxies count requests") ||
+		!strings.Contains(r.stdout, `expect.proxies[2].max_error_rate: only http and grpc proxies report upstream errors (proxy "cache" is redis)`) ||
+		strings.Count(r.stdout, "expect.proxies[") != 2 {
 		t.Fatalf("exit %d stdout %q stderr %q", r.code, r.stdout, r.stderr)
 	}
 }

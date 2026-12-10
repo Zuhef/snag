@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/pkg/client"
 )
 
@@ -201,7 +202,7 @@ func (m *model) renderProxies(w, h int) []string {
 				marker = "▸ "
 			}
 			st := proxyState(p)
-			right := fmt.Sprintf(" %-4s %-4s%3s", clean(string(p.Protocol)), st, compactInt(m.proxyConns(p)))
+			right := fmt.Sprintf(" %-5s %-4s%3s", clean(string(p.Protocol)), st, compactInt(m.proxyConns(p)))
 			nameW := max(w-width(marker)-width(right), 1)
 			line := marker + fit(p.Name, nameW) + right
 			line = fit(line, w)
@@ -667,6 +668,9 @@ func eventLine(e *client.Event) string {
 	if s := e.SSE; s != nil {
 		b.WriteString("  " + sseLine(s))
 	}
+	if r := e.Redis; r != nil && *r != (client.RedisInfo{}) {
+		b.WriteString("  " + redisLine(r))
+	}
 	if e.Detail != "" {
 		b.WriteString("  " + clean(e.Detail))
 	}
@@ -699,6 +703,20 @@ func sseLine(s *client.SSEInfo) string {
 		parts = append(parts, "passed through: "+clean(s.Passthrough))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// redisLine lists the set fields of a Redis command's event, the key last.
+func redisLine(r *client.RedisInfo) string {
+	var parts []string
+	if r.Keys > 0 {
+		parts = append(parts, fmt.Sprintf("keys %d", r.Keys))
+	}
+	for _, f := range [][2]string{{"error", r.Error}, {"reply", r.Reply}, {"passthrough", r.Passthrough}, {"key", r.Key}} {
+		if f[1] != "" {
+			parts = append(parts, f[0]+" "+events.EscapeToken(f[1]))
+		}
+	}
+	return "redis " + strings.Join(parts, ", ")
 }
 
 // --- footer ---------------------------------------------------------------

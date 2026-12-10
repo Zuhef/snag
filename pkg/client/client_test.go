@@ -229,7 +229,7 @@ func TestValidatePresetsStatsLogMetrics(t *testing.T) {
 	}
 
 	cat, err := c.Presets(ctx)
-	if err != nil || len(cat.Network) == 0 || len(cat.HTTP) == 0 || len(cat.PG) == 0 {
+	if err != nil || len(cat.Network) == 0 || len(cat.HTTP) == 0 || len(cat.PG) == 0 || len(cat.Redis) == 0 {
 		t.Fatalf("presets %+v %v", cat, err)
 	}
 

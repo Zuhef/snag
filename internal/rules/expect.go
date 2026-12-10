@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,6 +34,29 @@ const (
 	// ExpectInconclusivePass lets the run pass.
 	ExpectInconclusivePass = "pass"
 )
+
+// The proxy protocols each kind of proxy check of the expect block can
+// measure. Only http and grpc mark requests that failed because of the
+// upstream: a redis server's error replies are ordinary results.
+var (
+	ExpectErrorRateProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC}
+	ExpectLatencyProtocols   = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolRedis}
+	// ExpectRequestProtocols count requests: min_requests and the fault
+	// rates.
+	ExpectRequestProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis}
+)
+
+// ProtocolList names protocols in prose, as in "http, grpc and redis".
+func ProtocolList(ps []Protocol) string {
+	s := make([]string, len(ps))
+	for i, p := range ps {
+		s[i] = string(p)
+	}
+	if len(s) < 2 {
+		return strings.Join(s, "")
+	}
+	return strings.Join(s[:len(s)-1], ", ") + " and " + s[len(s)-1]
+}
 
 // latencyBoundsMS are the latency histogram bucket bounds of the event
 // statistics; max_ms must be one of them.
@@ -78,7 +102,7 @@ type ProxyExpect struct {
 	// Name is the proxy; it need not exist when the run starts.
 	Name string `yaml:"name" json:"name"`
 	// MinRequests is the least number of requests the proxy must see
-	// (http, grpc and pg).
+	// (http, grpc, pg and redis).
 	MinRequests *uint64 `yaml:"min_requests,omitempty" json:"min_requests,omitempty"`
 	// MinSamples overrides Expect.MinSamples for this proxy.
 	MinSamples *uint64 `yaml:"min_samples,omitempty" json:"min_samples,omitempty"`
@@ -86,10 +110,10 @@ type ProxyExpect struct {
 	// the upstream (http and grpc).
 	MaxErrorRate *float64 `yaml:"max_error_rate,omitempty" json:"max_error_rate,omitempty"`
 	// MinFaultRate and MaxFaultRate bound the share of requests that got
-	// a fault (http, grpc and pg).
+	// a fault (http, grpc, pg and redis).
 	MinFaultRate *float64 `yaml:"min_fault_rate,omitempty" json:"min_fault_rate,omitempty"`
 	MaxFaultRate *float64 `yaml:"max_fault_rate,omitempty" json:"max_fault_rate,omitempty"`
-	// MaxLatency bounds latency quantiles (http and grpc).
+	// MaxLatency bounds latency quantiles (http, grpc and redis).
 	MaxLatency []LatencyExpect `yaml:"max_latency,omitempty" json:"max_latency,omitempty"`
 	// MaxRetryAfterViolations bounds the early retries the Retry-After
 	// checker counted (http proxies covered by the retry_after block).
@@ -328,19 +352,14 @@ func CheckExpectRefs(c *Config) ValidationErrors {
 			continue
 		}
 		path := joinIndex("expect.proxies", i)
-		latencyOK := proto == ProtocolHTTP || proto == ProtocolGRPC
-		requestsOK := latencyOK || proto == ProtocolPG
-		if !latencyOK {
-			msg := fmt.Sprintf("only http and grpc proxies have this check (proxy %q is %s)", p.Name, proto)
-			if len(p.MaxLatency) > 0 {
-				errs.add(path+".max_latency", msg)
-			}
-			if p.MaxErrorRate != nil {
-				errs.add(path+".max_error_rate", msg)
-			}
+		if len(p.MaxLatency) > 0 && !slices.Contains(ExpectLatencyProtocols, proto) {
+			errs.addf(path+".max_latency", "only %s proxies have this check (proxy %q is %s)", ProtocolList(ExpectLatencyProtocols), p.Name, proto)
 		}
-		if !requestsOK {
-			msg := fmt.Sprintf("only http, grpc and pg proxies count requests (proxy %q is %s)", p.Name, proto)
+		if p.MaxErrorRate != nil && !slices.Contains(ExpectErrorRateProtocols, proto) {
+			errs.addf(path+".max_error_rate", "only %s proxies report upstream errors (proxy %q is %s)", ProtocolList(ExpectErrorRateProtocols), p.Name, proto)
+		}
+		if !slices.Contains(ExpectRequestProtocols, proto) {
+			msg := fmt.Sprintf("only %s proxies count requests (proxy %q is %s)", ProtocolList(ExpectRequestProtocols), p.Name, proto)
 			if p.MinRequests != nil {
 				errs.add(path+".min_requests", msg)
 			}

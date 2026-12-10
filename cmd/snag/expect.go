@@ -258,20 +258,17 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 	tooFew := func(n uint64, what string) string {
 		return fmt.Sprintf("only %d %s; at least %d needed (min_samples)", n, what, floor)
 	}
-	// noMeasure reports why the protocol cannot have this check, or "".
-	noMeasure := func() string {
-		if protoKnown && proto != rules.ProtocolHTTP && proto != rules.ProtocolGRPC {
-			return fmt.Sprintf("not measured for %s proxies (only http and grpc)", proto)
+	// unmeasured reports why a check only the protocols ps measure cannot
+	// be decided for this proxy, or "".
+	unmeasured := func(ps []rules.Protocol, what string) string {
+		if protoKnown && !slices.Contains(ps, proto) {
+			return fmt.Sprintf("not measured for %s proxies (only %s%s)", proto, rules.ProtocolList(ps), what)
 		}
 		return ""
 	}
-	// noRequests reports why the protocol counts no requests, or "".
-	noRequests := func() string {
-		if protoKnown && proto == rules.ProtocolTCP {
-			return fmt.Sprintf("not measured for %s proxies (only http, grpc and pg count requests)", proto)
-		}
-		return ""
-	}
+	noErrors := unmeasured(rules.ExpectErrorRateProtocols, " report upstream errors")
+	noLatency := unmeasured(rules.ExpectLatencyProtocols, "")
+	noRequests := unmeasured(rules.ExpectRequestProtocols, " count requests")
 	ratio := func(n uint64) any {
 		if ps.Requests == 0 {
 			return nil
@@ -286,8 +283,8 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 		switch {
 		case unknownStats:
 			c.Verdict, c.Detail = verdictInconclusive, overflowDetail
-		case noRequests() != "":
-			c.Verdict, c.Detail = verdictInconclusive, noRequests()
+		case noRequests != "":
+			c.Verdict, c.Detail = verdictInconclusive, noRequests
 		case ps.Requests >= *pe.MinRequests:
 			c.Observed, c.Verdict = ps.Requests, verdictPass
 		default:
@@ -304,8 +301,8 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 		switch {
 		case unknownStats:
 			c.Verdict, c.Detail = verdictInconclusive, overflowDetail
-		case noMeasure() != "":
-			c.Verdict, c.Detail = verdictInconclusive, noMeasure()
+		case noErrors != "":
+			c.Verdict, c.Detail = verdictInconclusive, noErrors
 		case ps.Requests < floor:
 			c.Observed, c.Verdict, c.Detail = ratio(ps.RequestsWithErrors), verdictInconclusive, tooFew(ps.Requests, "requests")
 		default:
@@ -330,8 +327,8 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 		switch {
 		case unknownStats:
 			c.Verdict, c.Detail = verdictInconclusive, overflowDetail
-		case noRequests() != "":
-			c.Verdict, c.Detail = verdictInconclusive, noRequests()
+		case noRequests != "":
+			c.Verdict, c.Detail = verdictInconclusive, noRequests
 		case ps.Requests < floor:
 			c.Observed, c.Verdict, c.Detail = ratio(faults), verdictInconclusive, tooFew(ps.Requests, "requests")
 		default:
@@ -362,8 +359,8 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 		case !protoKnown:
 			c.Verdict = verdictInconclusive
 			c.Detail = "protocol unknown: the proxy is in neither the start nor the final config"
-		case noMeasure() != "":
-			c.Verdict, c.Detail = verdictInconclusive, noMeasure()
+		case noLatency != "":
+			c.Verdict, c.Detail = verdictInconclusive, noLatency
 		case ps.Latency.Count < floor:
 			c.Verdict, c.Detail = verdictInconclusive, tooFew(ps.Latency.Count, "requests")
 		default:

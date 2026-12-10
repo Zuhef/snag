@@ -67,7 +67,8 @@ type (
 	// Trigger.Kind.
 	TriggerKind = rules.TriggerKind
 	// Empty is the parameter type of actions that take none (refuse,
-	// drop, reset_stream, pg_terminate).
+	// drop, reset_stream, pg_terminate, redis_miss, redis_watch_abort,
+	// redis_drop, redis_terminate).
 	Empty = rules.Empty
 	// Protocol is the protocol a proxy speaks.
 	Protocol = rules.Protocol
@@ -78,7 +79,7 @@ type (
 	// Distribution selects how jitter is sampled.
 	Distribution = rules.Distribution
 	// Phase is the processing phase an action runs in (conn, request,
-	// statement or startup).
+	// statement, startup or command).
 	Phase = rules.Phase
 	// FieldError is one validation problem: a field path and a message.
 	// It encodes as {"field": ..., "error": ...}.
@@ -91,6 +92,8 @@ type (
 	NetworkProfile = presets.NetworkProfile
 	// PGPreset is a Postgres error preset.
 	PGPreset = presets.PGPreset
+	// RedisPreset is a Redis error preset.
+	RedisPreset = presets.RedisPreset
 )
 
 // Action parameter types.
@@ -157,14 +160,20 @@ type (
 	SSEErrorAction = rules.SSEErrorAction
 	// SSEEnd is how snag ends an event stream: clean or abort.
 	SSEEnd = rules.SSEEnd
+	// RedisErrorAction answers a Redis command, or a new connection, with
+	// an error reply.
+	RedisErrorAction = rules.RedisErrorAction
+	// RedisDelayAction delays a Redis command.
+	RedisDelayAction = rules.RedisDelayAction
 )
 
 // Proxy protocols.
 const (
-	ProtocolTCP  = rules.ProtocolTCP
-	ProtocolHTTP = rules.ProtocolHTTP
-	ProtocolGRPC = rules.ProtocolGRPC
-	ProtocolPG   = rules.ProtocolPG
+	ProtocolTCP   = rules.ProtocolTCP
+	ProtocolHTTP  = rules.ProtocolHTTP
+	ProtocolGRPC  = rules.ProtocolGRPC
+	ProtocolPG    = rules.ProtocolPG
+	ProtocolRedis = rules.ProtocolRedis
 )
 
 // Trigger counter scopes.
@@ -224,6 +233,8 @@ type (
 	// SSEInfo is what the event-stream stage did to a response
 	// (Event.SSE).
 	SSEInfo = events.SSEInfo
+	// RedisInfo describes a Redis command's terminal event (Event.Redis).
+	RedisInfo = events.RedisInfo
 )
 
 // Event kinds.

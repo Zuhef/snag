@@ -712,6 +712,7 @@ func TestExpectRetryAfterViolations(t *testing.T) {
 		{base + fmt.Sprintf(check, "web"), "expect.proxies[0].max_retry_after_violations: proxy \"web\" is not covered by retry_after"},
 		{base + "retry_after: {}\n" + fmt.Sprintf(check, "rpc"), "expect.proxies[0].max_retry_after_violations: only http proxies"},
 		{base + "retry_after: {}\n" + fmt.Sprintf(check, "db"), "expect.proxies[0].max_retry_after_violations: only http proxies"},
+		{base + "retry_after: {}\n" + fmt.Sprintf(check, "cache"), `expect.proxies[0].max_retry_after_violations: only http proxies have Retry-After (proxy "cache" is redis)`},
 		{base + "retry_after: {}\n" + fmt.Sprintf(check, "later"), ""},
 	} {
 		got := refs(tc.doc)

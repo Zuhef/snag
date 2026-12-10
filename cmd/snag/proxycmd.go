@@ -92,7 +92,8 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 		Use:   "add --name NAME --protocol " + strings.Join(protos, "|") + " --listen ADDR --upstream HOST:PORT",
 		Short: "Add a proxy and start its listener",
 		Example: `  snag proxy add --name pg-main --protocol pg --listen :15432 --upstream 127.0.0.1:5432
-  snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream`,
+  snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream
+  snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379`,
 		Args: noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			v, err := c.AddProxy(ctx, o.spec())

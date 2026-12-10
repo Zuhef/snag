@@ -132,7 +132,49 @@ func FuzzEscapeKey(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, key []byte) {
 		checkEscaped(t, key)
+		checkToken(t, string(key))
 	})
+}
+
+// checkToken asserts that EscapeToken keeps only printable ASCII other than
+// the comma and that the result decodes back to s.
+func checkToken(t *testing.T, s string) {
+	t.Helper()
+	got := EscapeToken(s)
+	for _, c := range []byte(got) {
+		if c <= ' ' || c >= 0x7f || c == ',' {
+			t.Fatalf("EscapeToken(%q) = %q kept byte %#x", s, got, c)
+		}
+	}
+	var dec strings.Builder
+	for i := 0; i < len(got); i++ {
+		if got[i] == '\\' && i+3 < len(got) && got[i+1] == 'x' {
+			if n, err := strconv.ParseUint(got[i+2:i+4], 16, 8); err == nil {
+				dec.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		dec.WriteByte(got[i])
+	}
+	if !strings.Contains(s, `\x`) && dec.String() != s { // a literal \x in s is kept and so ambiguous
+		t.Fatalf("EscapeToken(%q) = %q decodes to %q", s, got, dec.String())
+	}
+}
+
+func TestEscapeToken(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                    "",
+		"session:9":           "session:9",
+		"a b,c":               `a\x20b\x2cc`,
+		"\x1b[31mx\n<script>": `\x1b[31mx\x0a<script>`,
+		"\xff":                `\xff`,
+	} {
+		if got := EscapeToken(in); got != want {
+			t.Errorf("EscapeToken(%q) = %q, want %q", in, got, want)
+		}
+		checkToken(t, in)
+	}
 }
 
 // publishAndCollect publishes e to a bus with a subscriber and a JSONL file

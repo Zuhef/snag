@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/api"
+	"github.com/zuhef/snag/internal/resp"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/pkg/client"
 )
@@ -30,6 +32,7 @@ const (
 	envChildDial = "SNAG_TEST_CHILD_DIAL" // proxy whose listener the helper sends bytes through
 	// The following steps run in this order after the dial step.
 	envChildHTTP  = "SNAG_TEST_CHILD_HTTP"  // "PROXY:N[:PATH]": N GET requests through an http proxy
+	envChildRedis = "SNAG_TEST_CHILD_REDIS" // "PROXY:N[:CMD]": N commands (default PING) through a redis proxy
 	envChildReset = "SNAG_TEST_CHILD_RESET" // non-empty: reset rules and statistics (snag reset)
 	envChildPut   = "SNAG_TEST_CHILD_PUT"   // non-empty: PUT back the config without its expect block
 	envChildSleep = "SNAG_TEST_CHILD_SLEEP" // duration to sleep before exiting
@@ -103,8 +106,8 @@ func childMain(mode string) int {
 	return code
 }
 
-// childSteps runs the optional HTTP, reset, config and sleep steps of the
-// helper and records their outcome in b.
+// childSteps runs the optional HTTP, Redis, reset, config and sleep steps
+// of the helper and records their outcome in b.
 func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyView, b *strings.Builder) {
 	if spec := os.Getenv(envChildHTTP); spec != "" {
 		parts := strings.SplitN(spec, ":", 3)
@@ -131,6 +134,23 @@ func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyVie
 			}
 			hc.CloseIdleConnections()
 			fmt.Fprintf(b, "http=%v\n", statuses)
+		}
+	}
+	if spec := os.Getenv(envChildRedis); spec != "" {
+		parts := strings.SplitN(spec, ":", 3)
+		n, _ := strconv.Atoi(parts[1])
+		args := []string{"PING"}
+		if len(parts) == 3 {
+			args = strings.Fields(parts[2])
+		}
+		for _, p := range proxies {
+			if p.Name == parts[0] {
+				replies, err := redisCommands(ctx, p.Status.Addr, args, n)
+				if err != nil {
+					fmt.Fprintf(b, "error=%v\n", err)
+				}
+				fmt.Fprintf(b, "redis=%v\n", replies)
+			}
 		}
 	}
 	if os.Getenv(envChildReset) != "" {
@@ -182,8 +202,79 @@ func echoOnce(ctx context.Context, addr string) error {
 	return nil
 }
 
+// redisCommands sends the command args n times over one connection to
+// addr, one at a time, and counts the replies by their first word.
+func redisCommands(ctx context.Context, addr string, args []string, n int) (map[string]int, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	var req bytes.Buffer
+	fmt.Fprintf(&req, "*%d\r\n", len(args))
+	for _, a := range args {
+		fmt.Fprintf(&req, "$%d\r\n%s\r\n", len(a), a)
+	}
+	br := bufio.NewReader(conn)
+	replies := map[string]int{}
+	for range n {
+		if _, err := conn.Write(req.Bytes()); err != nil {
+			return replies, err
+		}
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return replies, err
+		}
+		replies[strings.Fields(line)[0]]++
+	}
+	return replies, nil
+}
+
+// startRedisUpstream runs a RESP server on loopback until the test ends.
+// It answers every command +OK, except the unknown command snag.<nonce>
+// the relay sends in place of a command it fails, which gets the error
+// Redis sends for an unknown command (naming it).
+func startRedisUpstream(t *testing.T) string {
+	t.Helper()
+	return startServer(t, func(c net.Conn) {
+		r := resp.NewCommandReader(c)
+		for {
+			k, err := r.Next()
+			if err != nil || k == resp.Inline {
+				return
+			}
+			if k != resp.Multibulk {
+				continue
+			}
+			reply := "+OK\r\n"
+			if ok, err := r.ReadArg(); err != nil {
+				return
+			} else if ok && bytes.HasPrefix(r.Arg(0), []byte("snag.")) {
+				reply = fmt.Sprintf("-ERR unknown command '%s', with args beginning with: \r\n", r.Arg(0))
+			}
+			if r.WriteRest(io.Discard) != nil {
+				return
+			}
+			if _, err := io.WriteString(c, reply); err != nil {
+				return
+			}
+		}
+	})
+}
+
 // startEcho runs a TCP echo server on loopback until the test ends.
 func startEcho(t *testing.T) string {
+	t.Helper()
+	return startServer(t, func(c net.Conn) { _, _ = io.Copy(c, c) })
+}
+
+// startServer runs a TCP server on loopback that handles each connection
+// with serve until the test ends.
+func startServer(t *testing.T, serve func(net.Conn)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -212,7 +303,7 @@ func startEcho(t *testing.T) string {
 					mu.Unlock()
 					c.Close()
 				}()
-				_, _ = io.Copy(c, c)
+				serve(c)
 			}()
 		}
 	}()

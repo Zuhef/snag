@@ -202,12 +202,13 @@ func TestEverEnabledSet(t *testing.T) {
 
 func TestEvaluateProxyChecks(t *testing.T) {
 	life := events.Snapshot{Proxies: map[string]events.ProxyStats{
-		"api": {Requests: 100, Faults: 12, ConnFaults: 2, RequestsWithErrors: 1, Latency: histo(0, 50, 30, 10, 5, 4, 1)},
-		"few": {Requests: 3, Faults: 3, RequestsWithErrors: 3, Latency: histo(0, 3)},
-		"db":  {Requests: 40, Faults: 4},
-		"odd": {Requests: 10, Faults: 1, ConnFaults: 5}, // conn faults above request faults: saturate
+		"api":   {Requests: 100, Faults: 12, ConnFaults: 2, RequestsWithErrors: 1, Latency: histo(0, 50, 30, 10, 5, 4, 1)},
+		"few":   {Requests: 3, Faults: 3, RequestsWithErrors: 3, Latency: histo(0, 3)},
+		"db":    {Requests: 40, Faults: 4},
+		"odd":   {Requests: 10, Faults: 1, ConnFaults: 5}, // conn faults above request faults: saturate
+		"cache": {Requests: 20, Faults: 5, ConnFaults: 1, Latency: histo(10, 9, 1)},
 	}}
-	protos := map[string]rules.Protocol{"api": rules.ProtocolHTTP, "few": rules.ProtocolGRPC, "db": rules.ProtocolPG, "odd": rules.ProtocolHTTP}
+	protos := map[string]rules.Protocol{"api": rules.ProtocolHTTP, "few": rules.ProtocolGRPC, "db": rules.ProtocolPG, "odd": rules.ProtocolHTTP, "cache": rules.ProtocolRedis}
 	exp := &rules.Expect{Proxies: []rules.ProxyExpect{
 		{Name: "api", MinRequests: u64(100), MaxErrorRate: f64(0.01), MinFaultRate: f64(0.1), MaxFaultRate: f64(0.1),
 			MaxLatency: []rules.LatencyExpect{{Quantile: 0.5, MaxMS: 5}, {Quantile: 0.99, MaxMS: 100}, {Quantile: 0.999, MaxMS: 50}}},
@@ -215,6 +216,8 @@ func TestEvaluateProxyChecks(t *testing.T) {
 		{Name: "db", MinSamples: u64(50), MinFaultRate: f64(0.05), MaxErrorRate: f64(0.5), MaxLatency: []rules.LatencyExpect{{Quantile: 0.5, MaxMS: 1}}},
 		{Name: "gone", MinRequests: u64(0), MaxErrorRate: f64(1), MaxLatency: []rules.LatencyExpect{{Quantile: 0.75, MaxMS: 1}}},
 		{Name: "odd", MinSamples: u64(1), MinFaultRate: f64(0)},
+		{Name: "cache", MinRequests: u64(21), MaxErrorRate: f64(0.5), MinFaultRate: f64(0.2), MaxFaultRate: f64(0.1),
+			MaxLatency: []rules.LatencyExpect{{Quantile: 0.9, MaxMS: 5}, {Quantile: 0.99, MaxMS: 5}}},
 	}}
 	res := evaluateExpect(expectInput{expect: exp, lifetime: life, protocols: protos})
 	type w struct {
@@ -242,6 +245,12 @@ func TestEvaluateProxyChecks(t *testing.T) {
 		"proxy:gone:max_error_rate":   {verdictInconclusive, nil, 1.0, "error_rate"},
 		"proxy:gone:max_latency:p75":  {verdictInconclusive, nil, 1, "latency"},
 		"proxy:odd:min_fault_rate":    {verdictPass, 0.0, 0.0, "fault_rate"},
+		"proxy:cache:min_requests":    {verdictFail, uint64(20), uint64(21), "min_requests"},
+		"proxy:cache:max_error_rate":  {verdictInconclusive, nil, 0.5, "error_rate"},
+		"proxy:cache:min_fault_rate":  {verdictPass, 0.2, 0.2, "fault_rate"},
+		"proxy:cache:max_fault_rate":  {verdictFail, 0.2, 0.1, "fault_rate"},
+		"proxy:cache:max_latency:p90": {verdictPass, 5.0, 5, "latency"},
+		"proxy:cache:max_latency:p99": {verdictFail, 10.0, 5, "latency"},
 	}
 	if len(res.Checks) != len(want) {
 		var ids []string
@@ -264,6 +273,9 @@ func TestEvaluateProxyChecks(t *testing.T) {
 	}
 	if c := checkByID(t, res, "proxy:db:max_latency:p50"); !strings.Contains(c.Detail, "pg") {
 		t.Errorf("db detail %q", c.Detail)
+	}
+	if c := checkByID(t, res, "proxy:cache:max_error_rate"); c.Detail != "not measured for redis proxies (only http and grpc report upstream errors)" {
+		t.Errorf("cache detail %q", c.Detail)
 	}
 	if c := checkByID(t, res, "proxy:few:max_error_rate"); !strings.Contains(c.Detail, "3 requests") || !strings.Contains(c.Detail, "20") {
 		t.Errorf("few detail %q", c.Detail)
@@ -289,6 +301,36 @@ func TestEvaluateTCPProxyChecks(t *testing.T) {
 	for _, c := range res.Checks {
 		if c.Verdict != verdictInconclusive || c.Observed != nil || !strings.Contains(c.Detail, "tcp") {
 			t.Errorf("%s: %+v, want INCONCLUSIVE for tcp", c.ID, c)
+		}
+	}
+	if res.Verdict != verdictInconclusive {
+		t.Errorf("verdict %s", res.Verdict)
+	}
+}
+
+// TestEvaluateRedisProxyChecks: a redis proxy counts requests, faults and
+// latency, but never reports upstream errors, so max_error_rate on one (a
+// proxy the command added) is INCONCLUSIVE and every other check is decided.
+func TestEvaluateRedisProxyChecks(t *testing.T) {
+	exp := &rules.Expect{Proxies: []rules.ProxyExpect{{
+		Name: "cache", MinSamples: u64(5), MinRequests: u64(5), MaxErrorRate: f64(0.5), MinFaultRate: f64(0.4), MaxFaultRate: f64(0.4),
+		MaxLatency: []rules.LatencyExpect{{Quantile: 0.5, MaxMS: 10}},
+	}}}
+	life := events.Snapshot{Proxies: map[string]events.ProxyStats{"cache": {Requests: 5, Faults: 3, ConnFaults: 1, Latency: histo(0, 5)}}}
+	res := evaluateExpect(expectInput{expect: exp, lifetime: life, protocols: map[string]rules.Protocol{"cache": rules.ProtocolRedis}})
+	if len(res.Checks) != 5 {
+		t.Fatalf("checks %+v", res.Checks)
+	}
+	for _, c := range res.Checks {
+		want := verdictPass
+		if c.Kind == checkErrorRate {
+			want = verdictInconclusive
+			if c.Observed != nil || !strings.Contains(c.Detail, "redis") {
+				t.Errorf("%s: %+v", c.ID, c)
+			}
+		}
+		if c.Verdict != want {
+			t.Errorf("%s: %+v, want %s", c.ID, c, want)
 		}
 	}
 	if res.Verdict != verdictInconclusive {

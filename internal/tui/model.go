@@ -103,10 +103,12 @@ func (p *pending) overlays() bool {
 
 // presetItem is one preset offered by the "new rule" picker.
 type presetItem struct {
-	kind    string // network, http or pg
+	kind    string // network, http, pg or redis
 	name    string
 	desc    string
 	trigger client.Trigger
+	// match is the match a new rule gets (redis presets suggest one).
+	match   client.Match
 	actions []client.Action
 	// protocols the preset can target; nil means any.
 	protocols []client.Protocol
@@ -1015,6 +1017,7 @@ func (m *model) submitInput() tea.Cmd {
 			Proxy:   m.pickProxy,
 			Enabled: true,
 			Trigger: p.trigger.DeepCopy(),
+			Match:   p.match,
 			Scope:   client.ScopeRule,
 			Actions: acts,
 		}
@@ -1401,6 +1404,12 @@ func buildPresets(cat *client.PresetCatalog) []presetItem {
 		out = append(out, presetItem{kind: "pg", name: p.Name, desc: desc,
 			actions:   []client.Action{{PGError: &client.PGErrorAction{Preset: p.Name}}},
 			protocols: []client.Protocol{client.ProtocolPG}})
+	}
+	for _, p := range cat.Redis {
+		out = append(out, presetItem{kind: "redis", name: p.Name, desc: p.Code + " " + p.Message,
+			match:     client.Match{RedisCategory: p.Category, RedisCommand: p.Command},
+			actions:   []client.Action{{RedisError: &client.RedisErrorAction{Preset: p.Name}}},
+			protocols: []client.Protocol{client.ProtocolRedis}})
 	}
 	return out
 }

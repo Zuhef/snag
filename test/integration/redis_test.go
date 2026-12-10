@@ -969,7 +969,7 @@ rules:
 				}
 			}
 		}
-		for _, sink := range []string{"API log", "snag log --json", "event file", "event stream"} {
+		for _, sink := range []string{"API log", "snag log --json", "snag log", "event file", "event stream"} {
 			if !strings.Contains(out[sink], keyTok) {
 				t.Errorf("%s: the first key is not recorded with log.redis_keys", sink)
 			}
@@ -1106,6 +1106,46 @@ func TestRedisEventFields(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRedisWithFault adds a rule with client.WithFault in front of the
+// real server and removes it again; snag log prints the command's hostile
+// key escaped, inside one token of one line.
+func TestRedisWithFault(t *testing.T) {
+	e := startRedisSnag(t, "", "log: {redis_keys: true}\n")
+	k := e.key(t, "a\x1b[31m\nb <script>x</script> reply:lost,error:X")
+	e.direct(t, 2).expect("+OK\r\n", "SET", k, "v")
+	remove, err := client.WithFault(ctxFor(t, 10*time.Second), e.snag.Client, client.Rule{
+		Name:    "cold",
+		Proxy:   "cache",
+		TTL:     client.TTL(time.Minute),
+		Match:   client.Match{RedisCommand: "get"},
+		Actions: []client.Action{{RedisMiss: &client.Empty{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := e.dial(t, 2)
+	since := e.lastSeq(t)
+	c.expect("$-1\r\n", "GET", k)
+	ev := e.waitEvents(t, since, 1, func(ev client.Event) bool { return ev.Method == "get" })[0]
+	if ev.Kind != client.KindFault || ev.Rule != "cold" || ev.Redis == nil || ev.Redis.Reply != "miss" {
+		t.Fatalf("GET event %s", evJSON(ev))
+	}
+	remove()
+	c.expect("$1\r\nv\r\n", "GET", k)
+
+	want := " [cold/redis_miss] get dur="
+	tok := "redis=keys:1,reply:miss,key:" + strings.NewReplacer("\x1b", `\x1b`, "\n", `\x0a`, " ", `\x20`, ",", `\x2c`).Replace(k)
+	var lines []string
+	for _, l := range strings.Split(e.snag.CLI("log", "--limit", "10000"), "\n") {
+		if strings.Contains(l, want) {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], " "+tok) || strings.ContainsAny(lines[0], "\x1b\r") {
+		t.Fatalf("snag log lines %q, want one ending in %q", lines, tok)
+	}
 }
 
 // TestRedisL4Latency checks that connection-level faults reach redis

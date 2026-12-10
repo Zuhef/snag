@@ -180,6 +180,9 @@ func formatEvent(e *client.Event) string {
 			b.WriteString(" retry_after=armed:" + strconv.FormatFloat(float64(ra.ArmedMS)/1000, 'f', -1, 64) + "s")
 		}
 	}
+	if r := e.Redis; r != nil && *r != (client.RedisInfo{}) {
+		b.WriteString(" redis=" + formatRedis(r))
+	}
 	if e.SSE != nil {
 		b.WriteString(" sse=" + formatSSE(e.SSE))
 	}
@@ -207,6 +210,21 @@ func formatSSE(s *client.SSEInfo) string {
 	for _, kv := range [][2]string{{"error", s.ErrorInjected}, {"cut", s.Cut}, {"end", s.End}, {"passthrough", s.Passthrough}} {
 		if kv[1] != "" {
 			parts = append(parts, kv[0]+":"+kv[1])
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// formatRedis renders an event's redis field as comma-separated key:value
+// pairs, each only when set, the key last.
+func formatRedis(r *client.RedisInfo) string {
+	var parts []string
+	if r.Keys != 0 {
+		parts = append(parts, "keys:"+strconv.Itoa(r.Keys))
+	}
+	for _, kv := range [][2]string{{"error", r.Error}, {"reply", r.Reply}, {"passthrough", r.Passthrough}, {"key", r.Key}} {
+		if kv[1] != "" {
+			parts = append(parts, kv[0]+":"+events.EscapeToken(kv[1]))
 		}
 	}
 	return strings.Join(parts, ",")

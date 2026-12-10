@@ -312,7 +312,7 @@ func validateRule(path string, r *Rule, proxies map[string]*ProxySpec, errs *Val
 		}
 		ph := a.Phase()
 		if ph == "" {
-			continue // pg_error with an invalid phase; already reported
+			continue // pg_error or redis_error with an invalid phase; already reported
 		}
 		if rulePhase == "" {
 			rulePhase, phaseFrom = ph, apath

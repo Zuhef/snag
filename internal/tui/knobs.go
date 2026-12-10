@@ -236,6 +236,13 @@ func actionKnobs(i int, a client.Action) []knob {
 			msKnob(i, "pg_delay.jitter_ms", 5000, func(a *client.Action) int { return a.PGDelay.JitterMS },
 				func(a *client.Action, v int) { a.PGDelay.JitterMS = v }),
 		}
+	case a.RedisDelay != nil:
+		return []knob{
+			msKnob(i, "redis_delay.ms", 10000, func(a *client.Action) int { return a.RedisDelay.MS },
+				func(a *client.Action, v int) { a.RedisDelay.MS = v }),
+			msKnob(i, "redis_delay.jitter_ms", 5000, func(a *client.Action) int { return a.RedisDelay.JitterMS },
+				func(a *client.Action, v int) { a.RedisDelay.JitterMS = v }),
+		}
 	case a.SSEDelay != nil:
 		return []knob{
 			msKnob(i, "sse_delay.first_ms", 10000, func(a *client.Action) int { return a.SSEDelay.FirstMS },
@@ -427,6 +434,16 @@ func actionSummary(a client.Action) string {
 		return "pg_error"
 	case a.PGDelay != nil:
 		return fmt.Sprintf("pg_delay %dms", a.PGDelay.MS)
+	case a.RedisError != nil:
+		switch {
+		case a.RedisError.Code != "":
+			return "redis_error " + a.RedisError.Code
+		case a.RedisError.Preset != "":
+			return "redis_error " + a.RedisError.Preset
+		}
+		return "redis_error"
+	case a.RedisDelay != nil:
+		return fmt.Sprintf("redis_delay %dms", a.RedisDelay.MS)
 	case a.SSETruncate != nil:
 		if n := a.SSETruncate.AfterEvents; n != nil {
 			return fmt.Sprintf("sse_truncate after %d events", *n)

@@ -24,6 +24,17 @@ const cleanupTimeout = 10 * time.Second
 //	}
 //	defer remove()
 //
+// A Redis fault is written the same way; this one answers every GET on
+// proxy "cache" as if its keys did not exist:
+//
+//	remove, err := client.WithFault(ctx, c, client.Rule{
+//		Name:    "cold",
+//		Proxy:   "cache",
+//		TTL:     client.TTL(time.Minute),
+//		Match:   client.Match{RedisCommand: "get"},
+//		Actions: []client.Action{{RedisMiss: &client.Empty{}}},
+//	})
+//
 // The returned function is idempotent and does not depend on ctx being
 // alive: it uses its own short timeout, so it works from t.Cleanup after
 // the test's context is canceled. A rule that is already gone counts as

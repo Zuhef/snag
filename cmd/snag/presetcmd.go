@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -30,7 +31,7 @@ func newPresetLsCmd(cf *clientFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
-		Short:   "List network, HTTP and Postgres presets",
+		Short:   "List network, HTTP, Postgres and Redis presets",
 		Args:    noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			cat, err := c.Presets(ctx)
@@ -61,6 +62,24 @@ func newPresetLsCmd(cf *clientFlags) *cobra.Command {
 			for _, p := range cat.PG {
 				t.row(p.Name, p.SQLState, p.Phase, p.Severity, p.Description)
 			}
+			if err := t.flush(); err != nil {
+				return err
+			}
+			fmt.Fprintln(out)
+			t = newTable(out, "REDIS", "CODE", "PHASE", "MATCH", "DESCRIPTION")
+			for _, p := range cat.Redis {
+				var match []string
+				if p.Category != "" {
+					match = append(match, "redis_category="+p.Category)
+				}
+				if p.Command != "" {
+					match = append(match, "redis_command="+p.Command)
+				}
+				if match == nil {
+					match = []string{"-"}
+				}
+				t.row(p.Name, p.Code, p.Phase, strings.Join(match, ","), p.Description)
+			}
 			return t.flush()
 		}),
 	}
@@ -77,7 +96,8 @@ func newPresetApplyCmd(cf *clientFlags) *cobra.Command {
 		Short: "Add a rule that applies a preset to a proxy",
 		Example: `  snag preset apply 3g --proxy api
   snag preset apply 3g --proxy api --ttl 10m
-  snag preset apply serialization_failure --proxy pg-main --name pg-retry`,
+  snag preset apply serialization_failure --proxy pg-main --name pg-retry
+  snag preset apply redis_readonly --proxy cache`,
 		Args: exactArgs(1),
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
 			d, err := ttlFlag(cmd, ttl)

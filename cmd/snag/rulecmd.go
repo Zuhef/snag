@@ -106,7 +106,9 @@ func newRuleAddCmd(cf *clientFlags) *cobra.Command {
 flags naming the same kind fill one action. --trigger is "always" or
 "kind=value" (percent=5, every_nth=4, window.on=30s). --match is
 "field=value" (method=POST, path=/v1/*, statement=^update,
-headers.x-user=alice). --trigger, --match and --scope also adjust a preset.
+headers.x-user=alice, redis_command=get, redis_category=write).
+--trigger, --match and --scope also adjust a preset. A preset's suggested
+match (snag preset ls, MATCH column) is used only when no --match is given.
 
 --ttl D (10ms..168h) deletes the rule D after it is added, so a forgotten
 fault cannot outlive the test that needed it. With -f it applies to every
@@ -121,6 +123,9 @@ rules already added by this command are removed again.`,
 		Example: `  snag rule add --name slow --proxy api --action delay.ms=3000 --trigger every_nth=4
   snag rule add --name flaky --proxy api --action abort.status=503 --trigger percent=5 --match path=/v1/*
   snag rule add --name mobile --proxy api --preset 3g --ttl 10m
+  snag rule add --name ro --proxy cache --match redis_category=write --action redis_error.preset=redis_readonly
+  snag rule add --name cold --proxy cache --match redis_command=get --match 'redis_key=session:*' --action redis_miss
+  snag rule add --name lost --proxy cache --match 'redis_command=incr*' --action redis_drop
   snag rule add -f rule.yaml`,
 		Args: noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
@@ -528,6 +533,7 @@ and expires_at=null removes it.
 		Example: `  snag rule set slow actions[0].delay.ms=1500
   snag rule set flaky trigger.percent=20 match.path=/v2/*
   snag rule set pgfail actions[0].pg_error.sqlstate=40001
+  snag rule set cache-slow 'actions[0].redis_delay.ms=500'
   snag rule set flaky enabled=false
   snag rule set flaky ttl=10m
   snag rule set flaky expires_at=null`,

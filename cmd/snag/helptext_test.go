@@ -72,3 +72,16 @@ func TestProxyAddHelpProtocols(t *testing.T) {
 		}
 	}
 }
+
+// snag rule add --help says that --match replaces a preset's suggested match.
+func TestRuleAddHelpPresetMatch(t *testing.T) {
+	out := mustCLI(t, "rule", "add", "--help")
+	if flat := strings.Join(strings.Fields(out), " "); !strings.Contains(flat, "A preset's suggested match (snag preset ls, MATCH column) is used only when no --match is given.") {
+		t.Errorf("rule add --help does not explain the preset match:\n%s", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if len(l) > 80 && l[0] != ' ' { // the unindented description, not examples or flags
+			t.Errorf("rule add --help line of %d columns: %q", len(l), l)
+		}
+	}
+}
