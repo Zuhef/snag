@@ -4,7 +4,7 @@
 # Prints the URL on start (also when the server already runs).
 #
 #   SNAG_REDIS_PORT  loopback TCP port (default: chosen at random in
-#                    20000-60999 at the first start, kept in $SNAG_REDIS_DIR
+#                    20000-32767 at the first start, kept in $SNAG_REDIS_DIR
 #                    and replaced by another one when it is taken)
 #   SNAG_REDIS_DIR   private directory (default
 #                    ${XDG_STATE_HOME:-~/.local/state}/snag/redis-test)
@@ -52,7 +52,9 @@ valid_port() {
   [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
 }
 
-random_port() { echo $((20000 + $(od -An -tu4 -N4 /dev/urandom | tr -d ' ') % 41000)); }
+# Below the ephemeral ranges (Linux 32768-60999, IANA 49152-65535), so an
+# outgoing connection's local port cannot make the pick busy.
+random_port() { echo $((20000 + $(od -An -tu4 -N4 /dev/urandom | tr -d ' ') % 12768)); }
 
 # alive reports whether pid runs; a zombie has already exited.
 alive() {

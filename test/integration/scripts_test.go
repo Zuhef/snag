@@ -571,8 +571,8 @@ func TestRedisTestServerScript(t *testing.T) {
 			t.Fatalf("start: exit %d\n%s", code, out)
 		}
 		_, pw, port := redisURLOf(t, out)
-		if port < 20000 || port > 60999 {
-			t.Fatalf("port %d outside 20000-60999", port)
+		if port < 20000 || port > 32767 {
+			t.Fatalf("port %d outside 20000-32767", port)
 		}
 		log := r.stubLog()
 		if strings.Contains(log, pw) {
