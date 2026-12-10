@@ -143,13 +143,10 @@ func (c *Conn) CloseWrite() error {
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closed)
-		c.wmu.Lock()
-		if !c.wclosed {
-			c.wclosed = true
-			c.wl.closeProducer()
-		}
-		c.wmu.Unlock()
-
+		// Request the close before ending the write stream: the writer
+		// never sees a write stream ended by Close with the close request
+		// unset, which it would take for a CloseWrite and answer with a
+		// FIN ahead of the close the owner asked for.
 		s := c.s
 		s.closeMu.Lock()
 		s.closeReq = true
@@ -160,6 +157,12 @@ func (c *Conn) Close() error {
 			})
 		}
 		s.closeMu.Unlock()
+		c.wmu.Lock()
+		if !c.wclosed {
+			c.wclosed = true
+			c.wl.closeProducer()
+		}
+		c.wmu.Unlock()
 		if flushed {
 			s.end(EndClosed, nil)
 		}
