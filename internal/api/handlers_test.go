@@ -6,11 +6,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/presets"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -559,10 +561,14 @@ func TestReadOnlyEndpoints(t *testing.T) {
 	expect(t, r, http.StatusOK)
 	var pc map[string]json.RawMessage
 	r.json(t, &pc)
-	for _, k := range []string{"network", "http", "pg"} {
+	for _, k := range []string{"network", "http", "pg", "redis"} {
 		if len(pc[k]) < 3 {
 			t.Errorf("presets %q: %s", k, pc[k])
 		}
+	}
+	var redis []presets.RedisPreset
+	if err := json.Unmarshal(pc["redis"], &redis); err != nil || !reflect.DeepEqual(redis, presets.RedisPresets()) {
+		t.Errorf("presets redis: %v %s", err, pc["redis"])
 	}
 
 	// Traffic through the proxy produces conn events and stats.

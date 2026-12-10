@@ -350,6 +350,9 @@ func rulesFromFlags(cmd *cobra.Command, file, preset string, s ruleSpec) ([]rule
 		if err != nil {
 			return nil, err
 		}
+		if m, ok := rules.PresetMatch(preset); ok && len(s.matches) == 0 {
+			base.Match = m
+		}
 		doc, err := toGenericMap(base)
 		if err != nil {
 			return nil, err

@@ -29,6 +29,14 @@ const (
 	MaxPathBytes = 2048
 	// MaxFieldBytes bounds Event.Method and Event.SQLState.
 	MaxFieldBytes = 256
+	// MaxRedisKeyBytes bounds RedisInfo.Key, the length EscapeKey
+	// produces at most.
+	MaxRedisKeyBytes = 200
+	// MaxRedisFieldBytes bounds RedisInfo.Error, Reply and Passthrough.
+	MaxRedisFieldBytes = 32
+	// MaxRedisKeys bounds RedisInfo.Keys (and is the most keys a Redis
+	// command has examined).
+	MaxRedisKeys = 64
 )
 
 // Byte budgets for captured bodies (the length of BodyDiff.Before plus
@@ -202,6 +210,8 @@ func NewBus(opts Options) (*Bus, error) {
 // TruncateDetail, caps and cleans Path, Method and SQLState the same way
 // (see MaxPathBytes and MaxFieldBytes), sanitizes DurMS (NaN or negative
 // become 0, values above MaxDurMS, including +Inf, become MaxDurMS),
+// caps and cleans the RedisInfo strings the same way (MaxRedisKeyBytes,
+// MaxRedisFieldBytes) and clamps its Keys to [0, MaxRedisKeys],
 // stores the event in the ring, updates statistics, delivers it to every
 // matching subscriber whose buffer has room (others count a drop) and
 // queues it for the file sink. Proxy and Protocol are kept as given.
@@ -211,7 +221,7 @@ func NewBus(opts Options) (*Bus, error) {
 // the number removed (any caller value is replaced); statistics still
 // count every entry, but filters only see the kept ones.
 //
-// Publish copies e.Applied and e.Body, so the caller may reuse them;
+// Publish copies e.Applied, e.Body and e.Redis, so the caller may reuse them;
 // e.RetryAfter is kept as given and must not be modified afterwards. The
 // event delivered to subscribers and returned by Recent is shared and must
 // be treated as read-only. Publish after Close does nothing.
@@ -240,6 +250,15 @@ func (b *Bus) Publish(e Event) {
 	if e.Body != nil {
 		bd := *e.Body
 		e.Body = &bd
+	}
+	if e.Redis != nil {
+		ri := *e.Redis
+		ri.Keys = min(max(ri.Keys, 0), MaxRedisKeys)
+		ri.Key = truncateClean(ri.Key, MaxRedisKeyBytes)
+		ri.Error = truncateClean(ri.Error, MaxRedisFieldBytes)
+		ri.Reply = truncateClean(ri.Reply, MaxRedisFieldBytes)
+		ri.Passthrough = truncateClean(ri.Passthrough, MaxRedisFieldBytes)
+		e.Redis = &ri
 	}
 
 	b.mu.Lock()

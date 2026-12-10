@@ -461,7 +461,8 @@ bypass snag.
 | `http` | Base URL `http://127.0.0.1:18080`. The client always speaks plain HTTP to snag. If the real upstream is HTTPS, set `tls: { upstream: true }` and snag makes the TLS connection. The `Host` header sent upstream is the upstream address from the config. |
 | `grpc` | Target `127.0.0.1:19090` with plaintext (insecure) transport credentials. snag speaks h2c with prior knowledge to the client. Upstream TLS is set with `tls: { upstream: true }`. |
 | `pg` | DSN `postgres://user:password@127.0.0.1:15432/dbname?sslmode=disable`. See below for TLS. |
-| `tcp` | `127.0.0.1:16379` (or whatever `listen` says) wherever the client takes a host and port. |
+| `redis` | `redis://127.0.0.1:16379` (RESP2 or RESP3, plaintext from the client to snag). Upstream TLS is set with `tls: { upstream: true }`. |
+| `tcp` | `127.0.0.1:21211` (or whatever `listen` says) wherever the client takes a host and port. |
 
 A gRPC client in Go (grpc-go):
 

@@ -147,3 +147,15 @@ func TestKeyedStateBudgetEvictsLRU(t *testing.T) {
 		}
 	}
 }
+
+// TestRedisRoutesBounded: client-chosen command names share the one
+// "unknown" route, so they cannot grow keyed state.
+func TestRedisRoutesBounded(t *testing.T) {
+	rs := mustRuleSet(t, "  - {name: r, proxy: cache, scope: route, trigger: {every_nth: 1000000}, actions: [redis_drop]}\n")
+	for i := range 2 * MaxRouteStates {
+		rs.Evaluate(redisFacts(t, fmt.Sprintf("cmd%d", i), "k"))
+	}
+	if r, _ := keyedEntries(rs); r != 1 {
+		t.Fatalf("route entries = %d, want 1", r)
+	}
+}

@@ -31,11 +31,16 @@ proxies:
     upstream: 127.0.0.1:5432
     pg: { client_tls: deny }
 
-  - name: cache                  # plain TCP (Redis, memcached, anything)
-    protocol: tcp
+  - name: cache                  # Redis (RESP2/RESP3), command-aware
+    protocol: redis
     listen: 127.0.0.1:16379
     upstream: 127.0.0.1:6379
     max_conns: 64
+
+  - name: memcached              # plain TCP (memcached, anything)
+    protocol: tcp
+    listen: 127.0.0.1:21211
+    upstream: 127.0.0.1:11211
 
 # Flag clients of orders-api that retry before the Retry-After wait of a
 # 429 or 503 is over ("snag log" shows retry_after=early:1.2s). With
@@ -95,6 +100,24 @@ rules:
     trigger: { percent: 5 }
     actions:
       - pg_error: { preset: serialization_failure }
+
+  # 5% of Redis writes fail as if the primary had just turned into a
+  # read-only replica (failover): are they retried or reported?
+  - name: cache-readonly-writes
+    proxy: cache
+    match: { redis_category: write }
+    trigger: { percent: 5 }
+    actions:
+      - redis_error: { preset: redis_readonly }
+
+  # Every 3rd session lookup misses, as after an eviction: does the
+  # application fall back to its database?
+  - name: cache-cold-sessions
+    proxy: cache
+    match: { redis_command: get, redis_key: "session:*" }
+    trigger: { every_nth: 3 }
+    actions:
+      - redis_miss
 
   # Cache connections are reset after 10s, but only on demand.
   - name: cache-resets

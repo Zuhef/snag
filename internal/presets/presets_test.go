@@ -2,7 +2,9 @@ package presets
 
 import (
 	"encoding/json"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -116,6 +118,78 @@ func TestHTTPPresets(t *testing.T) {
 	}
 }
 
+func TestRedisTableExact(t *testing.T) {
+	// Code and message copied verbatim from Redis 7.0.15; phase and suggested match are snag's.
+	const misconf = "Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. " +
+		"Commands that may modify the data set are disabled, because this instance is configured to report errors " +
+		"during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). " +
+		"Please check the Redis logs for details about the RDB error."
+	want := []RedisPreset{
+		{Name: "redis_readonly", Code: "READONLY", Message: "You can't write against a read only replica.", Phase: "command", Category: "write"},
+		{Name: "redis_loading", Code: "LOADING", Message: "Redis is loading the dataset in memory", Phase: "command"},
+		{Name: "redis_busy", Code: "BUSY", Message: "Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.", Phase: "command"},
+		{Name: "redis_oom", Code: "OOM", Message: "command not allowed when used memory > 'maxmemory'.", Phase: "command", Category: "write"},
+		{Name: "redis_misconf", Code: "MISCONF", Message: misconf, Phase: "command", Category: "write"},
+		{Name: "redis_masterdown", Code: "MASTERDOWN", Message: "Link with MASTER is down and replica-serve-stale-data is set to 'no'.", Phase: "command"},
+		{Name: "redis_noreplicas", Code: "NOREPLICAS", Message: "Not enough good replicas to write.", Phase: "command", Category: "write"},
+		{Name: "redis_noscript", Code: "NOSCRIPT", Message: "No matching script. Please use EVAL.", Phase: "command", Command: "evalsha*"},
+		{Name: "redis_noauth", Code: "NOAUTH", Message: "Authentication required.", Phase: "command"},
+		{Name: "redis_max_clients", Code: "ERR", Message: "max number of clients reached", Phase: "startup"},
+	}
+	got := RedisPresets()
+	if len(got) != len(want) {
+		t.Fatalf("got %d redis presets, want %d", len(got), len(want))
+	}
+	name := regexp.MustCompile(`^redis_[a-z_]+$`)
+	for i, w := range want {
+		g := got[i]
+		if g.Description == "" {
+			t.Errorf("%s: empty description", g.Name)
+		}
+		g.Description = ""
+		if g != w {
+			t.Errorf("redis preset %d = %+v, want %+v", i, g, w)
+		}
+		if !name.MatchString(g.Name) {
+			t.Errorf("%s: name is not redis_<snake_case>", g.Name)
+		}
+		if p, ok := Redis(w.Name); !ok || p != got[i] {
+			t.Errorf("Redis(%q) = %+v, %v", w.Name, p, ok)
+		}
+	}
+	if RedisPhaseCommand != "command" || RedisPhaseStartup != "startup" {
+		t.Fatal("redis phase constants changed")
+	}
+	if _, ok := Redis("readonly"); ok {
+		t.Error("Redis(readonly) found a preset without the family prefix")
+	}
+	got[0].Code = "X"
+	if p, _ := Redis(got[0].Name); p.Code == "X" {
+		t.Error("RedisPresets() leaked internal storage")
+	}
+}
+
+// catalogNames returns each preset name in c with the family it is listed
+// under, by reflection so that a family added to Catalog is covered too.
+func catalogNames(t *testing.T, c Catalog) map[string][]Kind {
+	t.Helper()
+	out := map[string][]Kind{}
+	v := reflect.ValueOf(c)
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Type().Field(i)
+		kind := Kind(strings.Split(f.Tag.Get("json"), ",")[0])
+		list := v.Field(i)
+		if list.Kind() != reflect.Slice || list.Len() == 0 {
+			t.Fatalf("Catalog.%s is not a non-empty slice", f.Name)
+		}
+		for j := 0; j < list.Len(); j++ {
+			n := list.Index(j).FieldByName("Name").String()
+			out[n] = append(out[n], kind)
+		}
+	}
+	return out
+}
+
 func TestNamesUniqueAndLookup(t *testing.T) {
 	seen := map[string]bool{}
 	for _, n := range Names() {
@@ -124,7 +198,25 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 		}
 		seen[n] = true
 	}
-	cases := map[string]Kind{"3g": KindNetwork, "openai-429": KindHTTP, "deadlock_detected": KindPG}
+	all := catalogNames(t, List())
+	if len(all) != len(seen) {
+		t.Errorf("List() has %d distinct names, Names() %d", len(all), len(seen))
+	}
+	for n, kinds := range all {
+		if len(kinds) != 1 {
+			t.Errorf("preset name %q is used by families %v", n, kinds)
+		}
+		if !seen[n] {
+			t.Errorf("Names() lacks %q", n)
+		}
+		if got, ok := Lookup(n); !ok || got != kinds[0] {
+			t.Errorf("Lookup(%q) = %v, %v; want %v", n, got, ok, kinds[0])
+		}
+	}
+	if !sort.StringsAreSorted(Names()) {
+		t.Error("Names() is not sorted")
+	}
+	cases := map[string]Kind{"3g": KindNetwork, "openai-429": KindHTTP, "deadlock_detected": KindPG, "redis_readonly": KindRedis}
 	for n, k := range cases {
 		if got, ok := Lookup(n); !ok || got != k {
 			t.Errorf("Lookup(%q) = %v, %v; want %v", n, got, ok, k)
@@ -134,12 +226,17 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 		t.Error("Lookup(nope) succeeded")
 	}
 	c := List()
-	if len(c.Network) != len(networkProfiles) || len(c.HTTP) != len(httpPresets) || len(c.PG) != len(pgPresets) {
+	if len(c.Network) != len(networkProfiles) || len(c.HTTP) != len(httpPresets) || len(c.PG) != len(pgPresets) ||
+		len(c.Redis) != len(redisPresets) {
 		t.Error("List() is incomplete")
 	}
 	// Returned slices are copies.
 	c.Network[0].RTTMS = -1
 	if p, _ := Network(c.Network[0].Name); p.RTTMS == -1 {
 		t.Error("List() leaked internal storage")
+	}
+	c.Redis[0].Message = "x"
+	if p, _ := Redis(c.Redis[0].Name); p.Message == "x" {
+		t.Error("List() leaked redis storage")
 	}
 }

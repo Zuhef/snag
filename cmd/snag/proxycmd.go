@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -82,8 +83,13 @@ func (o *proxyAddOptions) spec() rules.ProxySpec {
 // newProxyAddCmd builds "snag proxy add".
 func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	o := &proxyAddOptions{}
+	protos := make([]string, len(rules.Protocols))
+	for i, p := range rules.Protocols {
+		protos[i] = string(p)
+	}
+	last := len(protos) - 1
 	cmd := &cobra.Command{
-		Use:   "add --name NAME --protocol tcp|http|grpc|pg --listen ADDR --upstream HOST:PORT",
+		Use:   "add --name NAME --protocol " + strings.Join(protos, "|") + " --listen ADDR --upstream HOST:PORT",
 		Short: "Add a proxy and start its listener",
 		Example: `  snag proxy add --name pg-main --protocol pg --listen :15432 --upstream 127.0.0.1:5432
   snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream`,
@@ -100,7 +106,7 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.StringVar(&o.name, "name", "", "proxy name ([a-z0-9][a-z0-9-]{0,62})")
-	f.StringVar(&o.protocol, "protocol", string(rules.ProtocolTCP), "protocol: tcp, http, grpc or pg")
+	f.StringVar(&o.protocol, "protocol", string(rules.ProtocolTCP), "protocol: "+strings.Join(protos[:last], ", ")+" or "+protos[last])
 	f.StringVar(&o.listen, "listen", "", "listen address; a bare :port means 127.0.0.1:port")
 	f.StringVar(&o.upstream, "upstream", "", "upstream host:port")
 	f.BoolVar(&o.allowRemote, "allow-remote", false, "allow a non-loopback listen address")

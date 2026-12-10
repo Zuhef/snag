@@ -47,6 +47,14 @@ const (
 	KindPGError     ActionKind = "pg_error"
 	KindPGDelay     ActionKind = "pg_delay"
 	KindPGTerminate ActionKind = "pg_terminate"
+
+	// Redis actions (phase command; redis_error also startup).
+	KindRedisError      ActionKind = "redis_error"
+	KindRedisDelay      ActionKind = "redis_delay"
+	KindRedisMiss       ActionKind = "redis_miss"
+	KindRedisWatchAbort ActionKind = "redis_watch_abort"
+	KindRedisDrop       ActionKind = "redis_drop"
+	KindRedisTerminate  ActionKind = "redis_terminate"
 )
 
 // Empty is the parameter type of actions that take no parameters.
@@ -212,6 +220,25 @@ type PGDelayAction struct {
 	JitterMS int `yaml:"jitter_ms,omitempty" json:"jitter_ms,omitempty"`
 }
 
+// RedisErrorAction answers a Redis command (or, with phase startup, a new
+// connection) with the error "-<Code> <Message>". Preset fills Code,
+// Message and Phase from internal/presets; explicitly set fields win.
+// Compile fills defaults, so fired actions always carry Code, Message and
+// Phase: code ERR, phase command and a generic message.
+type RedisErrorAction struct {
+	Code    string `yaml:"code,omitempty" json:"code,omitempty"`
+	Message string `yaml:"message,omitempty" json:"message,omitempty"`
+	Phase   Phase  `yaml:"phase,omitempty" json:"phase,omitempty"`
+	Preset  string `yaml:"preset,omitempty" json:"preset,omitempty"`
+}
+
+// RedisDelayAction holds a Redis command for MS (+/- JitterMS) before
+// forwarding it.
+type RedisDelayAction struct {
+	MS       int `yaml:"ms" json:"ms"`
+	JitterMS int `yaml:"jitter_ms,omitempty" json:"jitter_ms,omitempty"`
+}
+
 // Action is a single-key union: exactly one field is non-nil. It encodes as
 // {"<kind>": {params}}; a bare string "<kind>" decodes as that kind with
 // zero parameters.
@@ -244,6 +271,13 @@ type Action struct {
 	PGError     *PGErrorAction `yaml:"pg_error,omitempty" json:"pg_error,omitempty"`
 	PGDelay     *PGDelayAction `yaml:"pg_delay,omitempty" json:"pg_delay,omitempty"`
 	PGTerminate *Empty         `yaml:"pg_terminate,omitempty" json:"pg_terminate,omitempty"`
+
+	RedisError      *RedisErrorAction `yaml:"redis_error,omitempty" json:"redis_error,omitempty"`
+	RedisDelay      *RedisDelayAction `yaml:"redis_delay,omitempty" json:"redis_delay,omitempty"`
+	RedisMiss       *Empty            `yaml:"redis_miss,omitempty" json:"redis_miss,omitempty"`
+	RedisWatchAbort *Empty            `yaml:"redis_watch_abort,omitempty" json:"redis_watch_abort,omitempty"`
+	RedisDrop       *Empty            `yaml:"redis_drop,omitempty" json:"redis_drop,omitempty"`
+	RedisTerminate  *Empty            `yaml:"redis_terminate,omitempty" json:"redis_terminate,omitempty"`
 }
 
 // actionField maps an action kind to its field index in Action.
@@ -316,18 +350,23 @@ func (a Action) Params() any {
 	return nil
 }
 
-// Phase returns the phase the action runs in. pg_error runs in its Phase
-// (startup or statement; preset and default resolved), all others have a
-// fixed phase. Unknown or empty actions return "".
+// Phase returns the phase the action runs in. pg_error and redis_error run
+// in their Phase (startup, or statement and command; preset and default
+// resolved), all others have a fixed phase. Unknown or empty actions and
+// an invalid Phase return "".
 func (a Action) Phase() Phase {
 	if a.PGError != nil {
 		return pgErrorPhase(a.PGError)
 	}
+	if a.RedisError != nil {
+		return redisErrorPhase(a.RedisError)
+	}
 	return a.Kind().Phase()
 }
 
-// Phase returns the fixed phase of an action kind. For pg_error, which can
-// run in startup or statement, it returns PhaseStatement (the default).
+// Phase returns the fixed phase of an action kind. For pg_error and
+// redis_error, which can also run in startup, it returns their default
+// (PhaseStatement and PhaseCommand).
 func (k ActionKind) Phase() Phase {
 	switch k {
 	case KindLatency, KindBandwidth, KindSlicer, KindStall, KindResetPeer, KindSlowClose,
@@ -338,6 +377,8 @@ func (k ActionKind) Phase() Phase {
 		return PhaseRequest
 	case KindPGError, KindPGDelay, KindPGTerminate:
 		return PhaseStatement
+	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
+		return PhaseCommand
 	}
 	return ""
 }
@@ -376,19 +417,19 @@ func (k ActionKind) protoSet(a *Action) protoSet {
 		return setOf(ProtocolGRPC)
 	case KindPGError, KindPGDelay, KindPGTerminate:
 		return setOf(ProtocolPG)
+	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
+		return setOf(ProtocolRedis)
 	}
 	return 0
 }
 
-// protoSet is a bit set of protocols.
+// protoSet is a bit set of protocols: bit i is Protocols[i].
 type protoSet uint8
 
-const allProtocols protoSet = 1<<len(protocolBits) - 1
-
-var protocolBits = [...]Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG}
+var allProtocols = protoSet(1)<<len(Protocols) - 1
 
 func protoBit(p Protocol) protoSet {
-	for i, q := range protocolBits {
+	for i, q := range Protocols {
 		if q == p {
 			return 1 << i
 		}
@@ -408,7 +449,7 @@ func (s protoSet) has(p Protocol) bool { return s&protoBit(p) != 0 }
 
 func (s protoSet) list() []Protocol {
 	var out []Protocol
-	for i, p := range protocolBits {
+	for i, p := range Protocols {
 		if s&(1<<i) != 0 {
 			out = append(out, p)
 		}

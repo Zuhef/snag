@@ -34,7 +34,8 @@ const MaxDetailBytes = 512
 // Event is one decision or lifecycle record. The Bus always assigns Seq
 // (strictly increasing) and assigns Time when it is zero. It bounds and
 // cleans Detail (MaxDetailBytes), Path (MaxPathBytes), Method and SQLState
-// (MaxFieldBytes) and clamps DurMS to [0, MaxDurMS].
+// (MaxFieldBytes) and the Redis fields (MaxRedisKeyBytes,
+// MaxRedisFieldBytes, MaxRedisKeys), and clamps DurMS to [0, MaxDurMS].
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	Time     time.Time `json:"time"`
@@ -73,6 +74,10 @@ type Event struct {
 	// an earlier response that told the client to wait, or its own
 	// response armed a deadline, or both. Publish treats it as immutable.
 	RetryAfter *RetryAfterInfo `json:"retry_after,omitempty"`
+	// Redis is set on the terminal event of a Redis command and on a
+	// Redis startup fault. Publish copies it and caps its fields (see
+	// MaxRedisKeyBytes).
+	Redis *RedisInfo `json:"redis,omitempty"`
 }
 
 // RetryAfterInfo is what the Retry-After checker recorded for a request.
@@ -95,6 +100,26 @@ type RetryAfterInfo struct {
 	// Refaulted: the early retry was answered again with the status that
 	// armed the deadline, without contacting the upstream.
 	Refaulted bool `json:"refaulted,omitempty"`
+}
+
+// RedisInfo describes a Redis command's terminal event. It never holds an
+// argument other than the first examined key, and that only with
+// log.redis_keys.
+type RedisInfo struct {
+	// Keys is the number of keys examined, at most MaxRedisKeys.
+	Keys int `json:"keys,omitempty"`
+	// Key is the first examined key, escaped with EscapeKey; only with
+	// log.redis_keys.
+	Key string `json:"key,omitempty"`
+	// Error is the code of the injected error, e.g. "READONLY".
+	Error string `json:"error,omitempty"`
+	// Reply says what became of the server's reply when the client did
+	// not get it as sent: "miss", "watch_abort", "dropped" or "lost".
+	Reply string `json:"reply,omitempty"`
+	// Passthrough is why the connection is relayed uninspected from this
+	// command on: "subscribe", "monitor", "client_reply", "replication",
+	// "inline", "framing" or "unsolicited".
+	Passthrough string `json:"passthrough,omitempty"`
 }
 
 // FormatEarlyMS formats how early a retry came (RetryAfterInfo.EarlyMS)

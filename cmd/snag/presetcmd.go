@@ -88,6 +88,9 @@ func newPresetApplyCmd(cf *clientFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if m, ok := rules.PresetMatch(args[0]); ok {
+				r.Match = m
+			}
 			r.Enabled = !disabled
 			r.TTL = d
 			got, err := c.AddRule(ctx, r)

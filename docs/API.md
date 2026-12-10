@@ -550,7 +550,7 @@ that cannot be read is left out rather than reported as 0.
 
 ```
 $ curl -s -H "Authorization: Bearer $TOKEN" $API/metrics | grep snag_requests_total
-# HELP snag_requests_total Terminal requests (HTTP/gRPC requests and Postgres statements), passed or faulted.
+# HELP snag_requests_total Terminal requests (HTTP/gRPC requests, Postgres statements and Redis commands), passed or faulted.
 # TYPE snag_requests_total counter
 snag_requests_total{proxy="web"} 5
 ```

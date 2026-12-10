@@ -13,14 +13,16 @@ type Protocol string
 
 // Supported protocols.
 const (
-	ProtocolTCP  Protocol = "tcp"
-	ProtocolHTTP Protocol = "http"
-	ProtocolGRPC Protocol = "grpc"
-	ProtocolPG   Protocol = "pg"
+	ProtocolTCP   Protocol = "tcp"
+	ProtocolHTTP  Protocol = "http"
+	ProtocolGRPC  Protocol = "grpc"
+	ProtocolPG    Protocol = "pg"
+	ProtocolRedis Protocol = "redis"
 )
 
-// Protocols lists every supported protocol.
-var Protocols = []Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG}
+// Protocols lists every supported protocol. A protocol's index is its bit
+// in protocol sets, so new protocols are appended (at most 8).
+var Protocols = []Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis}
 
 // Phase is the point in a connection's life at which rules are evaluated.
 type Phase string
@@ -33,8 +35,12 @@ const (
 	PhaseRequest Phase = "request"
 	// PhaseStatement is evaluated once per Postgres statement (simple Query or Parse).
 	PhaseStatement Phase = "statement"
-	// PhaseStartup is evaluated once per Postgres startup, before AuthenticationOk.
+	// PhaseStartup is evaluated once per Postgres startup, before
+	// AuthenticationOk, and once per accepted Redis connection, before
+	// anything is read or dialed.
 	PhaseStartup Phase = "startup"
+	// PhaseCommand is evaluated once per inspected Redis command.
+	PhaseCommand Phase = "command"
 )
 
 // Scope selects which counter a counting trigger (every_nth, first_n,
@@ -46,8 +52,8 @@ const (
 	// ScopeRule shares one counter across all traffic the rule sees.
 	ScopeRule Scope = "rule"
 	// ScopeRoute keeps one counter per route: "METHOD /path" for HTTP, the
-	// full method "/pkg.Service/Method" for gRPC and the statement
-	// fingerprint for Postgres.
+	// full method "/pkg.Service/Method" for gRPC, the statement
+	// fingerprint for Postgres and the command name for Redis.
 	ScopeRoute Scope = "route"
 	// ScopeConnection keeps one counter per client connection.
 	ScopeConnection Scope = "connection"
@@ -230,6 +236,9 @@ type LogConfig struct {
 	MaxBodyBytes  int    `yaml:"max_body_bytes,omitempty" json:"max_body_bytes,omitempty"`
 	PGStatements  bool   `yaml:"pg_statements,omitempty" json:"pg_statements,omitempty"`
 	File          string `yaml:"file,omitempty" json:"file,omitempty"`
+	// RedisKeys records the first examined key of each Redis command in
+	// events (escaped, at most 200 bytes). Off by default.
+	RedisKeys bool `yaml:"redis_keys,omitempty" json:"redis_keys,omitempty"`
 }
 
 // ProxySpec declares one listener and its upstream.
@@ -307,6 +316,16 @@ type Match struct {
 	// that do not set their own. Facts carry no direction, so it never
 	// filters evaluation.
 	Direction Direction `yaml:"direction,omitempty" json:"direction,omitempty"`
+	// RedisCommand is a case-insensitive glob on the Redis command name:
+	// lower-case, with "|" between a container and its subcommand ("get",
+	// "config|set"), as Redis names commands. Commands snag's table does
+	// not know are matched by their own lower-cased name.
+	RedisCommand string `yaml:"redis_command,omitempty" json:"redis_command,omitempty"`
+	// RedisKey is a case-sensitive glob; it matches if any examined key of
+	// the command matches.
+	RedisKey string `yaml:"redis_key,omitempty" json:"redis_key,omitempty"`
+	// RedisCategory is one Redis ACL category without "@" ("write").
+	RedisCategory string `yaml:"redis_category,omitempty" json:"redis_category,omitempty"`
 }
 
 // Window is a time-based duty cycle measured from rule creation.

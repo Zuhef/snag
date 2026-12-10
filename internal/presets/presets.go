@@ -1,5 +1,6 @@
 // Package presets holds the static preset data used by snag: network
-// profiles, HTTP fault presets and Postgres SQLSTATE presets.
+// profiles, HTTP fault presets, Postgres SQLSTATE presets and Redis error
+// presets.
 //
 // The package is data only. It does not import internal/rules (which
 // imports this package); HTTP presets therefore carry their rule
@@ -19,6 +20,7 @@ const (
 	KindNetwork Kind = "network"
 	KindHTTP    Kind = "http"
 	KindPG      Kind = "pg"
+	KindRedis   Kind = "redis"
 )
 
 // NetworkProfile is a named link profile. RTT is a full round-trip time;
@@ -195,6 +197,52 @@ var pgPresets = []PGPreset{
 		Message: "terminating connection due to connection failure", Description: "Generic connection loss"},
 }
 
+// Redis preset phases: command errors answer one command, startup errors
+// are written when a connection is accepted and close it.
+const (
+	RedisPhaseCommand = "command"
+	RedisPhaseStartup = "startup"
+)
+
+// RedisPreset is a named Redis error preset (docs/CONFIG.md). Code and
+// Message are the error prefix and text a Redis 7.0 server sends. Category
+// and Command are the suggested match.redis_category and
+// match.redis_command ("" for none).
+type RedisPreset struct {
+	Name        string `json:"name"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	Phase       string `json:"phase"`
+	Category    string `json:"category,omitempty"`
+	Command     string `json:"command,omitempty"`
+	Description string `json:"description"`
+}
+
+var redisPresets = []RedisPreset{
+	{Name: "redis_readonly", Code: "READONLY", Message: "You can't write against a read only replica.",
+		Phase: RedisPhaseCommand, Category: "write", Description: "Writes hitting a replica after failover"},
+	{Name: "redis_loading", Code: "LOADING", Message: "Redis is loading the dataset in memory",
+		Phase: RedisPhaseCommand, Description: "Server restarting and loading its data"},
+	{Name: "redis_busy", Code: "BUSY", Message: "Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+		Phase: RedisPhaseCommand, Description: "A long-running script blocks the server"},
+	{Name: "redis_oom", Code: "OOM", Message: "command not allowed when used memory > 'maxmemory'.",
+		Phase: RedisPhaseCommand, Category: "write", Description: "maxmemory reached without eviction"},
+	{Name: "redis_misconf", Code: "MISCONF", Message: "Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. " +
+		"Commands that may modify the data set are disabled, because this instance is configured to report errors during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). " +
+		"Please check the Redis logs for details about the RDB error.",
+		Phase: RedisPhaseCommand, Category: "write", Description: "Snapshots failing, writes refused"},
+	{Name: "redis_masterdown", Code: "MASTERDOWN", Message: "Link with MASTER is down and replica-serve-stale-data is set to 'no'.",
+		Phase: RedisPhaseCommand, Description: "Replica lost its primary"},
+	{Name: "redis_noreplicas", Code: "NOREPLICAS", Message: "Not enough good replicas to write.",
+		Phase: RedisPhaseCommand, Category: "write", Description: "min-replicas-to-write not met"},
+	{Name: "redis_noscript", Code: "NOSCRIPT", Message: "No matching script. Please use EVAL.",
+		Phase: RedisPhaseCommand, Command: "evalsha*", Description: "Script cache flushed or server restarted"},
+	{Name: "redis_noauth", Code: "NOAUTH", Message: "Authentication required.",
+		Phase: RedisPhaseCommand, Description: "Password set or rotated on the server"},
+	{Name: "redis_max_clients", Code: "ERR", Message: "max number of clients reached",
+		Phase: RedisPhaseStartup, Description: "maxclients reached; connection refused"},
+}
+
 // Network returns the network profile with the given name.
 func Network(name string) (NetworkProfile, bool) {
 	for _, p := range networkProfiles {
@@ -240,16 +288,32 @@ func PGPresets() []PGPreset {
 	return append([]PGPreset(nil), pgPresets...)
 }
 
+// Redis returns the Redis preset with the given name.
+func Redis(name string) (RedisPreset, bool) {
+	for _, p := range redisPresets {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return RedisPreset{}, false
+}
+
+// RedisPresets returns all Redis presets in table order.
+func RedisPresets() []RedisPreset {
+	return append([]RedisPreset(nil), redisPresets...)
+}
+
 // Catalog is the full preset listing served by the control API.
 type Catalog struct {
 	Network []NetworkProfile `json:"network"`
 	HTTP    []HTTPPreset     `json:"http"`
 	PG      []PGPreset       `json:"pg"`
+	Redis   []RedisPreset    `json:"redis"`
 }
 
 // List returns every preset, grouped by family.
 func List() Catalog {
-	return Catalog{Network: NetworkProfiles(), HTTP: HTTPPresets(), PG: PGPresets()}
+	return Catalog{Network: NetworkProfiles(), HTTP: HTTPPresets(), PG: PGPresets(), Redis: RedisPresets()}
 }
 
 // Lookup reports which family a preset name belongs to. Names are unique
@@ -264,12 +328,15 @@ func Lookup(name string) (Kind, bool) {
 	if _, ok := PG(name); ok {
 		return KindPG, true
 	}
+	if _, ok := Redis(name); ok {
+		return KindRedis, true
+	}
 	return "", false
 }
 
 // Names returns every preset name, sorted.
 func Names() []string {
-	out := make([]string, 0, len(networkProfiles)+len(httpPresets)+len(pgPresets))
+	out := make([]string, 0, len(networkProfiles)+len(httpPresets)+len(pgPresets)+len(redisPresets))
 	for _, p := range networkProfiles {
 		out = append(out, p.Name)
 	}
@@ -277,6 +344,9 @@ func Names() []string {
 		out = append(out, p.Name)
 	}
 	for _, p := range pgPresets {
+		out = append(out, p.Name)
+	}
+	for _, p := range redisPresets {
 		out = append(out, p.Name)
 	}
 	sort.Strings(out)

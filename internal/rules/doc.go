@@ -19,22 +19,29 @@
 // # Phases
 //
 // Every action runs in one phase: conn (L4, any protocol), request (HTTP and
-// gRPC), statement or startup (Postgres). All actions of a rule must share
-// one phase, which is the rule's phase; match fields and triggers that need
-// another phase are validation errors. Postgres presets of kind "session"
-// (FATAL mid-session) run in the statement phase. Match.Direction only sets
-// the default direction of directional conn-phase actions.
+// gRPC), statement (Postgres), command (Redis) or startup (Postgres and
+// Redis). All actions of a rule must share one phase, which is the rule's
+// phase; match fields and triggers that need another phase are validation
+// errors. Postgres presets of kind "session" (FATAL mid-session) run in the
+// statement phase. Match.Direction only sets the default direction of
+// directional conn-phase actions.
+//
+// Redis commands that set up the connection or open a transaction (auth,
+// hello, select, reset, quit, multi, client|setname, client|setinfo) are
+// protected: only a rule whose match.redis_command is that literal name
+// matches them, never a glob, a category or a rule without either.
 //
 // # Evaluation
 //
 // Compile produces an immutable *RuleSet. Adapters call Evaluate once per
 // connection (PhaseConn), request (PhaseRequest), statement
-// (PhaseStatement) or startup (PhaseStartup) and apply the returned actions
-// in order. Counter state, per-rule PRNGs (seeded with
-// fnv64a(bigEndian(seed) || name)) and rate-limit buckets carry over to a
-// RuleSet compiled with the previous one as prev, for rules whose name,
-// trigger, scope and seed did not change. Adapters call ForgetConn when a
-// connection closes and strip TriggerHeaders from forwarded requests.
+// (PhaseStatement), Redis command (PhaseCommand) or startup (PhaseStartup)
+// and apply the returned actions in order. Counter state, per-rule PRNGs
+// (seeded with fnv64a(bigEndian(seed) || name)) and rate-limit buckets
+// carry over to a RuleSet compiled with the previous one as prev, for
+// rules whose name, trigger, scope and seed did not change. Adapters call
+// ForgetConn when a connection closes and strip TriggerHeaders from
+// forwarded requests.
 //
 // Panic mode is a flag on the RuleSet: WithPanic returns a copy with the
 // flag set, and Evaluate returns nil while it is on.
@@ -53,8 +60,9 @@
 // config may use at most MaxGlobWords NFA words together, NFA globs see
 // values of at most MaxGlobMatchBytes (a longer value does not match), a
 // rule has at most MaxMatchHeaders match.headers, and within one Evaluate
-// each pair is matched, and each header looked up, once. The scope: route
-// key is computed at most once per Evaluate.
+// each pair is matched, and each header looked up, once; a redis_key glob
+// is matched against a command's examined keys once for all of them. The
+// scope: route key is computed at most once per Evaluate.
 //
 // Route and connection state (scope: route and scope: connection counters
 // and buckets) is bounded per rule (MaxRouteStates, MaxConnStates) and per

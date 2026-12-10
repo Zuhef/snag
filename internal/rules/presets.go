@@ -20,6 +20,7 @@ type PresetCatalog struct {
 	Network []presets.NetworkProfile `json:"network"`
 	HTTP    []HTTPPresetInfo         `json:"http"`
 	PG      []presets.PGPreset       `json:"pg"`
+	Redis   []presets.RedisPreset    `json:"redis"`
 }
 
 // ListPresets returns all presets with HTTP presets decoded into typed
@@ -30,6 +31,7 @@ func ListPresets() PresetCatalog {
 		Network: presets.NetworkProfiles(),
 		HTTP:    []HTTPPresetInfo{},
 		PG:      presets.PGPresets(),
+		Redis:   presets.RedisPresets(),
 	}
 	for _, p := range presets.HTTPPresets() {
 		t, acts, err := PresetActions(p.Name)
@@ -43,8 +45,9 @@ func ListPresets() PresetCatalog {
 
 // PresetActions returns the trigger and actions a preset applies:
 // a network preset is a profile action, a pg preset a pg_error with that
-// preset, an HTTP preset its decoded fragment. The trigger is empty
-// (always) unless the preset defines one.
+// preset, a Redis preset a redis_error with that preset, an HTTP preset its
+// decoded fragment. The trigger is empty (always) unless the preset defines
+// one.
 func PresetActions(name string) (Trigger, []Action, error) {
 	kind, ok := presets.Lookup(name)
 	if !ok {
@@ -55,6 +58,8 @@ func PresetActions(name string) (Trigger, []Action, error) {
 		return Trigger{}, []Action{{Profile: &ProfileAction{Name: name}}}, nil
 	case presets.KindPG:
 		return Trigger{}, []Action{{PGError: &PGErrorAction{Preset: name}}}, nil
+	case presets.KindRedis:
+		return Trigger{}, []Action{{RedisError: &RedisErrorAction{Preset: name}}}, nil
 	}
 	p, _ := presets.HTTP(name)
 	var t Trigger
@@ -68,6 +73,18 @@ func PresetActions(name string) (Trigger, []Action, error) {
 		return Trigger{}, nil, fmt.Errorf("preset %q actions: %w", name, err)
 	}
 	return t, acts, nil
+}
+
+// PresetMatch returns the match a preset suggests and whether it suggests
+// one. Only Redis presets do (a category or a command glob). PresetRule
+// leaves it out; a caller building a rule from a preset copies it into
+// Rule.Match.
+func PresetMatch(name string) (Match, bool) {
+	p, ok := presets.Redis(name)
+	if !ok || (p.Category == "" && p.Command == "") {
+		return Match{}, false
+	}
+	return Match{RedisCategory: p.Category, RedisCommand: p.Command}, true
 }
 
 // PresetRule builds an enabled rule named ruleName on proxy that applies the

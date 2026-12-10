@@ -1,25 +1,30 @@
 package rules
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
-// Limits on glob matching (match.path, host, headers, grpc_service and
-// grpc_method). One NFA glob costs time in proportion to the input length
-// times its NFA words (one per 64 pattern characters), and a request's
-// path and header values can reach the adapters' 1 MiB header limit.
+// Limits on glob matching (match.path, host, headers, grpc_service,
+// grpc_method, redis_command and redis_key). One NFA glob costs time in
+// proportion to the input length times its NFA words (one per 64 pattern
+// characters), and a request's path and header values can reach the
+// adapters' 1 MiB header limit; redis_key is matched against every
+// examined key of a command.
 // Bounding the NFA words of a config's distinct globs, and the input
 // they see, bounds the CPU one Evaluate can cost (an Evaluate in progress
 // cannot be interrupted by panic mode or a rule change). Literal, prefix,
 // suffix and match-all globs do not use the NFA, cost at most their
-// literal text and are not limited. Identical globs on the same field (for
+// literal text and are not limited; host and redis_command globs fold
+// case, so they always use it. Identical globs on the same field (for
 // example a YAML alias reused by many rules, or header names differing
 // only in case) count and match once.
 const (
 	// MaxGlobWords caps the total NFA words of the distinct (field, glob)
 	// pairs of one config. A field is path, host, grpc_service,
-	// grpc_method or one header name (case-insensitive).
+	// grpc_method, redis_command, redis_key or one header name
+	// (case-insensitive).
 	MaxGlobWords = 4096
 	// MaxGlobMatchBytes is the longest value an NFA glob is matched
 	// against: a longer value does not match it.
@@ -109,6 +114,29 @@ func (m *globMemo) match(ref globRef, s string) bool {
 	return ok
 }
 
+// matchAny reports whether any of keys matches ref, applying
+// MaxGlobMatchBytes to NFA globs. The memo holds the answer for the
+// whole list, never one key's.
+func (m *globMemo) matchAny(ref globRef, keys []string) bool {
+	memo := ref.idx < m.nG
+	if memo {
+		if m.res == nil {
+			m.res = make([]uint8, m.nG)
+		}
+		if r := m.res[ref.idx]; r != 0 {
+			return r == 1
+		}
+	}
+	ok := slices.ContainsFunc(keys, func(k string) bool { return globMatch(ref.g, k) })
+	if memo {
+		m.res[ref.idx] = 2
+		if ok {
+			m.res[ref.idx] = 1
+		}
+	}
+	return ok
+}
+
 func globMatch(g *Glob, s string) bool {
 	if g.kind == globNFA && len(s) > MaxGlobMatchBytes {
 		return false
@@ -164,14 +192,16 @@ func validateGlobs(rules []Rule, errs *ValidationErrors) {
 				return true
 			}
 			errs.addf(fpath,
-				"globs too costly: this glob needs %d NFA words (one per 64 characters), and the distinct globs of a config may use at most %d together, counted once per field (%d used by earlier globs); literal, prefix (abc*), suffix (*abc) and match-all (*) globs other than host cost nothing",
+				"globs too costly: this glob needs %d NFA words (one per 64 characters), and the distinct globs of a config may use at most %d together, counted once per field (%d used by earlier globs); literal, prefix (abc*), suffix (*abc) and match-all (*) globs other than host and redis_command cost nothing",
 				n, MaxGlobWords, used)
 			return false
 		}
 		if !check("p", path+".path", m.Path, false) ||
 			!check("h", path+".host", m.Host, true) ||
 			!check("s", path+".grpc_service", m.GRPCService, false) ||
-			!check("m", path+".grpc_method", m.GRPCMethod, false) {
+			!check("m", path+".grpc_method", m.GRPCMethod, false) ||
+			!check("rc", path+".redis_command", m.RedisCommand, true) ||
+			!check("rk", path+".redis_key", m.RedisKey, false) {
 			return
 		}
 		for _, name := range sortedKeys(m.Headers) {

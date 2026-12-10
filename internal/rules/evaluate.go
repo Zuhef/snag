@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// Facts describe one evaluation point (a connection, request or
-// statement). Header is a read-only, case-insensitive accessor (nil when
-// not applicable). A zero Now means time.Now().
+// Facts describe one evaluation point (a connection, request, statement
+// or Redis command). Header is a read-only, case-insensitive accessor (nil
+// when not applicable). A zero Now means time.Now().
 type Facts struct {
 	Proxy                   string
 	Protocol                Protocol
@@ -19,7 +19,24 @@ type Facts struct {
 	Header                  func(name string) (string, bool)
 	GRPCService, GRPCMethod string
 	Statement               string
-	Now                     time.Time
+	// RedisCommand is the command's table name ("get", "config|set"), the
+	// lower-cased name of a command the table does not know, or "" for an
+	// invalid name, which no redis_command glob matches.
+	RedisCommand string
+	// RedisKnown reports that the command table knows the command.
+	RedisKnown bool
+	// RedisProtected is the protected name of a command that sets up the
+	// connection or opens a transaction ("auth", "multi",
+	// "client|setinfo"), or "". Only a rule whose redis_command is that
+	// literal name matches such a command.
+	RedisProtected string
+	// RedisKeys are the examined keys (at most 64); read-only, valid only
+	// during Evaluate.
+	RedisKeys []string
+	// RedisCategories is the command's resp category bit set; 0 when the
+	// command is unknown or protected.
+	RedisCategories uint32
+	Now             time.Time
 }
 
 // Fired is a rule that fired for a Facts value. Rule is the compiled rule
@@ -151,6 +168,19 @@ func (cr *compiledRule) matches(f *Facts, ec *evalCtx) bool {
 	if cr.stmt != nil && !ec.stmt.match(cr, f.Statement) {
 		return false
 	}
+	if f.RedisProtected != "" {
+		if cr.redisLit != f.RedisProtected {
+			return false
+		}
+	} else if cr.redisCmd.g != nil && (f.RedisCommand == "" || !gm.match(cr.redisCmd, f.RedisCommand)) {
+		return false
+	}
+	if cr.redisCat != 0 && f.RedisCategories&cr.redisCat == 0 {
+		return false
+	}
+	if cr.redisKey.g != nil && !gm.matchAny(cr.redisKey, f.RedisKeys) {
+		return false
+	}
 	return true
 }
 
@@ -164,6 +194,13 @@ func routeKey(f *Facts) string {
 		return joinMax(maxRouteKeyLen, "/", f.GRPCService, "/", f.GRPCMethod)
 	case ProtocolPG:
 		return StatementFingerprint(f.Statement)
+	case ProtocolRedis:
+		// Unknown and invalid names share one route, so client words
+		// never enter keyed state.
+		if !f.RedisKnown {
+			return "unknown"
+		}
+		return joinMax(maxRouteKeyLen, f.RedisCommand)
 	}
 	return ""
 }

@@ -96,6 +96,13 @@ func (a Action) DeepCopy() Action {
 		PGError:      clonePtr(a.PGError),
 		PGDelay:      clonePtr(a.PGDelay),
 		PGTerminate:  clonePtr(a.PGTerminate),
+
+		RedisError:      clonePtr(a.RedisError),
+		RedisDelay:      clonePtr(a.RedisDelay),
+		RedisMiss:       clonePtr(a.RedisMiss),
+		RedisWatchAbort: clonePtr(a.RedisWatchAbort),
+		RedisDrop:       clonePtr(a.RedisDrop),
+		RedisTerminate:  clonePtr(a.RedisTerminate),
 	}
 	if a.Abort != nil {
 		ab := *a.Abort

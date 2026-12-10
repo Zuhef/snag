@@ -16,6 +16,7 @@ proxies:
   - {name: db, protocol: pg, listen: "127.0.0.1:15432", upstream: "127.0.0.1:5432"}
   - {name: dbtls, protocol: pg, listen: "127.0.0.1:15433", upstream: "127.0.0.1:5433", pg: {client_tls: passthrough}}
   - {name: raw, protocol: tcp, listen: "localhost:16379", upstream: "127.0.0.1:6379"}
+  - {name: cache, protocol: redis, listen: "127.0.0.1:16380", upstream: "127.0.0.1:6380"}
 `
 
 func withRules(rules string) string { return base + "rules:\n" + rules }
@@ -138,7 +139,7 @@ func TestValidateBad(t *testing.T) {
 		{"unknown top field", "verison: 1", "verison", "unknown field"},
 		{"bad proxy name", "proxies: [{name: Web, protocol: tcp, listen: '127.0.0.1:1', upstream: 'a:1'}]", "proxies[0].name", "must match"},
 		{"long proxy name", "proxies: [{name: " + strings.Repeat("a", 64) + ", protocol: tcp, listen: '127.0.0.1:1', upstream: 'a:1'}]", "proxies[0].name", "must match"},
-		{"dup proxy", base + "  - {name: web, protocol: tcp, listen: '127.0.0.1:2', upstream: 'a:1'}\n", "proxies[5].name", "duplicate"},
+		{"dup proxy", base + "  - {name: web, protocol: tcp, listen: '127.0.0.1:2', upstream: 'a:1'}\n", "proxies[6].name", "duplicate"},
 		{"bad protocol", "proxies: [{name: a, protocol: udp, listen: '127.0.0.1:1', upstream: 'a:1'}]", "proxies[0].protocol", "must be one of"},
 		{"remote listen", "proxies: [{name: a, protocol: tcp, listen: '0.0.0.0:1', upstream: 'a:1'}]", "proxies[0].listen", "allow_remote"},
 		{"hostname listen", "proxies: [{name: a, protocol: tcp, listen: 'example.com:1', upstream: 'a:1'}]", "proxies[0].listen", "allow_remote"},

@@ -1407,7 +1407,9 @@ func buildPresets(cat *client.PresetCatalog) []presetItem {
 
 // actionProtocols intersects the protocols every action supports.
 func actionProtocols(acts []client.Action) []client.Protocol {
-	all := []client.Protocol{client.ProtocolTCP, client.ProtocolHTTP, client.ProtocolGRPC, client.ProtocolPG}
+	// Connection-phase actions apply to every protocol, so their list is
+	// the full one.
+	all := client.ActionKind("latency").Protocols()
 	out := all
 	for _, a := range acts {
 		ps := a.Kind().Protocols()

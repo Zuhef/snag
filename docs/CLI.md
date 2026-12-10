@@ -327,7 +327,7 @@ snag-live.yaml: ok (2 proxies, 3 rules)
 
 ```
 $ snag validate -c examples/snag.yaml
-examples/snag.yaml: ok (4 proxies, 7 rules)
+examples/snag.yaml: ok (5 proxies, 9 rules)
 ```
 
 ## snag proxy

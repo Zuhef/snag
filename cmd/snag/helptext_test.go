@@ -59,3 +59,16 @@ func TestValidateHelpExpect(t *testing.T) {
 		}
 	}
 }
+
+// snag proxy add --help lists every protocol a proxy can speak.
+func TestProxyAddHelpProtocols(t *testing.T) {
+	out := mustCLI(t, "proxy", "add", "--help")
+	if !strings.Contains(out, "--protocol tcp|http|grpc|pg|redis --listen") || !strings.Contains(out, "protocol: tcp, http, grpc, pg or redis") {
+		t.Fatalf("proxy add --help:\n%s", out)
+	}
+	for _, p := range rules.Protocols {
+		if !strings.Contains(out, string(p)) {
+			t.Errorf("proxy add --help does not mention %s", p)
+		}
+	}
+}

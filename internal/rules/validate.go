@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zuhef/snag/internal/presets"
+	"github.com/zuhef/snag/internal/resp"
 )
 
 // Validation limits.
@@ -21,6 +23,7 @@ const (
 	maxMS             = 3_600_000 // one hour
 	maxBodyLen        = 1 << 20
 	maxMessageLen     = 4096
+	maxRedisMessage   = 512
 	maxHeaderValueLen = 8192
 	maxRetryAfterS    = 86_400
 	maxWindow         = 24 * time.Hour
@@ -94,8 +97,9 @@ func fieldErr(field, msg string) error {
 }
 
 var (
-	nameRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	sqlstateRe = regexp.MustCompile(`^[0-9A-Z]{5}$`)
+	nameRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	sqlstateRe  = regexp.MustCompile(`^[0-9A-Z]{5}$`)
+	redisCodeRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
 )
 
 // ValidName reports whether s is a valid proxy or rule name:
@@ -204,7 +208,7 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 		errs.add(path+".name", "must match [a-z0-9][a-z0-9-]{0,62}")
 	}
 	if protoBit(p.Protocol) == 0 {
-		errs.addf(path+".protocol", "must be one of tcp, http, grpc, pg (got %q)", p.Protocol)
+		errs.addf(path+".protocol", "must be one of %s (got %q)", protocolNames(), p.Protocol)
 	}
 	if host, _, msg := checkHostPort(p.Listen, true); msg != "" {
 		errs.add(path+".listen", msg)
@@ -325,10 +329,11 @@ func validateRule(path string, r *Rule, proxies map[string]*ProxySpec, errs *Val
 				errs.addf(n.path, "needs phase %s, but the rule's actions run in phase %s", n.phase, rulePhase)
 			}
 		}
-		if (r.Scope == ScopeRoute) && rulePhase != PhaseRequest && rulePhase != PhaseStatement {
-			errs.addf(path+".scope", "route scope needs request or statement phase actions (rule runs in phase %s)", rulePhase)
+		if (r.Scope == ScopeRoute) && rulePhase != PhaseRequest && rulePhase != PhaseStatement && rulePhase != PhaseCommand {
+			errs.addf(path+".scope", "route scope needs request, statement or command phase actions (rule runs in phase %s)", rulePhase)
 		}
 	}
+	validateRedisCommandActions(path, r, errs)
 
 	if target != nil && protoBit(target.Protocol) != 0 {
 		for _, n := range needs {
@@ -397,6 +402,33 @@ func validateMatch(path string, m *Match, errs *ValidationErrors) []phaseNeed {
 			errs.addf(path+".statement", "longer than %d bytes", MaxStatementLen)
 		}
 		needs = append(needs, phaseNeed{path + ".statement", setOf(ProtocolPG), PhaseStatement})
+	}
+	redis := func(name string) {
+		needs = append(needs, phaseNeed{path + "." + name, setOf(ProtocolRedis), PhaseCommand})
+	}
+	if m.RedisCommand != "" {
+		if _, err := CompileGlob(m.RedisCommand, true); err != nil {
+			errs.add(path+".redis_command", err.Error())
+		} else if !redisNameText(m.RedisCommand) {
+			errs.add(path+".redis_command", "must be ASCII without spaces or control characters, as Redis command names are")
+		}
+		redis("redis_command")
+	}
+	if m.RedisKey != "" {
+		if _, err := CompileGlob(m.RedisKey, false); err != nil {
+			errs.add(path+".redis_key", err.Error())
+		}
+		redis("redis_key")
+	}
+	if m.RedisCategory != "" {
+		if _, ok := resp.CategoryByName(m.RedisCategory); !ok {
+			if c := strings.TrimPrefix(m.RedisCategory, "@"); c != m.RedisCategory {
+				errs.add(path+".redis_category", `write the category without "@"`)
+			} else {
+				errs.addf(path+".redis_category", "unknown Redis ACL category %q (known: %s)", c, strings.Join(resp.Categories(), ", "))
+			}
+		}
+		redis("redis_category")
 	}
 	if m.Direction != "" {
 		if !validDirection(m.Direction) {
@@ -691,7 +723,109 @@ func validateActionParams(path string, a *Action, target Protocol, wildcard bool
 	case a.PGDelay != nil:
 		checkRangeInt(errs, path+".ms", int64(a.PGDelay.MS), 0, maxMS)
 		checkRangeInt(errs, path+".jitter_ms", int64(a.PGDelay.JitterMS), 0, maxMS)
+	case a.RedisError != nil:
+		p := a.RedisError
+		switch {
+		case p.Code == "":
+		case !redisCodeRe.MatchString(p.Code):
+			errs.add(path+".code", "must be an upper-case error prefix such as READONLY (A-Z, 0-9, _; at most 32)")
+		case p.Code == "MOVED" || p.Code == "ASK":
+			errs.add(path+".code", "MOVED and ASK are cluster redirections; snag proxies standalone Redis")
+		}
+		if !redisText(p.Message) {
+			errs.addf(path+".message", "must be at most %d bytes of text without control characters", maxRedisMessage)
+		}
+		switch p.Phase {
+		case "", PhaseCommand, PhaseStartup:
+		default:
+			errs.addf(path+".phase", "must be command or startup (got %q)", p.Phase)
+		}
+		if p.Preset != "" {
+			if _, ok := presets.Redis(p.Preset); !ok {
+				errs.addf(path+".preset", "unknown redis preset %q", p.Preset)
+			}
+		}
+	case a.RedisDelay != nil:
+		checkRangeInt(errs, path+".ms", int64(a.RedisDelay.MS), 0, maxMS)
+		checkRangeInt(errs, path+".jitter_ms", int64(a.RedisDelay.JitterMS), 0, maxMS)
 	}
+}
+
+// redisText reports whether s fits in a Redis error line: at most
+// maxRedisMessage bytes of UTF-8 without C0 control bytes or DEL, so it
+// can never end the line early.
+func redisText(s string) bool {
+	if len(s) > maxRedisMessage || !utf8.ValidString(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// redisNameText keeps redis_command to bytes 0x21-0x7E, so the folding glob and the ASCII literal checks agree.
+func redisNameText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRedisCommandActions checks actions that only some commands can
+// carry against a literal match.redis_command: redis_miss needs a command
+// on the miss list, redis_watch_abort needs exec. Globs and unknown
+// commands are settled per command at run time.
+func validateRedisCommandActions(path string, r *Rule, errs *ValidationErrors) {
+	cmd := r.Match.RedisCommand
+	if cmd == "" || !globLiteral(cmd) {
+		return
+	}
+	lit := asciiLower(cmd)
+	for j := range r.Actions {
+		a := &r.Actions[j]
+		apath := joinIndex(path+".actions", j)
+		switch {
+		case a.RedisMiss != nil:
+			if c := redisCommandEntry(lit); c != nil && !resp.MissAllowed(c, nil) {
+				errs.addf(apath+".redis_miss", "%s is not a read-only command", lit)
+			}
+		case a.RedisWatchAbort != nil:
+			if lit != "exec" {
+				errs.add(apath+".redis_watch_abort", "redis_watch_abort applies only to exec")
+			}
+		}
+	}
+}
+
+// redisCommandEntry returns the table entry of a lower-case command name
+// as match.redis_command spells it ("get", "config|set"), or nil.
+func redisCommandEntry(name string) *resp.Command {
+	cmd, sub, ok := strings.Cut(name, "|")
+	c := resp.Lookup([]byte(cmd))
+	if c == nil || !ok {
+		return c
+	}
+	return c.Sub([]byte(sub))
+}
+
+// globLiteral reports whether a glob has no wildcard ('*' or '?'); snag
+// globs have no classes or escapes.
+func globLiteral(p string) bool { return !strings.ContainsAny(p, "*?") }
+
+// asciiLower lower-cases ASCII letters only, as Redis compares command
+// names.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 // pgErrorPhase resolves the phase of a pg_error: explicit, else preset
@@ -708,6 +842,31 @@ func pgErrorPhase(p *PGErrorAction) Phase {
 		return PhaseStartup
 	}
 	return PhaseStatement
+}
+
+// redisErrorPhase resolves the phase of a redis_error: explicit, else
+// preset, else command. Invalid phases return "".
+func redisErrorPhase(p *RedisErrorAction) Phase {
+	switch p.Phase {
+	case PhaseCommand, PhaseStartup:
+		return p.Phase
+	case "":
+	default:
+		return ""
+	}
+	if pre, ok := presets.Redis(p.Preset); ok && pre.Phase == presets.RedisPhaseStartup {
+		return PhaseStartup
+	}
+	return PhaseCommand
+}
+
+// protocolNames lists Protocols for error messages.
+func protocolNames() string {
+	names := make([]string, len(Protocols))
+	for i, p := range Protocols {
+		names[i] = string(p)
+	}
+	return strings.Join(names, ", ")
 }
 
 func networkNames() string {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/presets"
+	"github.com/zuhef/snag/internal/resp"
 )
 
 // DefaultRateLimitStatus is the status of a rate_limit rejection when the
@@ -74,6 +75,10 @@ type compiledRule struct {
 	headers    []headerGlob
 	stmt       *regexp.Regexp
 	stmtIdx    int // index of stmt among the RuleSet's distinct statement regexps
+	redisCmd   globRef
+	redisLit   string // lower-cased redis_command when it is a literal, else ""
+	redisKey   globRef
+	redisCat   uint32 // resp category bit of redis_category, 0 if unset
 
 	trig    TriggerKind
 	percent float64
@@ -225,6 +230,14 @@ func compileRule(r *Rule, protoOf map[string]Protocol, stmts map[string]*compile
 	cr.host = globs.ref("h", m.Host, true)
 	cr.grpcSvc = globs.ref("s", m.GRPCService, false)
 	cr.grpcMethod = globs.ref("m", m.GRPCMethod, false)
+	cr.redisCmd = globs.ref("rc", m.RedisCommand, true)
+	cr.redisKey = globs.ref("rk", m.RedisKey, false)
+	if m.RedisCommand != "" && globLiteral(m.RedisCommand) {
+		cr.redisLit = asciiLower(m.RedisCommand)
+	}
+	if c, ok := resp.CategoryByName(m.RedisCategory); ok {
+		cr.redisCat = uint32(c)
+	}
 	for _, name := range sortedKeys(m.Headers) {
 		lname := strings.ToLower(name)
 		cr.headers = append(cr.headers, headerGlob{
@@ -274,6 +287,9 @@ func compileRule(r *Rule, protoOf map[string]Protocol, stmts map[string]*compile
 	}
 	if m.Statement != "" {
 		protos &= setOf(ProtocolPG)
+	}
+	if m.RedisCommand != "" || m.RedisKey != "" || m.RedisCategory != "" {
+		protos &= setOf(ProtocolRedis)
 	}
 	for i := range r.Actions {
 		a := &r.Actions[i]
@@ -370,6 +386,22 @@ func expandAction(a Action, defDir Direction) []Action {
 		if p.Message == "" {
 			p.Message = "simulated error injected by snag"
 		}
+	case a.RedisError != nil:
+		p := a.RedisError
+		pre, _ := presets.Redis(p.Preset)
+		if p.Code == "" {
+			p.Code = pre.Code
+		}
+		if p.Code == "" {
+			p.Code = "ERR"
+		}
+		if p.Message == "" {
+			p.Message = pre.Message
+		}
+		if p.Message == "" {
+			p.Message = "injected fault"
+		}
+		p.Phase = redisErrorPhase(p)
 	}
 	return []Action{a}
 }

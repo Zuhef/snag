@@ -43,6 +43,12 @@ func FuzzLoad(f *testing.F) {
 		`{"retry_after": {"statuses": [], "source": "any", "max_keys": 0, "tolerance_ms": 60000}}`,
 		"retry_after: {refault: true}",
 		"retry_after: ~",
+		redisFullYAML,
+		evalProxies + "  - {name: a, proxy: cache, match: {redis_command: MULTI, redis_key: 's?*'}, scope: route, trigger: {every_nth: 2}, actions: [{redis_error: {code: NOPERM, message: x}}, {redis_delay: {ms: 1, jitter_ms: 1}}]}\n" +
+			"  - {name: b, proxy: '*', match: {redis_category: write}, actions: [redis_miss, redis_drop, redis_terminate, redis_watch_abort]}\n" +
+			"  - {name: c, proxy: cache, actions: [{redis_error: {preset: redis_max_clients}}]}\n",
+		"log: {redis_keys: true}\nproxies: [{name: c, protocol: redis, listen: ':1', upstream: 'a:1'}]\nrules: [{name: r, proxy: c, match: {redis_command: 'client|setinfo'}, actions: [{redis_error: {phase: command, preset: redis_noauth}}]}]",
+		`{"rules": [{"name": "r", "proxy": "*", "match": {"redis_key": "k", "redis_command": "get"}, "actions": ["redis_miss", {"redis_delay": {"ms": 2}}, {"redis_error": null}]}]}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
@@ -91,13 +97,23 @@ func evaluateAll(rs *RuleSet, c *Config) {
 	proxies := []ProxySpec{{Name: "x", Protocol: ProtocolHTTP}}
 	proxies = append(proxies, c.Proxies...)
 	for _, p := range proxies {
-		for _, ph := range []Phase{PhaseConn, PhaseRequest, PhaseStatement, PhaseStartup} {
+		for _, ph := range []Phase{PhaseConn, PhaseRequest, PhaseStatement, PhaseStartup, PhaseCommand} {
 			for conn := uint64(0); conn < 3; conn++ {
 				rs.Evaluate(&Facts{
 					Proxy: p.Name, Protocol: p.Protocol, Phase: ph, ConnID: conn,
 					Method: "GET", Host: "h.example", Path: "/a/b", Header: hdr,
 					GRPCService: "pkg.Svc", GRPCMethod: "M", Statement: "select 1 from t where a = 'x'",
 				})
+				for _, rf := range []Facts{
+					{RedisCommand: "get", RedisKnown: true, RedisKeys: []string{"user:1", "session:\xff9"}, RedisCategories: ^uint32(0)},
+					{RedisCommand: "client", RedisKnown: true, RedisProtected: "client|setinfo"},
+					{RedisProtected: "multi", RedisCommand: "multi", RedisKnown: true},
+					{RedisCommand: "", RedisKeys: []string{""}},
+					{RedisCommand: "json.get", RedisKeys: []string{}},
+				} {
+					rf.Proxy, rf.Protocol, rf.Phase, rf.ConnID = p.Name, p.Protocol, ph, conn
+					rs.Evaluate(&rf)
+				}
 				rs.Wants(p.Name, p.Protocol, ph)
 			}
 		}
