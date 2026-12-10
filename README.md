@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/snag-logo-dark.svg">
+    <img alt="snag" src="docs/logo/snag-logo-light.svg" width="380">
+  </picture>
+</p>
+
 # snag
 
 snag is a reverse proxy that you put between a service and the things it
@@ -1486,6 +1493,7 @@ test/integration/         end-to-end tests against the built binary (HTTP, gRPC,
                           (redis-cli, redis-benchmark, redis-py)
 examples/                 example configs
 docs/                     reference documentation
+docs/logo/                logo files (SVG): light and dark lockups, icon, small icon, one colour
 ```
 
 ## License
