@@ -104,6 +104,7 @@ func (a Action) DeepCopy() Action {
 		RedisDrop:       clonePtr(a.RedisDrop),
 		RedisTerminate:  clonePtr(a.RedisTerminate),
 	}
+	deepCopySSE(a, &out)
 	if a.Abort != nil {
 		ab := *a.Abort
 		ab.Headers = maps.Clone(a.Abort.Headers)

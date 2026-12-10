@@ -664,10 +664,41 @@ func eventLine(e *client.Event) string {
 			b.WriteString("  retry-after " + fmtMS(float64(ra.ArmedMS)))
 		}
 	}
+	if s := e.SSE; s != nil {
+		b.WriteString("  " + sseLine(s))
+	}
 	if e.Detail != "" {
 		b.WriteString("  " + clean(e.Detail))
 	}
 	return b.String()
+}
+
+// sseLine describes what the event-stream stage did: events in and out,
+// then only the counts and outcomes that are set.
+func sseLine(s *client.SSEInfo) string {
+	parts := []string{fmt.Sprintf("sse %d→%d events", s.EventsIn, s.EventsOut)}
+	if s.Dropped > 0 {
+		parts = append(parts, fmt.Sprintf("%d dropped", s.Dropped))
+	}
+	if s.Duplicated > 0 {
+		parts = append(parts, fmt.Sprintf("%d duplicated", s.Duplicated))
+	}
+	if s.Stripped > 0 {
+		parts = append(parts, fmt.Sprintf("%d stripped", s.Stripped))
+	}
+	if s.DelayedMS > 0 {
+		parts = append(parts, "delayed "+fmtMS(s.DelayedMS))
+	}
+	if s.ErrorInjected != "" {
+		parts = append(parts, "error "+clean(s.ErrorInjected))
+	}
+	if s.Cut != "" {
+		parts = append(parts, "cut by "+clean(s.Cut)+" ("+clean(s.End)+")")
+	}
+	if s.Passthrough != "" {
+		parts = append(parts, "passed through: "+clean(s.Passthrough))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // --- footer ---------------------------------------------------------------

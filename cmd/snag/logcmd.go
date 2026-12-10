@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -179,8 +180,34 @@ func formatEvent(e *client.Event) string {
 			b.WriteString(" retry_after=armed:" + strconv.FormatFloat(float64(ra.ArmedMS)/1000, 'f', -1, 64) + "s")
 		}
 	}
+	if e.SSE != nil {
+		b.WriteString(" sse=" + formatSSE(e.SSE))
+	}
 	if e.Detail != "" {
 		b.WriteString(" " + e.Detail)
 	}
 	return clean(b.String())
+}
+
+// formatSSE renders an event's sse field as comma-separated key:value
+// pairs; the event counts are always present, the rest only when set.
+func formatSSE(s *client.SSEInfo) string {
+	parts := []string{"in:" + strconv.FormatInt(s.EventsIn, 10), "out:" + strconv.FormatInt(s.EventsOut, 10)}
+	for _, kv := range []struct {
+		k string
+		v int64
+	}{{"dropped", s.Dropped}, {"duplicated", s.Duplicated}, {"stripped", s.Stripped}} {
+		if kv.v != 0 {
+			parts = append(parts, kv.k+":"+strconv.FormatInt(kv.v, 10))
+		}
+	}
+	if s.DelayedMS > 0 {
+		parts = append(parts, "delayed:"+strconv.FormatFloat(math.Round(s.DelayedMS*10)/10, 'f', -1, 64)+"ms")
+	}
+	for _, kv := range [][2]string{{"error", s.ErrorInjected}, {"cut", s.Cut}, {"end", s.End}, {"passthrough", s.Passthrough}} {
+		if kv[1] != "" {
+			parts = append(parts, kv[0]+":"+kv[1])
+		}
+	}
+	return strings.Join(parts, ",")
 }

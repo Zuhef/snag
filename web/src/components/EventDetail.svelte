@@ -65,6 +65,18 @@
       r.push(['retry honoured', `came ${fmtDur(ra.waited_ms)} after the response to request ${ra.armed_req_id ?? '?'} armed a wait`]);
     }
     if (ra?.armed_ms) r.push(['retry-after armed', fmtDur(ra.armed_ms)]);
+    const sse = e.sse;
+    if (sse) {
+      const counts = [`${sse.events_in} in`, `${sse.events_out} out`];
+      if (sse.dropped) counts.push(`${sse.dropped} dropped`);
+      if (sse.duplicated) counts.push(`${sse.duplicated} duplicated`);
+      if (sse.stripped) counts.push(`${sse.stripped} end markers stripped`);
+      r.push(['stream events', counts.join(', ')]);
+      if (sse.delayed_ms) r.push(['stream delay', fmtDur(sse.delayed_ms)]);
+      if (sse.error_injected) r.push(['stream error', sse.error_injected]);
+      if (sse.cut) r.push(['stream cut', `by ${sse.cut}, ${sse.end ?? ''} end`]);
+      if (sse.passthrough) r.push(['stream passed through', sse.passthrough]);
+    }
     return r;
   });
 

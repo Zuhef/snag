@@ -113,6 +113,9 @@ type harnessOpts struct {
 	log         rules.LogConfig
 	tls         *tls.Config
 	allowRemote bool
+	// ruleSet, when set, is the handler's live rule set in place of the
+	// harness's own (an engine's RuleSet, for example).
+	ruleSet func() *rules.RuleSet
 }
 
 // compileRules compiles a rules YAML fragment (list items) for proxy
@@ -161,6 +164,9 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		NextReqID:   func() uint64 { return hs.reqIDs.Add(1) },
 		Logger:      slog.New(slog.DiscardHandler),
 		UpstreamTLS: o.tls,
+	}
+	if o.ruleSet != nil {
+		env.RuleSet = o.ruleSet
 	}
 	h, err := New(env)
 	if err != nil {

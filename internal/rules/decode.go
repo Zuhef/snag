@@ -596,7 +596,7 @@ func conform(path *fpath, v any, t reflect.Type, depth int, errs *decodeErrs) (o
 			if !ok {
 				continue
 			}
-			if kind := ft.Kind(); (kind == reflect.Map || kind == reflect.Slice) && emptyCollection(cv) {
+			if kind := ft.Kind(); (kind == reflect.Map || kind == reflect.Slice) && emptyCollection(cv) && !keepEmptyField(t, k) {
 				continue
 			}
 			res[k] = cv

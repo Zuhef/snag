@@ -746,6 +746,31 @@ async function main() {
   await briefCard.waitFor({ state: 'detached', timeout: 5000 });
   log('rule expiry: countdown, edit keeps the deadline, never clears it, a 2s rule disappears');
 
+  // 8d. Event-stream actions: a rule with every sse_* action (an
+  // after_events of 0 included) survives a save from the form unchanged.
+  const sseActions = [
+    { sse_truncate: { after_events: 0, end: 'clean' } },
+    { sse_disconnect: { after_ms: 5000 } },
+    { sse_delay: { first_ms: 100, each_ms: 20, jitter_ms: 5, dist: 'normal' } },
+    { sse_drop: { percent: 12.5 } },
+    { sse_duplicate: { every_nth: 3 } },
+    { sse_strip_done: { markers: ['done', 'response.completed'] } },
+    { sse_error: { provider: 'anthropic', after_events: 2, type: 'api_error', message: 'boom' } },
+  ];
+  await api('POST', '/v1/rules', { name: 'e2e-sse', proxy: 'web', match: { path: '/nowhere' }, actions: sseActions });
+  const sseCard = page.locator('article[data-rule="e2e-sse"]');
+  await sseCard.waitFor();
+  await page.getByRole('button', { name: 'Edit rule e2e-sse' }).click();
+  const sseDlg = page.getByRole('dialog', { name: 'Edit rule e2e-sse' });
+  await sseDlg.getByText('✓ Valid').waitFor();
+  await sseDlg.getByRole('button', { name: 'Save rule' }).click();
+  await sseDlg.waitFor({ state: 'hidden' });
+  const sseSaved = await api('GET', '/v1/rules/e2e-sse');
+  assert(require('node:util').isDeepStrictEqual(sseSaved.actions, sseActions), `sse actions changed by a form save: ${JSON.stringify(sseSaved.actions)}`);
+  await api('DELETE', '/v1/rules/e2e-sse');
+  await sseCard.waitFor({ state: 'detached' });
+  log('event-stream actions saved from the form unchanged');
+
   // 9. Traffic: events in the log, charts update.
   await page.getByRole('tab', { name: 'Request log' }).click();
   const codes = await traffic(proxyPort, 60);

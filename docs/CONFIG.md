@@ -338,7 +338,10 @@ Wall-clock features are outside this promise, like the `window` trigger:
 rule `ttl`/`expires_at` and panic `ttl` (which requests see a rule before
 it expires, or before timed panic mode ends); the Retry-After checker
 (whether a retry is early depends on timing, and with `refault` an early
-retry skips rule evaluation, so later counters and random draws shift).
+retry skips rule evaluation, so later counters and random draws shift);
+`sse_disconnect` (where the time-based cut lands); and SSE pass-through
+for lack of buffer budget (it depends on other concurrent streams). SSE
+drop, duplicate, jitter, truncate and error placement are deterministic.
 
 Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
 that pass the rule's proxy, protocol, phase and match checks, in the
@@ -498,6 +501,164 @@ rules:
       - truncate: { fraction: 0.6 }
 ```
 
+### Event-stream (SSE) actions
+
+Phase `request`, protocol `http`. They change a server-sent event stream
+(`text/event-stream`), such as the token stream of an LLM API, one event
+at a time.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `sse_truncate` | `after_events` (required, `0..1,000,000`), `end` (`clean` or `abort`, default `abort`) | Ends the stream after `after_events` data events were sent. |
+| `sse_disconnect` | `after_ms` (`1..3600000`), `end` (default `abort`) | Ends the stream `after_ms` after the response headers arrived, on an event boundary: a partly received event is not sent. |
+| `sse_delay` | `first_ms`, `each_ms`, `jitter_ms` (all default 0; `first_ms` or `each_ms` above 0), `dist` (`uniform` default, or `normal`) | Holds back the first data event by `first_ms` and every later one by `each_ms`, plus jitter (uniform in `[-jitter_ms, +jitter_ms]` or normal with standard deviation `jitter_ms`, clamped at 0). |
+| `sse_drop` | exactly one of `percent` (`0..100`) or `every_nth` (`1..2^53`) | Leaves data events out. |
+| `sse_duplicate` | exactly one of `percent` or `every_nth` | Sends data events twice in a row. |
+| `sse_strip_done` | `markers` (list of `done`, `message_stop`, `response.completed`; default `[done, message_stop]`; an empty list is invalid) | Removes the end-of-stream events: `done` is `data: [DONE]` (OpenAI Chat Completions), `message_stop` and `response.completed` are events of that name (Anthropic Messages, OpenAI Responses). |
+| `sse_error` | `provider` (required: `openai`, `openai-responses` or `anthropic`), `after_events` (`0..1,000,000`, default 0), `end` (default `clean`), `type`, `code`, `message` (valid UTF-8, at most 4096 bytes) | After `after_events` data events, sends the provider's error event, then ends the stream. |
+
+`end: clean` ends the chunked body normally; `end: abort` closes the
+connection without the final chunk, so the client sees an unexpected EOF:
+
+| Action | Default `end` |
+|---|---|
+| `sse_truncate` | `abort` |
+| `sse_disconnect` | `abort` |
+| `sse_error` | `clean` |
+
+For a client that reads the body until the connection closes (an HTTP/1.0
+client, which gets no chunked encoding) both ends look the same.
+
+When to expect it. A rule with an `sse_*` action that fires removes
+`Accept-Encoding` from the forwarded request, so the upstream answers
+uncompressed. The actions then apply only to a `2xx` response with a body,
+a `Content-Type` of `text/event-stream` and no `Content-Encoding` other
+than `identity`; a compressed stream passes through untouched (the event
+records `passthrough: encoded`). Other responses are not touched. An
+engaged stream loses its `Content-Length` and is sent chunked.
+
+Events. The stream is parsed as browsers parse it: lines end in LF, CR LF
+or CR, a blank line ends an event, a leading byte order mark is ignored.
+An event with a `data:` line is a data event; comments (`: ping`) and
+events without data pass through as they come and count for nothing.
+Events are forwarded byte for byte; only whole events are left out,
+repeated or held back.
+
+Byte order mark. A client ignores a byte order mark only at the very
+start of the stream. The stream's leading mark, and a mark that comes to
+lead the body, are written only there. The stream's leading mark is sent
+once, on its own, at the start of the body: before a first event that
+`sse_delay` holds back, and also when that event is dropped or stripped.
+A duplicate of the first event is sent without it. When the events
+before a later event that starts with a mark are dropped or stripped,
+that event comes to start the body: it is read the way a client reads it
+there, without the mark (a data event if it then has a `data:` line,
+counted and acted on like any other), and the mark goes out first, on
+its own. If the mark is alone on the event's first line, a client reads
+the mark and that line's end as a blank line (no event), so they go out first
+together, and the rest is the same event it was. A mark at the start of
+a later event that does not lead the body is forwarded as sent: a client
+reads it as part of a field name, and snag counts it the same way. One
+case is left: when an event that starts with a mark has not been read
+yet and the rest of the stream passes through (see Limits and While a
+stream is open) right after all the events before it were dropped or
+stripped, it starts the body with its mark and a client reads it as an
+event that the counts leave out, as they leave out every passed-through
+event.
+
+Combining. Only the first fired action of each kind applies. For each data
+event, in order: `sse_strip_done`, then `sse_drop`, then `sse_duplicate`,
+then `sse_delay`. `after_events` counts data events sent to the client: a
+duplicated event counts once, dropped and stripped events do not count.
+When `sse_error` and `sse_truncate` are due at the same count, the error
+event is sent first and the error's `end` applies. A cut due after the
+upstream already finished its stream changes nothing and does not count as
+applied, except an `sse_disconnect` cut that discards an event still held
+back by `sse_delay`: that cut applies with its `end`.
+
+Body actions see what the event-stream actions produced: `corrupt_body`,
+`truncate` by `bytes` and `delay_body` apply to the stream as the client
+receives it, injected error events included. The event-stream cuts land
+on event boundaries; to cut inside an event, use `truncate: { bytes: N }`.
+An event, duplicate or injected error that `truncate` cuts off before its
+first byte is not counted as sent or applied, and a `truncate` that ends
+on an event boundary does not wait out the next event's `sse_delay`. Such
+a `truncate` counts as applied when the upstream sent more bytes, even if
+the event-stream actions would have left all of them out; the stream then
+ends the way the `truncate` ends (without `fix_length`, the connection is
+closed without the final chunk), even though the client received every
+byte it would have received without the `truncate`.
+`truncate` by `fraction` does not apply to an engaged stream
+(its length is unknown); the event notes it. `json_mutate` does not apply
+(the body is not JSON).
+
+Limits. One event may use at most 1 MiB of buffer, and all streams of the
+process together at most 64 MiB. A stream that needs more passes the rest
+of its bytes through untouched (`passthrough: oversize` or `budget`); the
+events already handled stay as they were. An event whose closing blank
+line ends in a bare CR is held until the upstream sends its next byte (or
+ends the stream), which tells whether an LF belongs to that line end; an
+`sse_disconnect` cut that comes first discards the held event.
+
+While a stream is open. The parameters are those of when the request
+arrived. Turning panic mode on passes the rest of every stream through
+from the next event: that event (one held back by a delay, too) goes out
+once, as the upstream sent it, an event already partly sent is finished,
+and a duplicate, error event or end that has not begun is not sent. A
+delay in progress ends within about 100 ms, and a pending `sse_disconnect`
+is cancelled. When a rule is disabled, deleted, expires or is changed, its
+actions stop applying to open streams from the next event in the same
+way; when none is left the rest passes through (`passthrough: panic` or
+`rule_inactive`).
+
+Determinism. Drop, duplicate and jitter draws come from a generator of
+their own, seeded from the config's `seed` and the request ID, in the
+order drop, duplicate (for a kept event), jitter. The same stream gets the
+same decisions whatever other actions do. Where `sse_truncate` and
+`sse_error` land is deterministic; where `sse_disconnect` lands is not.
+
+Error events. `type`, `code` and `message` replace the provider's
+defaults; `type` and `code` are 1..47 characters of `[a-z0-9_.-]`.
+
+| `provider` | Event sent | Fields | Shape |
+|---|---|---|---|
+| `anthropic` | `event: error` + `data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` | `type` (one of `invalid_request_error`, `authentication_error`, `billing_error`, `permission_error`, `not_found_error`, `conflict_error`, `request_too_large`, `rate_limit_error`, `api_error`, `timeout_error`, `overloaded_error`), `message` | documented (Anthropic streaming error events; the type list is Anthropic's error types) |
+| `openai` | `data: {"error":{"message":"…","type":"server_error","param":null,"code":null}}` | `type`, `code`, `message` | SDK-derived, not in the API reference: the official OpenAI Python SDK raises an API error for a stream chunk with an `error` key; the object matches the `openai-429` preset, the default type and message are snag's choice |
+| `openai-responses` | `event: error` + `data: {"type":"error","code":"server_error","message":"…","param":null,"sequence_number":N}` | `code`, `message` | object documented (Responses API `error` stream event); the `event: error` line, the default code and message are snag's choice, and `sequence_number` is the number of upstream data events sent before it |
+
+The default OpenAI message is `The server had an error while processing
+your request (simulated by snag).` Setting a field the provider does not
+use (`code` for `anthropic`, `type` for `openai-responses`) is an error.
+
+The terminal event of the request has an `sse` field (see
+[API.md](API.md)): events in and out, the dropped, duplicated and stripped
+counts, the time events were held back, the injected error, why snag
+ended the stream (`cut`: `events`, `time` or `error`) and how (`end`), and
+why it passed through.
+
+```yaml
+rules:
+  - name: llm-stream-cut
+    proxy: llm
+    match: { path: /v1/chat/completions }
+    trigger: { percent: 20 }
+    actions:
+      - sse_strip_done: {}                     # no data: [DONE]
+      - sse_truncate: { after_events: 5, end: clean }
+
+  - name: llm-stream-overloaded
+    proxy: llm
+    trigger: { every_nth: 10 }
+    actions:
+      - sse_error: { provider: anthropic, after_events: 3 }   # overloaded_error
+
+  - name: llm-stream-slow
+    proxy: llm
+    actions:
+      - sse_delay: { first_ms: 2000, each_ms: 100, jitter_ms: 50 }
+      - sse_duplicate: { every_nth: 25 }
+```
+
 ### Postgres actions
 
 Phase `statement` (once per statement execution: each simple-protocol
@@ -565,8 +726,10 @@ direction:
 | `dsl` | 25 | 1500 | 384 | @sitespeed.io/throttle |
 | `cable` | 14 | 5000 | 1000 | @sitespeed.io/throttle |
 
-HTTP presets (rules with an `abort` or `delay` action). Every simulated
-response carries `X-Snag-Simulated: true`:
+HTTP presets (rules with an `abort`, `delay` or `sse_*` action). Every
+response a preset answers for the upstream or changes carries
+`X-Snag-Simulated: true` (the stream presets set it with a `set_headers`
+action first); `http-slow-response` only delays:
 
 | Name | Trigger | Response |
 |---|---|---|
@@ -578,6 +741,18 @@ response carries `X-Snag-Simulated: true`:
 | `anthropic-529-overloaded` | always | 529, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}` |
 | `anthropic-429-rate-limit` | always | 429, `rate_limit_error` JSON body, `Retry-After: 5` |
 | `github-403-secondary-rate-limit` | always | 403, secondary rate limit JSON message, `Retry-After: 60` |
+| `openai-stream-error` | always | event stream: OpenAI Chat Completions error event (`server_error`) after 3 events, clean end |
+| `openai-stream-cut` | always | event stream: `data: [DONE]` removed, clean end after 5 events |
+| `openai-responses-stream-error` | always | event stream: OpenAI Responses `error` event (`server_error`) after 3 events, clean end |
+| `anthropic-stream-overloaded` | always | event stream: Anthropic `overloaded_error` error event after 3 events, clean end |
+| `anthropic-stream-cut` | always | event stream: connection closed after 5 events, without the final chunk |
+| `llm-stream-slow` | always | event stream: first event held back 5s, each later one 250ms (±100ms) |
+
+The stream presets change only `text/event-stream` responses (see
+[Event-stream actions](#event-stream-sse-actions)), but their
+`set_headers` action marks every response of the proxy, streamed or not.
+Restrict them with `match` (for example `path: /v1/messages`) when the
+proxy also serves other responses.
 
 Postgres presets, for `pg_error: { preset: ... }`. `session` presets are
 sent at a statement boundary with severity FATAL and close the connection:
@@ -827,6 +1002,10 @@ only a `set_headers` or `remove_headers` action applied. For example, a
 rule with `json_mutate` and `set_headers` fires on a response that is not
 JSON through its `set_headers` alone. Use `action:` to require a
 particular action: `{name: mutate-orders, action: json_mutate, min_fired: 1}`.
+The stream presets fire on every response through their `set_headers`
+action; an `sse_*` action counts only when it changed a stream. To
+require that streams were actually cut, name the action:
+`{name: anthropic-stream-cut, action: sse_truncate, min_fired: 1}`.
 
 ## Limits
 
@@ -862,5 +1041,8 @@ particular action: `{name: mutate-orders, action: json_mutate, min_fired: 1}`.
 | `match.statement` | 4096 bytes. The distinct patterns of a config together (identical patterns count once): at most 32 KiB; at most 64 `-` characters followed by `\` or a non-ASCII character (a character-class range with an escaped or non-ASCII upper end, which case folding expands code point by code point; the count is textual, so `--\s` counts too); at most 8192 RE2 instructions when compiled (counted repetitions are expanded: `[^z]{1000}` is about 1000 instructions, `.{0,200}` about 400). Matched against the first 16 KiB of each statement. |
 | `json_mutate` paths | 1024 bytes, 64 elements, index at most 2^20 |
 | `json_mutate` response body | 8 MiB and 262,144 values (not configurable) |
+| `sse_truncate.after_events`, `sse_error.after_events` | 0..1,000,000 |
+| `sse_error.message` | 4096 bytes |
+| Event-stream buffer | 1 MiB per event, 64 MiB for all streams of the process (not configurable) |
 | `log.max_body_bytes` | 0..64 MiB |
 | Config document | 8 MiB, 200,000 values and 16 MiB of keys and values after alias expansion, depth 64 (through the API: 1 MiB body, 1 MiB of keys and values after alias expansion) |

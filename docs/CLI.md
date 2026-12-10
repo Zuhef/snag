@@ -327,7 +327,7 @@ snag-live.yaml: ok (2 proxies, 3 rules)
 
 ```
 $ snag validate -c examples/snag.yaml
-examples/snag.yaml: ok (5 proxies, 9 rules)
+examples/snag.yaml: ok (5 proxies, 10 rules)
 ```
 
 ## snag proxy
@@ -621,6 +621,20 @@ detail text. `--json` carries the `retry_after` object.
 $ snag log --proxy api --kind fault --limit 2
 21:11:12.276 fault      api conn=1 req=1 [limit/abort] GET /v1/items status=429 dur=0.0ms retry_after=armed:2s abort 429
 21:11:12.585 fault      api conn=2 req=2 [_retry_after/retry_after_refault] GET /v1/items status=429 dur=0.0ms bytes=18 retry_after=early:1.7s,refaulted retry_after refault 429 (1.7s early)
+```
+
+When [event-stream actions](CONFIG.md#event-stream-sse-actions) worked
+on a response, `sse=` lists what they did, before the detail text: `in`
+and `out` (data events received and sent) always, then only the parts
+that are set: `dropped`, `duplicated`, `stripped`, `delayed` (time held
+back), `error` (`<provider>/<type or code>` of an injected error event),
+`cut` (`events`, `time` or `error`), `end` (`clean` or `abort`) and
+`passthrough` (`encoded`, `oversize`, `budget`, `panic` or
+`rule_inactive`). `--json` carries the `sse` object.
+
+```
+$ snag log --proxy llm --kind fault --limit 1
+22:53:17.613 fault      llm conn=1 req=1 [stream-cut/sse_drop stream-cut/sse_truncate] GET /v1/chat status=200 dur=2.1ms bytes=90 sse=in:7,out:6,dropped:1,cut:events,end:abort sse_drop 1 event; sse_truncate after 6 events (abort)
 ```
 
 ## snag export

@@ -97,6 +97,15 @@ type reqState struct {
 	refaulting bool
 	// abortRule is the rule whose abort or rate_limit answers the request.
 	abortRule string
+
+	// sse is the event-stream stage's state (nil: no sse_* action fired).
+	sse *sseState
+	// sseCut: snag ended the event stream (or its disconnect timer did),
+	// so a failed upstream read is not an upstream failure. It is the one
+	// field the disconnect timer writes from another goroutine.
+	sseCut atomic.Bool
+	// notes are Detail notes about steps that did not take effect.
+	notes []string
 }
 
 type stateKey struct{}
@@ -156,6 +165,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The terminal event is emitted after the response, also when
 	// ReverseProxy aborts the response with http.ErrAbortHandler.
 	defer h.emitTerminal(st)
+	defer st.sseCleanup()
 
 	if !h.env.Spec.AllowRemote && !hostAllowed(r.Host) {
 		h.emitError(st, "Host "+strconv.Quote(truncToken(r.Host))+" refused (DNS rebinding guard): not localhost or an IP literal; set allow_remote: true on the proxy to accept other host names")
@@ -251,6 +261,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			st.bodyOps = append(st.bodyOps, s)
 		case rules.KindDelayBody:
 			st.delayBodyOps = append(st.delayBodyOps, s)
+		default:
+			if s.kind.IsSSE() {
+				st.addSSEStep(s)
+			}
 		}
 	}
 
@@ -315,6 +329,11 @@ func (h *handler) rewrite(pr *httputil.ProxyRequest) {
 					out.Header.Del(k)
 				}
 			}
+		}
+		if st.hasSSE() {
+			// Ask for an identity body so that events can be seen; the
+			// transport adds no Accept-Encoding of its own.
+			out.Header.Del("Accept-Encoding")
 		}
 	}
 	for _, k := range rs.TriggerHeaders(h.env.Spec.Name) {
@@ -566,6 +585,8 @@ func (h *handler) emitTerminal(st *reqState) {
 		// snag's own decisions never get here.
 		UpstreamError: st.upstreamErr,
 	}
+	// The event-stream stage writes its step notes first.
+	sseInfo, sseNotes := st.finishSSE()
 	var notes []string
 	for _, s := range st.steps {
 		if !s.effective {
@@ -590,6 +611,9 @@ func (h *handler) emitTerminal(st *reqState) {
 	if st.raNote != "" {
 		notes = append(notes, st.raNote)
 	}
+	ev.SSE = sseInfo
+	notes = append(notes, sseNotes...)
+	notes = append(notes, st.notes...)
 	switch {
 	case st.clientGone:
 		notes = append(notes, "client gone")
@@ -614,7 +638,7 @@ func bodyChanged(st *reqState) bool {
 			return true
 		}
 	}
-	return false
+	return st.sseEngaged() && st.sse.r.changed()
 }
 
 // hostAllowed is the DNS-rebinding guard of proxies without

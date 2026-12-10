@@ -161,6 +161,126 @@ func TestConnReset(t *testing.T) {
 	}
 }
 
+// Close requests the close before it ends the write stream, so the writer
+// never sees a write stream ended by Close while the close request is
+// unset (it would take it for a CloseWrite and send a FIN). Holding wmu
+// keeps the write stream open; the close request must still appear.
+func TestCloseRequestsBeforeEndingWrites(t *testing.T) {
+	type state struct{ closeReq, writesEnded bool }
+	res := make(chan state, 1)
+	wrapServer(t, Static{}, Options{}, func(wc *Conn) {
+		wc.wmu.Lock()
+		defer wc.wmu.Unlock()
+		go func() { _ = wc.Close() }()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			wc.s.closeMu.Lock()
+			req := wc.s.closeReq
+			wc.s.closeMu.Unlock()
+			if req || time.Now().After(deadline) {
+				res <- state{closeReq: req, writesEnded: wc.wclosed}
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	var st state
+	select {
+	case st = <-res:
+	case <-time.After(10 * time.Second):
+		t.Fatal("wrapped conn handler did not run")
+	}
+	if !st.closeReq {
+		t.Fatal("Close did not request the close while the write stream was still open")
+	}
+	if st.writesEnded {
+		t.Fatal("write stream ended while wmu was held")
+	}
+}
+
+// Close after SetLinger(0) on the underlying connection reaches the peer
+// as a reset, not as a FIN.
+func TestConnCloseWithLingerZeroResets(t *testing.T) {
+	c, _ := wrapServer(t, Static{}, Options{}, func(wc *Conn) {
+		// Wait for the client's byte so the reset cannot fail its dial.
+		if _, err := io.ReadFull(wc, make([]byte, 1)); err != nil {
+			t.Errorf("read: %v", err)
+		}
+		if err := wc.NetConn().(*net.TCPConn).SetLinger(0); err != nil {
+			t.Errorf("set linger: %v", err)
+		}
+		_ = wc.Close()
+	})
+	if _, err := c.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("client read: %v, want ECONNRESET", err)
+	}
+}
+
+// slow_close delays the close of a wrapped Conn by its owner.
+func TestConnSlowCloseDelaysClose(t *testing.T) {
+	statsc := make(chan Stats, 1)
+	start := time.Now()
+	c, _ := wrapServer(t, Static{SlowCloseMS: 200}, Options{}, func(wc *Conn) {
+		_ = wc.Close()
+		<-wc.Done()
+		statsc <- wc.Stats()
+	})
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("client read: %v, want EOF", err)
+	}
+	if d := time.Since(start); d < 180*time.Millisecond {
+		t.Fatalf("closed after %v, want at least the 200ms slow close", d)
+	}
+	st := <-statsc
+	if st.End != EndClosed || st.Faults.SlowCloses != 1 {
+		t.Fatalf("end = %q, slow closes = %d, want closed and 1", st.End, st.Faults.SlowCloses)
+	}
+}
+
+// slow_close delays the FIN of a CloseWrite on a wrapped Conn: the queued
+// data arrives first, the FIN after the delay, and the reverse direction
+// keeps working.
+func TestConnSlowCloseDelaysCloseWrite(t *testing.T) {
+	got := make(chan string, 1)
+	start := time.Now()
+	c, _ := wrapServer(t, Static{SlowCloseMS: 200}, Options{}, func(wc *Conn) {
+		if _, err := wc.Write([]byte("hi")); err != nil {
+			t.Errorf("write: %v", err)
+		}
+		if err := wc.CloseWrite(); err != nil {
+			t.Errorf("close write: %v", err)
+		}
+		b, err := io.ReadAll(wc)
+		if err != nil {
+			t.Errorf("read: %v", err)
+		}
+		got <- string(b)
+	})
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "hi" {
+		t.Fatalf("client got %q, %v", buf, err)
+	}
+	if _, err := c.Read(buf); err != io.EOF {
+		t.Fatalf("client read after data: %v, want EOF", err)
+	}
+	if d := time.Since(start); d < 180*time.Millisecond {
+		t.Fatalf("FIN after %v, want at least the 200ms slow close", d)
+	}
+	if _, err := c.Write([]byte("bye")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.CloseWrite()
+	if s := <-got; s != "bye" {
+		t.Fatalf("wrapped read %q after half-close", s)
+	}
+}
+
 func TestConnReadLimit(t *testing.T) {
 	type res struct {
 		n   int

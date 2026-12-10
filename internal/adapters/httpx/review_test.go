@@ -317,7 +317,10 @@ func TestTrailersAndHopByHop(t *testing.T) {
 }
 
 // TestExpectContinueAndHTTP10: Expect: 100-continue uploads and HTTP/1.0
-// clients work through the proxy.
+// clients work through the proxy. A client may get two 100 Continue
+// responses: the server sends one when the body is first read and the
+// proxy forwards the upstream's, in either order. Clients must accept
+// any number of interim responses (RFC 9110, section 15.2).
 func TestExpectContinueAndHTTP10(t *testing.T) {
 	up, s := echoUpstream(t, nil)
 	hs := newHarness(t, up.Listener.Addr().String(), "")
@@ -337,12 +340,21 @@ func TestExpectContinueAndHTTP10(t *testing.T) {
 		t.Fatal(err)
 	}
 	io.WriteString(conn, "data")
-	resp, err := http.ReadResponse(br, nil)
-	if err != nil {
-		t.Fatal(err)
+	var resp *http.Response
+	for interim := 0; ; interim++ {
+		resp, err = http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusContinue {
+			break
+		}
+		if interim == 1 {
+			t.Fatal("more than two 100 Continue responses")
+		}
 	}
-	if b, _ := io.ReadAll(resp.Body); string(b) != "data" {
-		t.Fatalf("echo %q", b)
+	if b, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusOK || string(b) != "data" {
+		t.Fatalf("status %d echo %q", resp.StatusCode, b)
 	}
 
 	c10, err := net.Dial("tcp", hs.addr)

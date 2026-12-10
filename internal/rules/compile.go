@@ -402,6 +402,8 @@ func expandAction(a Action, defDir Direction) []Action {
 			p.Message = "injected fault"
 		}
 		p.Phase = redisErrorPhase(p)
+	default:
+		expandSSE(&a)
 	}
 	return []Action{a}
 }

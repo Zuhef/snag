@@ -49,6 +49,12 @@ func FuzzLoad(f *testing.F) {
 			"  - {name: c, proxy: cache, actions: [{redis_error: {preset: redis_max_clients}}]}\n",
 		"log: {redis_keys: true}\nproxies: [{name: c, protocol: redis, listen: ':1', upstream: 'a:1'}]\nrules: [{name: r, proxy: c, match: {redis_command: 'client|setinfo'}, actions: [{redis_error: {phase: command, preset: redis_noauth}}]}]",
 		`{"rules": [{"name": "r", "proxy": "*", "match": {"redis_key": "k", "redis_command": "get"}, "actions": ["redis_miss", {"redis_delay": {"ms": 2}}, {"redis_error": null}]}]}`,
+		evalProxies + "  - {name: s, proxy: web, actions: [{sse_truncate: {after_events: 0}}, {sse_disconnect: {after_ms: 5, end: clean}}, {sse_delay: {first_ms: 1, each_ms: 2, jitter_ms: 3, dist: normal}}]}\n",
+		evalProxies + "  - {name: s, proxy: web, actions: [{sse_drop: {percent: 12.5}}, {sse_duplicate: {every_nth: 3}}, {sse_strip_done: {markers: [done, message_stop, response.completed]}}]}\n",
+		evalProxies + "  - {name: s, proxy: web, actions: [{sse_error: {provider: anthropic, type: overloaded_error, message: Overloaded, after_events: 3, end: abort}}]}\n",
+		evalProxies + "  - {name: s, proxy: web, actions: [{sse_error: {provider: openai-responses, code: rate_limit_exceeded}}, {sse_strip_done: {markers: []}}]}\n",
+		`{"rules": [{"name": "s", "proxy": "*", "actions": [{"sse_truncate": {"after_events": null}}, {"sse_error": {"provider": "openai", "message": "\u00e9\u0000"}}]}]}`,
+		"expect: {rules: [{name: s, action: sse_truncate, min_fired: 1}]}",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

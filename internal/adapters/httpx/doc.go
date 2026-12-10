@@ -143,6 +143,90 @@
 // are. Body actions do not apply to responses without a body (HEAD, 1xx,
 // 204, 304) or to 101 Switching Protocols.
 //
+// # Event streams
+//
+// The sse_* actions work on server-sent event streams, event by event.
+// When any of them fired, Accept-Encoding is removed from the forwarded
+// request (after the set_headers and remove_headers edits) so the stream
+// comes back uncompressed. The stage engages only for a 2xx response with
+// a body whose media type is text/event-stream and whose every
+// Content-Encoding value is identity; an encoded stream passes through
+// untouched and the terminal event records passthrough "encoded". An
+// engaged stream loses its Content-Length and is sent chunked.
+//
+// The stream is split into blocks as the WHATWG event-stream parser does:
+// lines end in LF, CR LF or CR (a CR at the end of a read is held until
+// the next byte, so a block whose blank line ends in a bare CR waits for
+// the upstream's next byte or end, and a disconnect cut meanwhile discards
+// it), a leading byte order mark is skipped for parsing, and a blank line
+// ends a block. Each byte is inspected once. A block with a data line is a
+// data event; comments and blocks without data are passed on as they come
+// and count for nothing. Blocks are forwarded as the bytes the upstream
+// sent; only whole blocks are dropped, repeated or held back. A client
+// skips a byte order mark only at offset 0 of the body. The stream's
+// leading mark, and the mark of a later block that comes to lead the body
+// (its predecessors were all left out), are written only there: the mark
+// is queued on its own and the block is read without it (sse.Parse), so a
+// duplicate never repeats the mark and the stage counts what a client
+// parses. When the mark is alone on the first line of a later block that
+// comes to lead the body, a client reads it with its line end as a blank
+// line (an empty block, no event), which is queued with it, and the rest
+// as the same event. A mark at the start of a later block
+// that does not lead is forwarded as sent; a client reads it as part of a
+// field name, the same way the stage counts it.
+// One event may use at most sse.MaxEventBytes (1 MiB) of buffer, and all
+// streams of the process together at most 64 MiB; a stream that needs
+// more passes the rest of its bytes through untouched (passthrough
+// "oversize" or "budget"). The buffer starts at 4 KiB and is released on
+// every exit path.
+//
+// For each kind only the first fired action applies. Per data event, in
+// order: sse_strip_done removes the end markers it names, sse_drop leaves
+// the event out, sse_duplicate sends it twice, and sse_delay holds it back
+// first_ms (first event sent) or each_ms (later ones) plus jitter.
+// Randomness comes from its own generator, seeded with
+// fnv64a(bigEndian(seed) || bigEndian(reqID) || "sse"), drawn in the order
+// drop, duplicate (only for a kept event), jitter, so a stream's decisions
+// do not depend on the other body actions. sse_truncate and sse_error act
+// once after_events data events were sent (a duplicate counts once); when
+// both are due at the same count the error is sent first and its end
+// applies. sse_disconnect ends the stream after_ms after the response
+// headers arrived, on an event boundary: a partly read event is not sent.
+// An end of "clean" finishes the chunked body; "abort" closes the
+// connection without the final chunk. A cut that comes after the upstream
+// already ended its stream changes nothing and is not counted, except a
+// disconnect cut that discards an event still held back by a delay: that
+// cut applies with its end.
+//
+// Parameters are fixed when the request arrives. After everything the
+// stage waits on (the upstream, a delay slice, the caller's write) and
+// before its next effect, it checks the current RuleSet: in panic mode
+// the rest of the stream passes through from the next event, which goes
+// out once as it came (a delay in progress ends within about 100 ms, a
+// pending disconnect is canceled, and a duplicate, error event or end not
+// yet begun is not sent); an action whose rule was disabled, deleted,
+// expired or changed stops in the same way, and when none is left the
+// rest passes through (passthrough "panic" or "rule_inactive").
+//
+// Body actions see the stream after the event-stream stage, so
+// corrupt_body, truncate by bytes and delay_body apply to what the client
+// receives. A truncate by bytes that ends on an event boundary learns
+// whether the stream goes on without deciding the next event: it waits
+// for no delay, and only for the upstream's next bytes when nothing is
+// queued, so bytes that sse_strip_done or sse_drop would leave out still
+// count as more. Only on an engaged stream is a probe handed down to the
+// stage through inner truncates; on any other body the probe reads one
+// byte through them. truncate by fraction does not apply to an engaged stream (its
+// length is unknown) and adds a note. With log.capture_bodies, Before is
+// the upstream stream and After what the client received.
+//
+// The terminal event carries an sse field: events in and out, dropped,
+// duplicated and stripped counts, the time events were held back, the
+// injected error, why and how snag ended the stream, and why it passed
+// through. An event, duplicate or injected error counts as sent once its
+// first byte went out, so one a byte action cut off entirely is not
+// counted. A cut does not emit an error event.
+//
 // # Events
 //
 // Every request emits exactly one terminal event, after the response was

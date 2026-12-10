@@ -44,6 +44,7 @@ think they do.
 | HTTP | `http` | `delay`, `abort` (status, body, headers, `Retry-After`), `rate_limit` (token bucket), `delay_body`, `truncate`, `corrupt_body`, `json_mutate`, `set_headers`, `remove_headers`, `drop` |
 | gRPC | `grpc` | `delay`, `abort` (gRPC status code and message), `deadline` (`DEADLINE_EXCEEDED` after the call's own `grpc-timeout`), `reset_stream`, `set_headers`, `remove_headers` |
 | Postgres | `pg` | `pg_error` (any SQLSTATE, at startup or per statement, ERROR or FATAL), `pg_delay`, `pg_terminate` |
+| Event streams (SSE) | `http` | `sse_truncate`, `sse_disconnect`, `sse_delay`, `sse_drop`, `sse_duplicate`, `sse_strip_done` (`data: [DONE]`, `message_stop`, `response.completed`), `sse_error` (OpenAI and Anthropic error events), applied event by event to `text/event-stream` responses such as LLM token streams |
 
 **Matching.** HTTP method, path glob, host glob and header globs; gRPC
 service and method globs and metadata globs; Postgres statement regexp
@@ -67,6 +68,11 @@ statement fingerprint) or per client connection.
   `anthropic-429-rate-limit`, `github-403-secondary-rate-limit`. All but
   `http-slow-response` (a delay of 3 s +/- 500 ms) answer with a simulated
   response marked with an `X-Snag-Simulated: true` header.
+- LLM event streams: `openai-stream-error`, `openai-stream-cut`,
+  `openai-responses-stream-error`, `anthropic-stream-overloaded`,
+  `anthropic-stream-cut`, `llm-stream-slow`. They change only
+  `text/event-stream` responses and mark responses with
+  `X-Snag-Simulated: true`.
 - Postgres SQLSTATE: `serialization_failure` (40001), `deadlock_detected`
   (40P01), `query_canceled` (57014), `lock_not_available` (55P03),
   `read_only_sql_transaction` (25006), `unique_violation` (23505),
@@ -445,6 +451,38 @@ proxy with these three rules (`mobile-3g` starts disabled there). Variations:
   record errors.
 - `profile` works on every protocol and also slows down connections that
   are already open.
+
+### LLM token streams
+
+An LLM client must survive a stream that stops halfway, an error event in
+the middle of an answer and a slow first token. For an HTTP proxy `llm` in
+front of the provider's API (point the SDK's base URL at it):
+
+```yaml
+rules:
+  # One stream in five ends after 5 events, without data: [DONE].
+  - name: stream-cut
+    proxy: llm
+    trigger: { percent: 20 }
+    actions:
+      - sse_strip_done: {}
+      - sse_truncate: { after_events: 5, end: clean }
+
+  # Every 10th stream gets Anthropic's overloaded_error after 3 events.
+  - name: stream-overloaded
+    proxy: llm
+    trigger: { every_nth: 10 }
+    actions:
+      - sse_error: { provider: anthropic, after_events: 3 }
+```
+
+Or apply a preset: `snag preset apply llm-stream-slow --proxy llm` holds
+back the first event 5 s and every later one 250 ms. Only
+`text/event-stream` responses are changed, and snag asks the upstream for
+an uncompressed stream. In CI, `expect: {rules: [{name: stream-cut,
+action: sse_truncate, min_fired: 1}]}` checks that streams were actually
+cut. Every action is described in
+[docs/CONFIG.md](docs/CONFIG.md#event-stream-sse-actions).
 
 ## Pointing an application at snag
 
@@ -881,6 +919,15 @@ hosts, so its control API is locked to the local user by default.
   together at most 16384 routes and 65536 connections (measured: about
   4 MiB and 14 MiB), so a config with many keyed rules cannot multiply
   the per-rule limits.
+- **Event-stream cost.** The upstream decides what an event stream
+  holds, so the `sse_*` actions parse it incrementally, inspecting each
+  byte once however the stream is split into reads, and buffer at most
+  one event of 1 MiB (plus a 32 KiB read) per stream and 64 MiB for all
+  streams of the process together; a stream over either limit passes the
+  rest of its bytes through untouched. Upstream JSON is never decoded:
+  injected error events are encoded from validated configuration values.
+  The buffer and the `sse_disconnect` timer are released when the request
+  ends, however it ends.
 
 **Test tooling.** `scripts/pg-test-server.sh` runs a Postgres superuser
 on `127.0.0.1`, which every local user can connect to, and a superuser can
@@ -944,7 +991,15 @@ loopback API instead.
   `ttl` (which requests see a rule before it expires, or before timed
   panic mode ends); the Retry-After checker (whether a retry is early
   depends on timing, and with `refault` an early retry skips rule
-  evaluation, so later counters and random draws shift).
+  evaluation, so later counters and random draws shift);
+  `sse_disconnect` (where the time-based cut lands); and SSE pass-through
+  for lack of buffer budget (it depends on other concurrent streams). SSE
+  drop, duplicate, jitter, truncate and error placement are
+  deterministic.
+- Event-stream actions need an uncompressed `text/event-stream` response:
+  a stream the upstream compresses anyway passes through untouched. An
+  event over 1 MiB, or more than 64 MiB of buffered events across all
+  streams, passes the rest of that stream through untouched.
 - The Retry-After checker keys deadlines by route (method and path, plus
   the `key_headers` and, with `key_client`, the client IP). Concurrent
   clients that share a key share a deadline, so one client's first
@@ -1195,7 +1250,7 @@ loopback API instead.
 **Not implemented.** snag does not terminate client TLS (no local CA or
 HTTPS interception), has no scenario timelines that chain rules over time
 (only the per-rule `window` trigger), no record and replay, no
-frame-level WebSocket or SSE faults, no per-message faults inside gRPC
+frame-level WebSocket faults, no per-message faults inside gRPC
 streams, no OpenTelemetry export and no kernel-level packet loss.
 
 ## Project layout
@@ -1208,10 +1263,12 @@ internal/events/          events, ring buffer, pub/sub, JSONL sink, statistics, 
 internal/l4/              connection shaping: latency, bandwidth, slicer, stall, reset, limit, corrupt
 internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS
 internal/adapter/         interface between the proxy manager and the protocol adapters
-internal/adapters/httpx/  HTTP/1.1 reverse proxy and HTTP faults
+internal/adapters/httpx/  HTTP/1.1 reverse proxy and HTTP faults, including event-stream (SSE) faults
+internal/sse/             server-sent event splitter (incremental, bounded buffer, process-wide budget)
 internal/adapters/grpcx/  gRPC proxy (h2c in; h2c or TLS out) and gRPC faults
 internal/adapters/pg/     Postgres wire-protocol relay and error injection
 internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres fault bridge
+internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)
 internal/tui/             terminal UI; talks only to pkg/client

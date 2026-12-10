@@ -278,6 +278,14 @@ type Action struct {
 	RedisWatchAbort *Empty            `yaml:"redis_watch_abort,omitempty" json:"redis_watch_abort,omitempty"`
 	RedisDrop       *Empty            `yaml:"redis_drop,omitempty" json:"redis_drop,omitempty"`
 	RedisTerminate  *Empty            `yaml:"redis_terminate,omitempty" json:"redis_terminate,omitempty"`
+	// Event-stream (SSE) actions, see sse.go.
+	SSETruncate   *SSETruncateAction   `yaml:"sse_truncate,omitempty" json:"sse_truncate,omitempty"`
+	SSEDisconnect *SSEDisconnectAction `yaml:"sse_disconnect,omitempty" json:"sse_disconnect,omitempty"`
+	SSEDelay      *SSEDelayAction      `yaml:"sse_delay,omitempty" json:"sse_delay,omitempty"`
+	SSEDrop       *SSEDropAction       `yaml:"sse_drop,omitempty" json:"sse_drop,omitempty"`
+	SSEDuplicate  *SSEDuplicateAction  `yaml:"sse_duplicate,omitempty" json:"sse_duplicate,omitempty"`
+	SSEStripDone  *SSEStripDoneAction  `yaml:"sse_strip_done,omitempty" json:"sse_strip_done,omitempty"`
+	SSEError      *SSEErrorAction      `yaml:"sse_error,omitempty" json:"sse_error,omitempty"`
 }
 
 // actionField maps an action kind to its field index in Action.
@@ -380,6 +388,9 @@ func (k ActionKind) Phase() Phase {
 	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
 		return PhaseCommand
 	}
+	if k.IsSSE() {
+		return PhaseRequest
+	}
 	return ""
 }
 
@@ -419,6 +430,9 @@ func (k ActionKind) protoSet(a *Action) protoSet {
 		return setOf(ProtocolPG)
 	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
 		return setOf(ProtocolRedis)
+	}
+	if k.IsSSE() {
+		return setOf(ProtocolHTTP)
 	}
 	return 0
 }

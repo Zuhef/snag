@@ -97,6 +97,8 @@ export function newActionModel(kind: string): ActionModel {
   }
   if (kind === 'abort') m.values.status = '503';
   if (kind === 'truncate') m.values.fraction = '0.5';
+  if (kind === 'sse_drop' || kind === 'sse_duplicate') m.values.every_nth = '5';
+  if (kind === 'sse_delay') m.values.each_ms = '250';
   return m;
 }
 

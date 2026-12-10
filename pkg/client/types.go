@@ -139,6 +139,24 @@ type (
 	PGErrorAction = rules.PGErrorAction
 	// PGDelayAction delays a Postgres statement.
 	PGDelayAction = rules.PGDelayAction
+	// SSETruncateAction ends an event stream after a number of events.
+	SSETruncateAction = rules.SSETruncateAction
+	// SSEDisconnectAction ends an event stream after a time.
+	SSEDisconnectAction = rules.SSEDisconnectAction
+	// SSEDelayAction holds back the events of an event stream.
+	SSEDelayAction = rules.SSEDelayAction
+	// SSEDropAction leaves out events of an event stream.
+	SSEDropAction = rules.SSEDropAction
+	// SSEDuplicateAction sends events of an event stream twice.
+	SSEDuplicateAction = rules.SSEDuplicateAction
+	// SSEStripDoneAction removes the end-of-stream markers of an event
+	// stream.
+	SSEStripDoneAction = rules.SSEStripDoneAction
+	// SSEErrorAction injects a provider-shaped error event into an event
+	// stream.
+	SSEErrorAction = rules.SSEErrorAction
+	// SSEEnd is how snag ends an event stream: clean or abort.
+	SSEEnd = rules.SSEEnd
 )
 
 // Proxy protocols.
@@ -169,6 +187,12 @@ const (
 	DistNormal  = rules.DistNormal
 )
 
+// How an event-stream fault ends the stream.
+const (
+	SSEEndClean = rules.SSEEndClean
+	SSEEndAbort = rules.SSEEndAbort
+)
+
 // Event and statistics types, re-exported from the event bus.
 type (
 	// Event is one decision or lifecycle record.
@@ -197,6 +221,9 @@ type (
 	// RetryAfterStats counts the Retry-After checker's outcomes of a
 	// proxy (ProxyStats.RetryAfter).
 	RetryAfterStats = events.RetryAfterStats
+	// SSEInfo is what the event-stream stage did to a response
+	// (Event.SSE).
+	SSEInfo = events.SSEInfo
 )
 
 // Event kinds.
