@@ -196,12 +196,15 @@
 // connection without the final chunk. A cut that comes after the upstream
 // already ended its stream changes nothing and is not counted.
 //
-// Parameters are fixed when the request arrives. Between events the stage
-// checks the current RuleSet: in panic mode the rest of the stream passes
-// through at once (a sleeping delay or a pending disconnect ends early);
-// an action whose rule was disabled, deleted, expired or changed stops,
-// and when none is left the rest passes through (passthrough "panic" or
-// "rule_inactive").
+// Parameters are fixed when the request arrives. After everything the
+// stage waits on (the upstream, a delay slice, the caller's write) and
+// before its next effect, it checks the current RuleSet: in panic mode
+// the rest of the stream passes through from the next event, which goes
+// out once as it came (a delay in progress ends within about 100 ms, a
+// pending disconnect is canceled, and a duplicate, error event or end not
+// yet begun is not sent); an action whose rule was disabled, deleted,
+// expired or changed stops in the same way, and when none is left the
+// rest passes through (passthrough "panic" or "rule_inactive").
 //
 // Body actions see the stream after the event-stream stage, so
 // corrupt_body, truncate by bytes and delay_body apply to what the client

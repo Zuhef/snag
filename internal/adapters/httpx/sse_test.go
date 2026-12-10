@@ -3,6 +3,7 @@ package httpx
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -1064,7 +1065,7 @@ func TestSSEDisconnectGatedByRuleExpiry(t *testing.T) {
 }
 
 // A delay that is sleeping stops when its rule expires: the rest of the
-// stream passes through at once.
+// stream passes through, the held event first, within a delay slice.
 func TestSSEDelayStopsAtRuleExpiry(t *testing.T) {
 	up := sseUpstream(t, staticStream(numbered(3)...))
 	e, fc := expiryEngine(t, addrOf(up), expiringRule("200ms", "      - sse_delay: {first_ms: 0, each_ms: 10000}\n"))
@@ -1428,4 +1429,414 @@ func (w *tailWriter) Write(p []byte) (int, error) {
 		w.b = append(w.b[:0], w.b[len(w.b)-64:]...)
 	}
 	return len(p), nil
+}
+
+// gatedSource is an upstream body whose first read waits until release is
+// closed; waiting is closed when that read starts, so the stage is then
+// inside Next, waiting for the upstream.
+type gatedSource struct {
+	r                io.Reader
+	waiting, release chan struct{}
+	once             sync.Once
+}
+
+func newGatedSource(body string) *gatedSource {
+	return &gatedSource{r: strings.NewReader(body), waiting: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gatedSource) Read(p []byte) (int, error) {
+	g.once.Do(func() {
+		close(g.waiting)
+		<-g.release
+	})
+	return g.r.Read(p)
+}
+
+// sseStage builds the event-stream stage of a GET / over src from the
+// rule set hs.rs holds, which stays the stage's live rule set (the
+// harness serves no request here).
+func sseStage(t *testing.T, hs *harness, src io.Reader) (*reqState, *sseReader, *sse.Budget) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+	t.Cleanup(cancel)
+	rs := hs.rs.Load()
+	st := &reqState{ctx: ctx, rs: rs, reqID: 1}
+	for _, fd := range rs.Evaluate(&rules.Facts{Proxy: "web", Protocol: rules.ProtocolHTTP, Phase: rules.PhaseRequest, Method: "GET", Path: "/"}) {
+		for _, a := range fd.Actions {
+			st.addSSEStep(&step{rule: fd.Rule.Name, kind: a.Kind(), act: a})
+		}
+	}
+	if !st.hasSSE() {
+		t.Fatal("no sse step fired")
+	}
+	budget := sse.NewBudget(1 << 20)
+	r := newSSEReader(st, src, hs.rs.Load, budget)
+	st.sse.r = r
+	return st, r, budget
+}
+
+// readStage reads r to its end in reads of n bytes, then finishes the
+// stage as the handler does. It reports a read error or a buffer left
+// reserved: on a pass-through path, one the stage did not release itself
+// once its rest was read (before the handler's cleanup), and on every
+// path one left after the cleanup.
+func readStage(st *reqState, r *sseReader, budget *sse.Budget, n int) (string, events.SSEInfo, error) {
+	var out bytes.Buffer
+	buf := make([]byte, n)
+	var err error
+	for {
+		var k int
+		k, err = r.Read(buf)
+		out.Write(buf[:k])
+		if err != nil {
+			break
+		}
+	}
+	info, _ := st.finishSSE()
+	var held int64
+	if r.pass != nil && !r.finished {
+		held = budget.Used()
+	}
+	st.sseCleanup()
+	if err == io.EOF {
+		err = nil
+	}
+	if held != 0 && err == nil {
+		err = fmt.Errorf("pass-through left %d bytes reserved before cleanup", held)
+	}
+	if u := budget.Used(); u != 0 && err == nil {
+		err = fmt.Errorf("budget holds %d bytes", u)
+	}
+	return out.String(), *info, err
+}
+
+// effective reports whether the request's step of kind k took effect.
+func effective(st *reqState, k rules.ActionKind) bool {
+	for _, s := range st.sse.steps {
+		if s.kind == k && s.effective {
+			return true
+		}
+	}
+	return false
+}
+
+// A change that comes while the stage waits for the upstream's next
+// event applies to that event: it goes out as it came, and the rest of
+// the stream passes through.
+func waitingForUpstream(t *testing.T, rule, body string, change func(hs *harness), passthrough string) {
+	t.Helper()
+	const upstream = "127.0.0.1:9"
+	hs := newHarness(t, upstream, sseRule(rule))
+	src := newGatedSource(body)
+	st, r, budget := sseStage(t, hs, src)
+	type result struct {
+		out  string
+		info events.SSEInfo
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, info, err := readStage(st, r, budget, 32<<10)
+		done <- result{out, info, err}
+	}()
+	select {
+	case <-src.waiting:
+	case <-time.After(waitLimit):
+		t.Fatal("the stage never read the upstream")
+	}
+	change(hs)
+	close(src.release)
+	res := <-done
+	if res.err != nil || res.out != body {
+		t.Fatalf("body %q (want %q) err %v", res.out, body, res.err)
+	}
+	if res.info.Passthrough != passthrough || res.info.EventsIn != 0 || res.info.EventsOut != 0 ||
+		res.info.Dropped != 0 || res.info.Stripped != 0 || res.info.Duplicated != 0 {
+		t.Fatalf("sse %+v", res.info)
+	}
+	for _, s := range st.sse.steps {
+		if s.effective {
+			t.Fatalf("%s took effect", s.kind)
+		}
+	}
+}
+
+func TestSSEPanicWhileWaitingForUpstream(t *testing.T) {
+	for name, c := range map[string]struct{ rule, body string }{
+		"drop":            {"      - sse_drop: {every_nth: 1}\n", "data: 1\n\ndata: 2\n\n"},
+		"drop after mark": {"      - sse_drop: {every_nth: 1}\n", "\ufeffdata: 1\n\ndata: 2\n\n"},
+		"strip":           {"      - sse_strip_done: {markers: [done]}\n", "data: [DONE]\n\n"},
+		"duplicate":       {"      - sse_duplicate: {every_nth: 1}\n", "data: 1\n\ndata: 2\n\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			waitingForUpstream(t, c.rule, c.body, func(hs *harness) { hs.rs.Store(hs.rs.Load().WithPanic(true)) }, "panic")
+		})
+	}
+}
+
+func TestSSERuleRemovedWhileWaitingForUpstream(t *testing.T) {
+	const rule = "      - sse_drop: {every_nth: 1}\n"
+	for name, change := range ruleChanges(t, rule) {
+		t.Run(name, func(t *testing.T) {
+			waitingForUpstream(t, rule, "data: 1\n\ndata: 2\n\n", func(hs *harness) { change(hs, "127.0.0.1:9") }, "rule_inactive")
+		})
+	}
+}
+
+// Panic mode during the only slice of a short delay: the held event goes
+// out once, and nothing after it is duplicated, injected or cut.
+func TestSSEPanicDuringShortDelay(t *testing.T) {
+	up := sseUpstream(t, staticStream(numbered(4)...))
+	hs := newHarness(t, addrOf(up), sseRule("      - sse_delay: {first_ms: 0, each_ms: 100}\n      - sse_duplicate: {every_nth: 1}\n      - sse_error: {provider: anthropic, after_events: 2, end: abort}\n"))
+	resp, err := hs.client.Get(hs.url("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	if line, _ := br.ReadString('\n'); line != "data: 1\n" {
+		t.Fatalf("first: %q", line)
+	}
+	// Event 2 is held back for 100ms from about now.
+	time.Sleep(10 * time.Millisecond)
+	hs.rs.Store(hs.rs.Load().WithPanic(true))
+	rest, err := io.ReadAll(br)
+	if err != nil || string(rest) != "\ndata: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\n" {
+		t.Fatalf("rest %q %v", rest, err)
+	}
+	ev := oneTerminal(t, hs)
+	if ev.SSE.Passthrough != "panic" || ev.SSE.Duplicated != 1 || ev.SSE.ErrorInjected != "" || ev.SSE.Cut != "" || applied(ev, "sse_error") {
+		t.Fatalf("event %+v sse %+v", ev, ev.SSE)
+	}
+}
+
+// Panic mode between two reads of the stage (while the handler writes to
+// the client): an end or an injected error that has not gone out yet is
+// not taken, and the rest of the stream passes through.
+func TestSSEPanicBetweenReads(t *testing.T) {
+	body := strings.Join(numbered(3), "")
+	for name, c := range map[string]struct {
+		rule string
+		kind rules.ActionKind
+	}{
+		"truncate end": {"      - sse_truncate: {after_events: 1, end: abort}\n", rules.KindSSETruncate},
+		"queued error": {"      - sse_error: {provider: anthropic, after_events: 1, end: abort}\n", rules.KindSSEError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hs := newHarness(t, "127.0.0.1:9", sseRule(c.rule))
+			st, r, budget := sseStage(t, hs, strings.NewReader(body))
+			first := len(numbered(1)[0])
+			buf := make([]byte, first)
+			if n, err := r.Read(buf); err != nil || string(buf[:n]) != numbered(1)[0] {
+				t.Fatalf("first read %q %v", buf[:n], err)
+			}
+			hs.rs.Store(hs.rs.Load().WithPanic(true))
+			rest, info, err := readStage(st, r, budget, first)
+			if err != nil || numbered(1)[0]+rest != body {
+				t.Fatalf("rest %q %v", rest, err)
+			}
+			if info.Passthrough != "panic" || info.Cut != "" || info.End != "" || info.ErrorInjected != "" || st.abortAfter || st.sseCut.Load() || effective(st, c.kind) {
+				t.Fatalf("sse %+v abort %v cut %v", info, st.abortAfter, st.sseCut.Load())
+			}
+		})
+	}
+}
+
+// The duplicate's rule is removed while an event is held back by the
+// delay of another rule that stays: the held event goes out once, later
+// ones are delayed and not duplicated.
+func TestSSEDuplicateRuleRemovedDuringDelay(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	delayRule := "  - name: d\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 50}\n"
+	dupRule := "  - name: s\n    proxy: web\n    actions:\n      - sse_duplicate: {every_nth: 1}\n"
+	hs := newHarness(t, upstream, delayRule+dupRule)
+	st, r, budget := sseStage(t, hs, strings.NewReader(strings.Join(numbered(3), "")))
+	buf := make([]byte, 32<<10)
+	// The first read sends event 1 and its copy, and holds event 2 back.
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != "data: 1\n\ndata: 1\n\n" || r.pending == nil || !r.pending.dup {
+		t.Fatalf("first read %q %v", buf[:n], err)
+	}
+	recompileRules(t, hs, upstream, delayRule)
+	rest, info, err := readStage(st, r, budget, len(buf))
+	if err != nil || rest != "data: 2\n\ndata: 3\n\n" {
+		t.Fatalf("rest %q %v", rest, err)
+	}
+	if info.Passthrough != "" || info.Duplicated != 1 || info.EventsOut != 4 || info.DelayedMS < 90 || !effective(st, rules.KindSSEDelay) {
+		t.Fatalf("sse %+v", info)
+	}
+}
+
+// The delay's rule is removed while an event is held back and another
+// rule's step stays: the held event goes out without waiting, and the
+// delay took no effect.
+func TestSSEDelayRuleRemovedWhileHeld(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	delayRule := "  - name: d\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 100}\n"
+	dupRule := "  - name: s\n    proxy: web\n    actions:\n      - sse_duplicate: {every_nth: 1}\n"
+	hs := newHarness(t, upstream, delayRule+dupRule)
+	st, r, budget := sseStage(t, hs, strings.NewReader(strings.Join(numbered(3), "")))
+	buf := make([]byte, 32<<10)
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != "data: 1\n\ndata: 1\n\n" || r.pending == nil || r.pending.delay == 0 {
+		t.Fatalf("first read %q %v", buf[:n], err)
+	}
+	recompileRules(t, hs, upstream, dupRule)
+	rest, info, err := readStage(st, r, budget, len(buf))
+	if err != nil || rest != "data: 2\n\ndata: 2\n\ndata: 3\n\ndata: 3\n\n" {
+		t.Fatalf("rest %q %v", rest, err)
+	}
+	if info.Passthrough != "" || info.DelayedMS != 0 || info.Duplicated != 3 || effective(st, rules.KindSSEDelay) {
+		t.Fatalf("sse %+v", info)
+	}
+}
+
+// A step's rule is removed while its copy or error event waits in the
+// queue between two reads, and another rule's step stays: what has not
+// begun going out is not sent; a truncate due at the same count takes
+// the error's place.
+func TestSSEStepRemovedBetweenReads(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	body := strings.Join(numbered(3), "")
+	first := numbered(1)[0]
+	for name, c := range map[string]struct {
+		removed, kept, rest string
+		check               func(st *reqState, info events.SSEInfo) bool
+	}{
+		"queued duplicate": {
+			removed: "  - name: s\n    proxy: web\n    actions:\n      - sse_duplicate: {every_nth: 1}\n",
+			kept:    "  - name: k\n    proxy: web\n    actions:\n      - sse_drop: {every_nth: 1000}\n",
+			rest:    "data: 2\n\ndata: 3\n\n",
+			check: func(st *reqState, info events.SSEInfo) bool {
+				return info.Duplicated == 0 && info.EventsOut == 3 && info.Passthrough == "" && !effective(st, rules.KindSSEDuplicate)
+			},
+		},
+		"error before truncate": {
+			removed: "  - name: e\n    proxy: web\n    actions:\n      - sse_error: {provider: anthropic, after_events: 1, end: abort}\n",
+			kept:    "  - name: k\n    proxy: web\n    actions:\n      - sse_truncate: {after_events: 1, end: clean}\n",
+			rest:    "",
+			check: func(st *reqState, info events.SSEInfo) bool {
+				return info.ErrorInjected == "" && info.Cut == "events" && info.End == "clean" && !st.abortAfter &&
+					effective(st, rules.KindSSETruncate) && !effective(st, rules.KindSSEError)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hs := newHarness(t, upstream, c.removed+c.kept)
+			st, r, budget := sseStage(t, hs, strings.NewReader(body))
+			buf := make([]byte, len(first))
+			if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || len(r.queue) == 0 {
+				t.Fatalf("first read %q %v queue %d", buf[:n], err, len(r.queue))
+			}
+			recompileRules(t, hs, upstream, c.kept)
+			rest, info, err := readStage(st, r, budget, len(first))
+			if err != nil || rest != c.rest || !c.check(st, info) {
+				t.Fatalf("rest %q %v sse %+v abort %v", rest, err, info, st.abortAfter)
+			}
+		})
+	}
+}
+
+// moreThenRest asks r.more() as an outer truncate does at its cut and
+// checks that it only looks ahead: it returns well within limit (no delay
+// is waited), counts no event, and when it reports more the next read
+// returns bytes. It returns the answer and the rest of the stream, read
+// as readStage reads it after more().
+func moreThenRest(t *testing.T, st *reqState, r *sseReader, budget *sse.Budget, n int, limit time.Duration) (bool, string, events.SSEInfo, error) {
+	t.Helper()
+	out := r.info.EventsOut
+	start := time.Now()
+	more, err := r.more()
+	if took := time.Since(start); took >= limit {
+		t.Errorf("more took %v (limit %v)", took, limit)
+	}
+	if r.info.EventsOut != out {
+		t.Errorf("more counted %d events", r.info.EventsOut-out)
+	}
+	var next []byte
+	if more {
+		if err != nil {
+			t.Errorf("more true with error %v", err)
+		}
+		buf := make([]byte, n)
+		k, rerr := r.Read(buf)
+		if k == 0 {
+			t.Errorf("more reported bytes, the next read returned none (%v)", rerr)
+		}
+		next = buf[:k]
+	}
+	rest, info, rerr := readStage(st, r, budget, n)
+	return more, string(next) + rest, info, rerr
+}
+
+// The duplicate's rule is removed while its copy waits in the queue, not
+// begun, at the end of the stream: more() sees the copy withdrawn and
+// reports that nothing follows, without taking a byte.
+func TestSSEMoreAfterDuplicateRemoved(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	dupRule := "  - name: s\n    proxy: web\n    actions:\n      - sse_duplicate: {every_nth: 1}\n"
+	kept := "  - name: k\n    proxy: web\n    actions:\n      - sse_drop: {every_nth: 1000}\n"
+	hs := newHarness(t, upstream, dupRule+kept)
+	first := numbered(1)[0]
+	st, r, budget := sseStage(t, hs, strings.NewReader(first))
+	buf := make([]byte, len(first))
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || len(r.queue) != 1 {
+		t.Fatalf("first read %q %v queue %d", buf[:n], err, len(r.queue))
+	}
+	recompileRules(t, hs, upstream, kept)
+	more, rest, info, err := moreThenRest(t, st, r, budget, len(first), 50*time.Millisecond)
+	if more || err != nil || rest != "" {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if info.Duplicated != 0 || info.EventsOut != 1 || info.Passthrough != "" || effective(st, rules.KindSSEDuplicate) {
+		t.Fatalf("sse %+v", info)
+	}
+}
+
+// The truncate's rule is removed during the write that follows the
+// event its end is due after, and a delay of another rule stays: more()
+// sees the end withdrawn and reports the next event without deciding it
+// (no delay waited, nothing counted, no byte taken); the stream then goes
+// on complete, not cut.
+func TestSSEMoreAfterEndRemoved(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	trRule := "  - name: e\n    proxy: web\n    actions:\n      - sse_truncate: {after_events: 1, end: abort}\n"
+	kept := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n"
+	hs := newHarness(t, upstream, trRule+kept)
+	body := strings.Join(numbered(2), "")
+	st, r, budget := sseStage(t, hs, strings.NewReader(body))
+	buf := make([]byte, 64)
+	first := numbered(1)[0]
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || !r.endPending {
+		t.Fatalf("first read %q %v end %v", buf[:n], err, r.endPending)
+	}
+	recompileRules(t, hs, upstream, kept)
+	more, rest, info, err := moreThenRest(t, st, r, budget, 64, 100*time.Millisecond)
+	if !more || err != nil || first+rest != body {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if info.Cut != "" || info.End != "" || info.EventsOut != 2 || info.Passthrough != "" || st.abortAfter || st.sseCut.Load() || effective(st, rules.KindSSETruncate) {
+		t.Fatalf("sse %+v abort %v cut %v", info, st.abortAfter, st.sseCut.Load())
+	}
+}
+
+// With an end due and nothing queued or held, more() takes the end
+// itself, as a read would have, and never reads on into the next event
+// (no delay waited, nothing counted, no byte taken).
+func TestSSEMoreTakesDueEnd(t *testing.T) {
+	const upstream = "127.0.0.1:9"
+	trRule := "  - name: e\n    proxy: web\n    actions:\n      - sse_truncate: {after_events: 1, end: abort}\n"
+	kept := "  - name: k\n    proxy: web\n    actions:\n      - sse_delay: {first_ms: 0, each_ms: 200}\n"
+	hs := newHarness(t, upstream, trRule+kept)
+	st, r, budget := sseStage(t, hs, strings.NewReader(strings.Join(numbered(2), "")))
+	buf := make([]byte, 64)
+	first := numbered(1)[0]
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != first || !r.endPending {
+		t.Fatalf("first read %q %v end %v", buf[:n], err, r.endPending)
+	}
+	more, rest, info, err := moreThenRest(t, st, r, budget, 64, 100*time.Millisecond)
+	if more || err != nil || rest != "" {
+		t.Fatalf("more %v rest %q %v", more, rest, err)
+	}
+	if info.Cut != "events" || info.End != "abort" || info.EventsOut != 1 || !st.abortAfter || !effective(st, rules.KindSSETruncate) {
+		t.Fatalf("sse %+v abort %v", info, st.abortAfter)
+	}
 }

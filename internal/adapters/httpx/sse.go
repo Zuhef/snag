@@ -30,7 +30,8 @@ const (
 	// process; streams that cannot grow their buffer pass through.
 	sseBudgetBytes = 64 << 20
 	// sseSleepSlice is the longest uninterrupted part of an event delay:
-	// between slices the stage looks for rule changes and panic mode.
+	// after each slice, the last one included, the stage looks for rule
+	// changes and panic mode.
 	sseSleepSlice = 100 * time.Millisecond
 )
 
@@ -379,20 +380,40 @@ func (r *sseReader) count(k sseOutKind) {
 // truncate that ends on an event boundary asks it. It never decides the
 // next event: bytes queued or held back by a delay count as more (the
 // delay is not waited), and otherwise it waits only for the upstream's
-// next bytes or its end. When nothing follows, Read runs so that an end
-// already due (sse_truncate, sse_error, the disconnect timer) takes
-// effect as it would have.
+// next bytes or its end. An end already due (sse_truncate, sse_error,
+// the disconnect timer) takes effect as a read would have made it.
+//
+// The live check comes first, as in Read: a rule change or panic mode
+// that came during the caller's write withdraws a queued copy or error
+// event, or an end, before the answer. The rules are checked only there.
+// When nothing is queued or held back, an end still due after it is
+// taken here, not by a Read whose own check could withdraw it and read
+// on into the next event. Read runs only when the stage passes through,
+// where the probe reads one raw byte past the cut (that byte is not
+// handed out later), or when nothing is queued or held back and the
+// splitter has no byte left, so that Next ends without a block (the
+// upstream's end or error, or a pass-through when no buffer could be
+// reserved). A held event counts as more even when the disconnect timer
+// has cut meanwhile; the next Read then ends the stream.
 func (r *sseReader) more() (bool, error) {
-	if !r.started && r.pass == nil && !r.endPending && !r.st.sseCut.Load() && r.liveCheck() {
+	if r.pass == nil && !r.finished && !r.st.sseCut.Load() && r.liveCheck() && !r.started && !r.endPending {
 		r.started = true
 		r.cutAt(0)
 	}
 	if len(r.queue) > 0 || r.pending != nil {
 		return true, nil
 	}
-	if r.pass == nil && !r.endPending && !r.st.sseCut.Load() {
-		if ok, _ := r.sp.More(); ok && !r.st.sseCut.Load() {
-			return true, nil
+	if r.pass == nil {
+		if !r.endPending && !r.st.sseCut.Load() {
+			if ok, _ := r.sp.More(); ok && !r.st.sseCut.Load() {
+				return true, nil
+			}
+		}
+		if r.endPending || r.st.sseCut.Load() {
+			if !r.endPending {
+				r.cutByTimer()
+			}
+			return false, r.finish()
 		}
 	}
 	var one [1]byte
@@ -407,6 +428,14 @@ func (r *sseReader) Read(p []byte) (int, error) {
 	}
 	n := 0
 	for {
+		// The caller's write, the upstream or a delay may have blocked
+		// since the last check: look for rule changes and panic mode
+		// before the next effect (a queued copy or error event, an end).
+		// A cut by the timer stands: its timer checked the rules itself
+		// and canceled the upstream request.
+		if r.pass == nil && !r.finished && !r.st.sseCut.Load() {
+			r.liveCheck()
+		}
 		n += r.drain(p[n:])
 		if n == len(p) {
 			return n, nil
@@ -422,9 +451,6 @@ func (r *sseReader) Read(p []byte) (int, error) {
 		}
 		if r.st.sseCut.Load() {
 			r.cutByTimer()
-			continue
-		}
-		if !r.liveCheck() {
 			continue
 		}
 		if r.pending != nil {
@@ -474,6 +500,13 @@ func (r *sseReader) Read(p []byte) (int, error) {
 				return n, nil // the error comes again on the next call
 			}
 			return 0, err
+		}
+		if !r.liveCheck() {
+			// The rules changed or panic mode came while Next waited for
+			// the upstream: the block goes out as it came, uncounted,
+			// and the rest of the stream after it.
+			r.push(sseOut{b: b.Raw})
+			continue
 		}
 		if !r.wrote && bytes.HasPrefix(b.Raw, byteOrderMark) {
 			// The block starts the body, where a client skips a byte
@@ -616,7 +649,39 @@ func (r *sseReader) liveCheck() bool {
 	if r.disc != nil && r.disc.off {
 		r.st.sse.stopTimer()
 	}
+	r.takeBack(false)
 	return true
+}
+
+// takeBack withdraws the effects not taken yet of the steps that stopped,
+// or of every step when all is set (the stage stops): a queued copy or
+// error event none of whose bytes went out, and an end that has not
+// begun. An entry that started going out is finished, as it is not an
+// event boundary. A cut by the timer has begun: it canceled the upstream
+// request. While the stage goes on, an end still due at the same count
+// (sse_truncate behind a withdrawn sse_error) takes the withdrawn one's
+// place.
+func (r *sseReader) takeBack(all bool) {
+	off := func(ss *sseStep) bool { return all || !ss.on() }
+	q := r.queue[:0]
+	for _, o := range r.queue {
+		if o.kind == outDup && off(r.dup) || o.kind == outError && off(r.errS) {
+			continue
+		}
+		q = append(q, o)
+	}
+	clear(r.queue[len(q):])
+	r.queue = q
+	if r.endPending && !r.finished && !r.st.sseCut.Load() && r.endStep != nil && off(r.endStep) {
+		r.endPending = false
+		r.endStep = nil
+		r.endMode = ""
+		r.endCut = ""
+		r.injected = false
+		if !all && r.started {
+			r.cutAt(r.delivered)
+		}
+	}
 }
 
 // toPass stops the stage: the rest of the stream passes through as it
@@ -628,6 +693,7 @@ func (r *sseReader) toPass(reason string) {
 	if reason == ssePassPanic || reason == ssePassInactive {
 		r.st.sse.stopTimer()
 	}
+	r.takeBack(true)
 	if p := r.pending; p != nil {
 		r.push(sseOut{b: p.raw, kind: outEvent})
 		r.pending = nil
@@ -695,7 +761,7 @@ func (r *sseReader) deliver() {
 	p := r.pending
 	r.pending = nil
 	r.push(sseOut{b: p.raw, kind: outEvent})
-	if p.dup {
+	if p.dup && r.dup.on() {
 		r.push(sseOut{b: p.raw, kind: outDup})
 	}
 	r.delivered++
@@ -703,11 +769,13 @@ func (r *sseReader) deliver() {
 }
 
 // wait sleeps d in slices, stopping early when the client goes away, the
-// timer cuts the stream or a rule change stops the delay. It returns the
-// client's error when the client went away.
+// timer cuts the stream or a rule change stops the delay. Every slice,
+// the last one included, ends with a live check, so the held event's
+// fate is decided by the rules as they are when the delay ends. It
+// returns the client's error when the client went away.
 func (r *sseReader) wait(d time.Duration) error {
-	if d <= 0 {
-		return nil
+	if d <= 0 || !r.delay.on() {
+		return nil // no delay, or its rule stopped since the event was held
 	}
 	start := time.Now()
 	defer func() {
@@ -729,11 +797,11 @@ func (r *sseReader) wait(d time.Duration) error {
 			return nil
 		case <-t.C:
 		}
-		left := d - time.Since(start)
-		if left <= 0 {
+		if !r.liveCheck() || !r.delay.on() {
 			return nil
 		}
-		if !r.liveCheck() || !r.delay.on() {
+		left := d - time.Since(start)
+		if left <= 0 {
 			return nil
 		}
 		t.Reset(min(left, sseSleepSlice))

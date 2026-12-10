@@ -160,7 +160,8 @@ func TestSSEPresetsAndLog(t *testing.T) {
 }
 
 // TestSSEPanicMidStream: panic mode turned on while events are held back
-// passes the rest of the stream through at once.
+// passes the rest of the stream through, the held event first, within a
+// delay slice.
 func TestSSEPanicMidStream(t *testing.T) {
 	up := startSSEUpstream(t, 6, 0)
 	snag := startSnag(t, httpProxyConfig(3, up.Addr(), `

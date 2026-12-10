@@ -600,11 +600,15 @@ ends the stream), which tells whether an LF belongs to that line end; an
 `sse_disconnect` cut that comes first discards the held event.
 
 While a stream is open. The parameters are those of when the request
-arrived. Turning panic mode on passes the rest of every stream through at
-once, ending a delay in progress and cancelling a pending
-`sse_disconnect`. When a rule is disabled, deleted, expires or is changed,
-its actions stop applying to open streams; when none is left the rest
-passes through (`passthrough: panic` or `rule_inactive`).
+arrived. Turning panic mode on passes the rest of every stream through
+from the next event: that event (one held back by a delay, too) goes out
+once, as the upstream sent it, an event already partly sent is finished,
+and a duplicate, error event or end that has not begun is not sent. A
+delay in progress ends within about 100 ms, and a pending `sse_disconnect`
+is cancelled. When a rule is disabled, deleted, expires or is changed, its
+actions stop applying to open streams from the next event in the same
+way; when none is left the rest passes through (`passthrough: panic` or
+`rule_inactive`).
 
 Determinism. Drop, duplicate and jitter draws come from a generator of
 their own, seeded from the config's `seed` and the request ID, in the
