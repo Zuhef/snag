@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -166,6 +167,90 @@ func TestRedisTableExact(t *testing.T) {
 	got[0].Code = "X"
 	if p, _ := Redis(got[0].Name); p.Code == "X" {
 		t.Error("RedisPresets() leaked internal storage")
+	}
+}
+
+func TestMySQLTableExact(t *testing.T) {
+	// Errno and SQLSTATE as the server sends them, the message in its format with snag as the placeholder;
+	// phase, rollback and close are snag's. Startup errors go before the greeting and carry no SQLSTATE.
+	want := []MySQLPreset{
+		{Name: "mysql_deadlock", Errno: 1213, SQLState: "40001", Phase: "statement", Rollback: true,
+			Message: "Deadlock found when trying to get lock; try restarting transaction"},
+		{Name: "mysql_lock_wait_timeout", Errno: 1205, SQLState: "HY000", Phase: "statement",
+			Message: "Lock wait timeout exceeded; try restarting transaction"},
+		{Name: "mysql_duplicate_entry", Errno: 1062, SQLState: "23000", Phase: "statement",
+			Message: "Duplicate entry 'snag' for key 'PRIMARY'"},
+		{Name: "mysql_table_full", Errno: 1114, SQLState: "HY000", Phase: "statement",
+			Message: "The table 'snag' is full"},
+		{Name: "mysql_read_only", Errno: 1290, SQLState: "HY000", Phase: "statement",
+			Message: "The MySQL server is running with the --read-only option so it cannot execute this statement"},
+		{Name: "mysql_read_only_transaction", Errno: 1792, SQLState: "25006", Phase: "statement",
+			Message: "Cannot execute statement in a READ ONLY transaction."},
+		{Name: "mysql_query_interrupted", Errno: 1317, SQLState: "70100", Phase: "statement",
+			Message: "Query execution was interrupted"},
+		{Name: "mysql_max_execution_time", Errno: 3024, SQLState: "HY000", Phase: "statement",
+			Message: "Query execution was interrupted, maximum statement execution time exceeded"},
+		{Name: "mysql_server_shutdown", Errno: 1053, SQLState: "08S01", Phase: "statement", Close: true,
+			Message: "Server shutdown in progress"},
+		{Name: "mysql_too_many_connections", Errno: 1040, Phase: "startup", Message: "Too many connections"},
+		{Name: "mysql_host_not_allowed", Errno: 1130, Phase: "startup",
+			Message: "Host 'snag' is not allowed to connect to this MySQL server"},
+	}
+	got := MySQLPresets()
+	if len(got) != len(want) {
+		t.Fatalf("got %d mysql presets, want %d", len(got), len(want))
+	}
+	name := regexp.MustCompile(`^mysql_[a-z_]+$`)
+	for i, w := range want {
+		g := got[i]
+		if g.Description == "" {
+			t.Errorf("%s: empty description", g.Name)
+		}
+		g.Description = ""
+		if g != w {
+			t.Errorf("mysql preset %d = %+v, want %+v", i, g, w)
+		}
+		if !name.MatchString(g.Name) {
+			t.Errorf("%s: name is not mysql_<snake_case>", g.Name)
+		}
+		if len(g.Message) > 512 {
+			t.Errorf("%s: message %d bytes", g.Name, len(g.Message))
+		}
+		if p, ok := MySQL(w.Name); !ok || p != got[i] {
+			t.Errorf("MySQL(%q) = %+v, %v", w.Name, p, ok)
+		}
+		// No other family uses the name.
+		_, n := Network(w.Name)
+		_, h := HTTP(w.Name)
+		_, p := PG(w.Name)
+		_, r := Redis(w.Name)
+		if n || h || p || r {
+			t.Errorf("%s: name also used by another family", w.Name)
+		}
+	}
+	if p, _ := MySQL("mysql_lock_wait_timeout"); !strings.Contains(p.Description, "innodb_rollback_on_timeout") {
+		t.Errorf("mysql_lock_wait_timeout description does not name innodb_rollback_on_timeout: %q", p.Description)
+	}
+	if MySQLPhaseStatement != "statement" || MySQLPhaseStartup != "startup" || KindMySQL != "mysql" {
+		t.Fatal("mysql kind or phase constants changed")
+	}
+	if _, ok := MySQL("deadlock"); ok {
+		t.Error("MySQL(deadlock) found a preset without the family prefix")
+	}
+	js, err := json.Marshal([]MySQLPreset{got[0], got[9]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJS := `[{"name":"mysql_deadlock","errno":1213,"sqlstate":"40001","phase":"statement","rollback":true,` +
+		`"message":"Deadlock found when trying to get lock; try restarting transaction","description":` +
+		strconv.Quote(got[0].Description) + `},{"name":"mysql_too_many_connections","errno":1040,"phase":"startup",` +
+		`"message":"Too many connections","description":` + strconv.Quote(got[9].Description) + `}]`
+	if string(js) != wantJS {
+		t.Errorf("JSON:\n%s\nwant\n%s", js, wantJS)
+	}
+	got[0].Errno = 1
+	if p, _ := MySQL(got[0].Name); p.Errno == 1 {
+		t.Error("MySQLPresets() leaked internal storage")
 	}
 }
 

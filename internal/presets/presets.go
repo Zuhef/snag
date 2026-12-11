@@ -1,6 +1,6 @@
 // Package presets holds the static preset data used by snag: network
-// profiles, HTTP fault presets, Postgres SQLSTATE presets and Redis error
-// presets.
+// profiles, HTTP fault presets, Postgres SQLSTATE presets, Redis error
+// presets and MySQL error presets.
 //
 // The package is data only. It does not import internal/rules (which
 // imports this package); HTTP presets therefore carry their rule
@@ -21,6 +21,7 @@ const (
 	KindHTTP    Kind = "http"
 	KindPG      Kind = "pg"
 	KindRedis   Kind = "redis"
+	KindMySQL   Kind = "mysql"
 )
 
 // NetworkProfile is a named link profile. RTT is a full round-trip time;
@@ -288,6 +289,65 @@ var redisPresets = []RedisPreset{
 		Phase: RedisPhaseStartup, Description: "maxclients reached; connection refused"},
 }
 
+// MySQL preset phases: statement errors answer one statement, startup
+// errors are written before the server greeting and close the connection.
+const (
+	MySQLPhaseStatement = "statement"
+	MySQLPhaseStartup   = "startup"
+)
+
+// MySQLPreset is a named MySQL error preset. Errno and SQLState are the
+// server's; Message follows the server's message format with "snag" filling
+// its placeholders (mysql_duplicate_entry uses the MariaDB key wording
+// 'PRIMARY'; mysqld 8.0 writes 'table.PRIMARY'). Startup errors precede
+// the greeting and carry no SQLSTATE.
+// Rollback means the error ends the transaction (snag sends a ROLLBACK
+// first) and Close that the connection is closed after it.
+type MySQLPreset struct {
+	Name        string `json:"name"`
+	Errno       int    `json:"errno"`
+	SQLState    string `json:"sqlstate,omitempty"`
+	Phase       string `json:"phase"`
+	Rollback    bool   `json:"rollback,omitempty"`
+	Close       bool   `json:"close,omitempty"`
+	Message     string `json:"message"`
+	Description string `json:"description"`
+}
+
+// The mysql_ prefix keeps these names apart from the Postgres presets,
+// which took the plain names (deadlock_detected, too_many_connections).
+var mysqlPresets = []MySQLPreset{
+	{Name: "mysql_deadlock", Errno: 1213, SQLState: "40001", Phase: MySQLPhaseStatement, Rollback: true,
+		Message:     "Deadlock found when trying to get lock; try restarting transaction",
+		Description: "Tests retry logic; the transaction is rolled back"},
+	{Name: "mysql_lock_wait_timeout", Errno: 1205, SQLState: "HY000", Phase: MySQLPhaseStatement,
+		Message: "Lock wait timeout exceeded; try restarting transaction",
+		Description: "Only the statement fails, as with the default innodb_rollback_on_timeout=OFF; " +
+			"set rollback: true to model ON"},
+	{Name: "mysql_duplicate_entry", Errno: 1062, SQLState: "23000", Phase: MySQLPhaseStatement,
+		Message: "Duplicate entry 'snag' for key 'PRIMARY'", Description: "App-level conflict handling"},
+	{Name: "mysql_table_full", Errno: 1114, SQLState: "HY000", Phase: MySQLPhaseStatement,
+		Message: "The table 'snag' is full", Description: "Disk or table size limit reached"},
+	{Name: "mysql_read_only", Errno: 1290, SQLState: "HY000", Phase: MySQLPhaseStatement,
+		Message:     "The MySQL server is running with the --read-only option so it cannot execute this statement",
+		Description: "Writes hitting a replica after failover"},
+	{Name: "mysql_read_only_transaction", Errno: 1792, SQLState: "25006", Phase: MySQLPhaseStatement,
+		Message:     "Cannot execute statement in a READ ONLY transaction.",
+		Description: "Writes inside START TRANSACTION READ ONLY"},
+	{Name: "mysql_query_interrupted", Errno: 1317, SQLState: "70100", Phase: MySQLPhaseStatement,
+		Message: "Query execution was interrupted", Description: "KILL QUERY from an operator or tool"},
+	{Name: "mysql_max_execution_time", Errno: 3024, SQLState: "HY000", Phase: MySQLPhaseStatement,
+		Message:     "Query execution was interrupted, maximum statement execution time exceeded",
+		Description: "max_execution_time reached by a SELECT"},
+	{Name: "mysql_server_shutdown", Errno: 1053, SQLState: "08S01", Phase: MySQLPhaseStatement, Close: true,
+		Message: "Server shutdown in progress", Description: "Failover / restart mid-session; the connection is closed"},
+	{Name: "mysql_too_many_connections", Errno: 1040, Phase: MySQLPhaseStartup,
+		Message: "Too many connections", Description: "max_connections reached; connection refused"},
+	{Name: "mysql_host_not_allowed", Errno: 1130, Phase: MySQLPhaseStartup,
+		Message:     "Host 'snag' is not allowed to connect to this MySQL server",
+		Description: "Account host mismatch; connection refused"},
+}
+
 // Network returns the network profile with the given name.
 func Network(name string) (NetworkProfile, bool) {
 	for _, p := range networkProfiles {
@@ -346,6 +406,21 @@ func Redis(name string) (RedisPreset, bool) {
 // RedisPresets returns all Redis presets in table order.
 func RedisPresets() []RedisPreset {
 	return append([]RedisPreset(nil), redisPresets...)
+}
+
+// MySQL returns the MySQL preset with the given name.
+func MySQL(name string) (MySQLPreset, bool) {
+	for _, p := range mysqlPresets {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return MySQLPreset{}, false
+}
+
+// MySQLPresets returns all MySQL presets in table order.
+func MySQLPresets() []MySQLPreset {
+	return append([]MySQLPreset(nil), mysqlPresets...)
 }
 
 // Catalog is the full preset listing served by the control API.

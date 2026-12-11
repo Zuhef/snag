@@ -33,8 +33,8 @@ const MaxDetailBytes = 512
 
 // Event is one decision or lifecycle record. The Bus always assigns Seq
 // (strictly increasing) and assigns Time when it is zero. It bounds and
-// cleans Detail (MaxDetailBytes), Path (MaxPathBytes), Method and SQLState
-// (MaxFieldBytes) and the Redis fields (MaxRedisKeyBytes,
+// cleans Detail (MaxDetailBytes), Path (MaxPathBytes), Method, SQLState and
+// the MySQL strings (MaxFieldBytes) and the Redis fields (MaxRedisKeyBytes,
 // MaxRedisFieldBytes, MaxRedisKeys), and clamps DurMS to [0, MaxDurMS].
 type Event struct {
 	Seq      uint64    `json:"seq"`
@@ -82,6 +82,10 @@ type Event struct {
 	// event-stream response an sse_* action worked on, or declined to
 	// (see SSEInfo.Passthrough). Publish treats it as immutable.
 	SSE *SSEInfo `json:"sse,omitempty"`
+	// MySQL is set on the terminal event of a MySQL statement and on a
+	// MySQL startup fault. Publish copies it and caps its strings (see
+	// MaxFieldBytes).
+	MySQL *MySQLInfo `json:"mysql,omitempty"`
 }
 
 // SSEInfo is what the event-stream stage did to a response. Counts are of
@@ -154,6 +158,22 @@ type RedisInfo struct {
 	// command on: "subscribe", "monitor", "client_reply", "replication",
 	// "inline", "framing" or "unsolicited".
 	Passthrough string `json:"passthrough,omitempty"`
+}
+
+// MySQLInfo describes a MySQL statement's terminal event or a MySQL
+// startup fault. It never holds statement text, parameters or anything
+// from the connection phase.
+type MySQLInfo struct {
+	// Command is "query", "execute" or "startup".
+	Command string `json:"command"`
+	// Errno is the error number sent to the client.
+	Errno int `json:"errno,omitempty"`
+	// Rollback is set when snag decided to roll the transaction back
+	// before answering (rollback: true or a faulted COMMIT).
+	Rollback bool `json:"rollback,omitempty"`
+	// Skipped is why an error action was not applied: "long_data",
+	// "bind_budget" or "unclassified". Only the first reason is kept.
+	Skipped string `json:"skipped,omitempty"`
 }
 
 // FormatEarlyMS formats how early a retry came (RetryAfterInfo.EarlyMS)

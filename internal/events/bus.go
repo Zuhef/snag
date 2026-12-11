@@ -27,7 +27,8 @@ const (
 const (
 	// MaxPathBytes bounds Event.Path.
 	MaxPathBytes = 2048
-	// MaxFieldBytes bounds Event.Method and Event.SQLState.
+	// MaxFieldBytes bounds Event.Method, Event.SQLState and the MySQLInfo
+	// strings.
 	MaxFieldBytes = 256
 	// MaxRedisKeyBytes bounds RedisInfo.Key, the length EscapeKey
 	// produces at most.
@@ -211,20 +212,22 @@ func NewBus(opts Options) (*Bus, error) {
 // (see MaxPathBytes and MaxFieldBytes), sanitizes DurMS (NaN or negative
 // become 0, values above MaxDurMS, including +Inf, become MaxDurMS),
 // caps and cleans the RedisInfo strings the same way (MaxRedisKeyBytes,
-// MaxRedisFieldBytes) and clamps its Keys to [0, MaxRedisKeys],
-// stores the event in the ring, updates statistics, delivers it to every
-// matching subscriber whose buffer has room (others count a drop) and
-// queues it for the file sink. Proxy and Protocol are kept as given.
+// MaxRedisFieldBytes) and clamps its Keys to [0, MaxRedisKeys], caps
+// and cleans the MySQLInfo strings to MaxFieldBytes, stores the event
+// in the ring, updates statistics, delivers it to every matching
+// subscriber whose buffer has room (others count a drop) and queues it
+// for the file sink. Proxy and Protocol are kept as given.
 // Captured bodies count against byte budgets (see MaxRingBodyBytes): a
 // holder over its budget gets a placeholder instead of an older body.
 // Applied is cut to its first MaxApplied entries and AppliedOmitted set to
 // the number removed (any caller value is replaced); statistics still
 // count every entry, but filters only see the kept ones.
 //
-// Publish copies e.Applied, e.Body and e.Redis, so the caller may reuse them;
-// e.RetryAfter and e.SSE are kept as given and must not be modified
-// afterwards. The event delivered to subscribers and returned by Recent is
-// shared and must be treated as read-only. Publish after Close does nothing.
+// Publish copies e.Applied, e.Body, e.Redis and e.MySQL, so the caller may
+// reuse them; e.RetryAfter and e.SSE are kept as given and must not be
+// modified afterwards. The event delivered to subscribers and returned
+// by Recent is shared and must be treated as read-only. Publish after
+// Close does nothing.
 func (b *Bus) Publish(e Event) {
 	e.Detail = TruncateDetail(e.Detail)
 	e.Path = truncateClean(e.Path, MaxPathBytes)
@@ -259,6 +262,12 @@ func (b *Bus) Publish(e Event) {
 		ri.Reply = truncateClean(ri.Reply, MaxRedisFieldBytes)
 		ri.Passthrough = truncateClean(ri.Passthrough, MaxRedisFieldBytes)
 		e.Redis = &ri
+	}
+	if e.MySQL != nil {
+		mi := *e.MySQL
+		mi.Command = truncateClean(mi.Command, MaxFieldBytes)
+		mi.Skipped = truncateClean(mi.Skipped, MaxFieldBytes)
+		e.MySQL = &mi
 	}
 
 	b.mu.Lock()
