@@ -27,6 +27,9 @@ const (
 	EnvAPI = "SNAG_API"
 	// EnvToken names the environment variable holding the API token.
 	EnvToken = "SNAG_TOKEN"
+	// EnvAPIHost names the environment variable holding a Host header
+	// override (see WithHostHeader).
+	EnvAPIHost = "SNAG_API_HOST"
 	// DefaultTimeout bounds a whole REST call (connect, request and
 	// response body) unless WithTimeout says otherwise.
 	DefaultTimeout = 30 * time.Second
@@ -57,6 +60,7 @@ type Client struct {
 	ownsTr     bool
 	maxRespLen int64
 	timeout    time.Duration
+	host       string // Host header override; "" sends the base URL's host
 }
 
 // credential holds the token behind a pointer, so formatting a Client
@@ -72,6 +76,8 @@ type options struct {
 	hc          *http.Client
 	timeout     time.Duration
 	maxResp     int64
+	host        string
+	hostSet     bool
 }
 
 // Option configures a Client.
@@ -94,6 +100,18 @@ func WithAllowRemote() Option {
 // 127.0.0.1 do not.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(o *options) { o.hc = hc }
+}
+
+// WithHostHeader makes the client send hostport as the HTTP Host header
+// (REST calls and the event-stream WebSocket upgrade) instead of the host
+// of the base URL. Use it when the API is reached through a port mapping,
+// such as a published container port: the API accepts only a Host that
+// names it by a loopback address and its own port. hostport must be
+// "127.0.0.1:PORT", "localhost:PORT" or "[::1]:PORT" with PORT 1..65535
+// (the port the API listens on); anything else makes New fail. It does
+// not change where the client connects.
+func WithHostHeader(hostport string) Option {
+	return func(o *options) { o.host, o.hostSet = hostport, true }
 }
 
 // WithTimeout bounds every REST call, from dialing to reading the whole
@@ -142,13 +160,16 @@ func New(baseURL string, token string, opts ...Option) (*Client, error) {
 	if err := checkToken(token); err != nil {
 		return nil, err
 	}
+	if o.hostSet && !validHostHeader(o.host) {
+		return nil, errors.New("snag client: the Host header must be 127.0.0.1:PORT, localhost:PORT or [::1]:PORT")
+	}
 	if o.timeout <= 0 {
 		o.timeout = DefaultTimeout
 	}
 	if o.maxResp <= 0 {
 		o.maxResp = DefaultMaxResponseBytes
 	}
-	c := &Client{base: base, cred: &credential{token: token}, maxRespLen: o.maxResp, timeout: o.timeout}
+	c := &Client{base: base, cred: &credential{token: token}, maxRespLen: o.maxResp, timeout: o.timeout, host: o.host}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if o.hc != nil {
 		hc := *o.hc
@@ -187,11 +208,26 @@ func New(baseURL string, token string, opts ...Option) (*Client, error) {
 }
 
 // FromEnv returns a Client configured from the environment: the base URL
-// from SNAG_API (default DefaultBaseURL) and the token from TokenFromEnv.
+// from SNAG_API (default DefaultBaseURL), the token from TokenFromEnv and,
+// when SNAG_API_HOST is set and opts carry no WithHostHeader, the Host
+// header from SNAG_API_HOST (an invalid value is an error).
 func FromEnv(opts ...Option) (*Client, error) {
 	base := strings.TrimSpace(os.Getenv(EnvAPI))
 	if base == "" {
 		base = DefaultBaseURL
+	}
+	var o options
+	for _, f := range opts {
+		if f != nil {
+			f(&o)
+		}
+	}
+	if h := strings.TrimSpace(os.Getenv(EnvAPIHost)); h != "" && !o.hostSet {
+		if !validHostHeader(h) {
+			// cleanText may add a rune and "..." past its max: 57 keeps the echo within 64 bytes.
+			return nil, fmt.Errorf("snag client: %s must be 127.0.0.1:PORT, localhost:PORT or [::1]:PORT (got \"%s\")", EnvAPIHost, cleanText(h, 57))
+		}
+		opts = append([]Option{WithHostHeader(h)}, opts...)
 	}
 	tok, err := TokenFromEnv()
 	if err != nil {
@@ -293,6 +329,26 @@ func loopbackOnly(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+// validHostHeader reports whether hostport is a Host value the API accepts
+// on its own port without --allow-remote-api, as the server's DNS-rebinding
+// guard checks it: 127.0.0.1, localhost or [::1] (brackets exactly around
+// the IPv6 literal) and a decimal port in 1..65535 without sign or leading
+// zero.
+func validHostHeader(hostport string) bool {
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil || strings.HasPrefix(hostport, "[") != strings.Contains(host, ":") {
+		return false
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
 // checkToken validates a token without ever including it in the error.
 func checkToken(tok string) error {
 	if tok == "" {
@@ -359,6 +415,9 @@ func (c *Client) send(ctx context.Context, req request) (*http.Response, error) 
 	hr, err := http.NewRequestWithContext(ctx, req.method, u.String(), body)
 	if err != nil {
 		return nil, fmt.Errorf("snag client: %w", err)
+	}
+	if c.host != "" {
+		hr.Host = c.host
 	}
 	hr.Header.Set("Authorization", "Bearer "+c.cred.token)
 	hr.Header.Set("User-Agent", "snag-client")

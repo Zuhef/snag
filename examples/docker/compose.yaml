@@ -34,7 +34,8 @@ services:
     # EVERY container on the same network, including the app under test, not
     # just from the host. Prefer "docker compose exec", or put snag's API on
     # a dedicated network. Keep the same port on both sides: the API checks
-    # the Host port, so a remapping such as 18475:8475 is refused by design.
+    # the Host port, so a remapping such as 18475:8475 is refused by design
+    # unless the client sends --api-host 127.0.0.1:8475 (SNAG_API_HOST).
     # From the host: SNAG_API=http://127.0.0.1:8475 snag rule ls
     # To turn it on, uncomment the three lines below and the 8475 line under
     # "ports:" above.

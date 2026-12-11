@@ -9,6 +9,14 @@ import (
 	"github.com/zuhef/snag/internal/rules"
 )
 
+// MaxConfigBytes is the largest config document snag reads.
+const MaxConfigBytes = rules.MaxConfigBytes
+
+// LoadConfig parses a YAML config with snag's own decoder and limits,
+// applies defaults and validates it, as snag up and snag validate do. Any
+// error is a ValidationErrors.
+func LoadConfig(doc []byte) (*Config, error) { return rules.Load(doc) }
+
 // Configuration types, re-exported so code outside this module can build
 // rules and proxies. They are the exact types the server decodes, so the
 // JSON the client sends matches the wire format by construction.
@@ -83,6 +91,10 @@ type (
 	// FieldError is one validation problem: a field path and a message.
 	// It encodes as {"field": ..., "error": ...}.
 	FieldError = rules.FieldError
+	// ValidationErrors lists every problem found in a config document.
+	// LoadConfig returns it (as error) on failure; use errors.As to get
+	// the list.
+	ValidationErrors = rules.ValidationErrors
 	// PresetCatalog lists every preset (GET /v1/presets).
 	PresetCatalog = rules.PresetCatalog
 	// HTTPPresetInfo is an HTTP preset with its trigger and actions.

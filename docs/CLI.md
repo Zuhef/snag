@@ -57,6 +57,14 @@ and `version` is a client of a running one:
   address. `localhost` connects to `127.0.0.1` (the address `snag up`
   binds for `localhost`), never to `::1`; write `http://[::1]:PORT` for an
   API listening on `::1`.
+- The `Host` header names that address, unless `--api-host HOST:PORT` (else
+  `SNAG_API_HOST`) replaces it. Use it for an API reached through a port
+  mapping, such as a container port published on another host port: the
+  API answers 421 to a `Host` that does not carry its own port. The value
+  must be `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT` with the port
+  the API listens on. An invalid `--api-host` exits 2, an invalid
+  `SNAG_API_HOST` exits 1. See
+  [Reaching the API through a port mapping](API.md#reaching-the-api-through-a-port-mapping).
 - The token comes from `SNAG_TOKEN`, else from the token file `snag up`
   writes: `$XDG_STATE_HOME/snag/token`, or `~/.local/state/snag/token` when
   `XDG_STATE_HOME` is unset. A token file with permissions looser than 0600
@@ -65,7 +73,14 @@ and `version` is a client of a running one:
   the running one. The last `snag up` to start owns the file.
 
 Inside `snag run`, the command it starts gets `SNAG_API` and `SNAG_TOKEN`,
-so client commands work there without flags.
+and an empty `SNAG_API_HOST`, so client commands work there without flags.
+
+Client commands take these flags:
+
+| Flag | Meaning |
+|---|---|
+| `--api URL` | Control API address (default `$SNAG_API`, else `http://127.0.0.1:8475`). |
+| `--api-host HOST:PORT` | `Host` header to send to the API, for an API reached through a port mapping (default `$SNAG_API_HOST`). |
 
 ## Exit codes
 
@@ -705,7 +720,7 @@ expired: flaky,mobile (dropped)
 ## snag tui
 
 ```
-snag tui [--api URL]
+snag tui [--api URL] [--api-host HOST:PORT]
 ```
 
 Open the live terminal UI. It fails without touching the terminal when the
@@ -751,7 +766,7 @@ Retry-After checker's result: `early retry 1.2s (armed by #41)` (with
 ## snag health
 
 ```
-snag health [--api URL]
+snag health [--api URL] [--api-host HOST:PORT]
 ```
 
 Ask a running snag for its state (`GET /v1/state`) and check that every

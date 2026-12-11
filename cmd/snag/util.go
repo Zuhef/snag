@@ -26,21 +26,39 @@ import (
 
 // clientFlags holds the flags of commands that talk to a running snag.
 type clientFlags struct {
-	api string
+	api     string
+	apiHost string
 }
 
-// addClientFlags registers --api on cmd (persistent, so subcommands of a
-// group inherit it).
+// addClientFlags registers --api and --api-host on cmd (persistent, so
+// subcommands of a group inherit them).
 func addClientFlags(cmd *cobra.Command, f *clientFlags) {
 	cmd.PersistentFlags().StringVar(&f.api, "api", "",
 		"control API address, e.g. http://127.0.0.1:8475 (default $"+client.EnvAPI+" or "+client.DefaultBaseURL+")")
+	cmd.PersistentFlags().StringVar(&f.apiHost, "api-host", "",
+		"Host header to send to the API, for an API reached through a port mapping (default $"+client.EnvAPIHost+")")
 }
 
 // client returns a Client for the API named by --api, or by the
-// environment when the flag is not set.
+// environment when the flag is not set. The Host header comes from
+// --api-host, or from $SNAG_API_HOST when the flag is not set.
 func (f *clientFlags) client() (*client.Client, error) {
+	var opts []client.Option
+	host, name, code := f.apiHost, "--api-host", codeUsage
+	if host == "" {
+		host, name, code = strings.TrimSpace(os.Getenv(client.EnvAPIHost)), "$"+client.EnvAPIHost, codeFailure
+	}
+	if host != "" {
+		// A known-good base URL and token: New fails only on the Host value.
+		probe, err := client.New(client.DefaultBaseURL, "x", client.WithHostHeader(host))
+		if err != nil {
+			return nil, withCode(code, fmt.Errorf("%s: must be 127.0.0.1:PORT, localhost:PORT or [::1]:PORT", name))
+		}
+		probe.Close()
+		opts = append(opts, client.WithHostHeader(host))
+	}
 	if f.api == "" {
-		c, err := client.FromEnv()
+		c, err := client.FromEnv(opts...)
 		if err != nil {
 			return nil, explainClientError(err)
 		}
@@ -50,7 +68,7 @@ func (f *clientFlags) client() (*client.Client, error) {
 	if err != nil {
 		return nil, explainClientError(err)
 	}
-	return client.New(f.api, tok)
+	return client.New(f.api, tok, opts...)
 }
 
 // explainClientError adds a hint to errors about a missing token.

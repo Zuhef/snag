@@ -674,7 +674,9 @@ jobs:
 
 `pkg/client` talks to the control API. `client.FromEnv` reads `SNAG_API`
 (default `http://127.0.0.1:8475`) and `SNAG_TOKEN`, falling back to the
-token file of `snag up`. `client.WithFault` adds a rule (always enabled)
+token file of `snag up`. It also reads `SNAG_API_HOST`, an optional `Host`
+header override (see
+[Reaching the API through a port mapping](docs/API.md#reaching-the-api-through-a-port-mapping)). `client.WithFault` adds a rule (always enabled)
 and returns a function that removes it again. `client.MustFault(t, c, rule)`
 does the same and registers the removal with `t.Cleanup`.
 
@@ -814,7 +816,9 @@ The Compose example has a commented block that serves the API on
   read it, and every process started with `docker exec` inherits it.
 - Publish the same port on both sides (`127.0.0.1:8475:8475`). The API
   checks the port in the `Host` header, so a remapping such as
-  `18475:8475` is refused.
+  `18475:8475` is refused, unless the client sends the API's own port
+  with `--api-host 127.0.0.1:8475` (`SNAG_API_HOST`, or
+  `client.WithHostHeader` in Go). The dashboard needs the same port.
 - Instead of `SNAG_TOKEN` (leave the `environment:` lines commented),
   you can use the generated token: create a
   private directory (`mkdir -m 700 snag-state`), mount it as

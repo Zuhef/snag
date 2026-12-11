@@ -388,6 +388,7 @@ func TestFromEnvTokenFile(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", state)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(client.EnvToken, "")
+	t.Setenv(client.EnvAPIHost, "")
 
 	// No server token file yet.
 	t.Setenv(client.EnvAPI, "")

@@ -10,7 +10,9 @@
 // loopback address is accepted, since the API listens on loopback and the
 // token must not cross the network; WithAllowRemote lifts that. A
 // "localhost" base URL connects to 127.0.0.1, the address snag binds for
-// that name, never to ::1. The client
+// that name, never to ::1. Through a port mapping, WithHostHeader (or
+// SNAG_API_HOST with FromEnv) sends the API's own address as the Host
+// header, which the API checks. The client
 // ignores proxy environment variables, never follows redirects, bounds
 // every call with a timeout and every response body with a size limit, and
 // never includes the token in logs, errors or its String form.
