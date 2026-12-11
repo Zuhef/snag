@@ -71,6 +71,13 @@ printf '%s' "${SNAG_TEST_PG_DSN:-}" > "$STUB_DSN"
 exit "${STUB_GO_EXIT:-0}"
 `
 
+// stubDocker stands in for docker; "docker info" fails unless
+// STUB_DOCKER_EXIT is 0.
+const stubDocker = `#!/bin/bash
+printf 'docker %s\n' "$*" >> "$STUB_LOG"
+exit "${STUB_DOCKER_EXIT:-1}"
+`
+
 type scriptRig struct {
 	t                 *testing.T
 	dir, bin, pathDir string
@@ -94,6 +101,7 @@ func newScriptRig(t *testing.T) *scriptRig {
 	writeExec(t, filepath.Join(r.bin, "initdb"), stubInitdb)
 	writeExec(t, filepath.Join(r.pathDir, "su"), stubSu)
 	writeExec(t, filepath.Join(r.pathDir, "go"), stubGo)
+	writeExec(t, filepath.Join(r.pathDir, "docker"), stubDocker)
 	root, err := moduleRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -121,13 +129,14 @@ func writeExec(t *testing.T, path, body string) {
 }
 
 // env returns a clean environment for the scripts: none of the caller's
-// Postgres settings leak in, and extra (KEY=VALUE) entries come last.
+// Postgres or test image settings leak in, and extra (KEY=VALUE) entries
+// come last.
 func (r *scriptRig) env(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		switch {
-		case strings.HasPrefix(k, "SNAG_PG_"), strings.HasPrefix(k, "SNAG_TEST_PG"), strings.HasPrefix(k, "STUB_"),
+		case strings.HasPrefix(k, "SNAG_PG_"), strings.HasPrefix(k, "SNAG_TEST_"), strings.HasPrefix(k, "STUB_"),
 			k == "PATH", k == "HOME", k == "XDG_STATE_HOME":
 			continue
 		}
@@ -426,6 +435,48 @@ func TestIntegrationScript(t *testing.T) {
 		}
 		if strings.Contains(r.stubLog(), "pg_ctl") {
 			t.Fatalf("integration.sh touched the test server:\n%s", r.stubLog())
+		}
+		if !strings.Contains(out, "integration.sh: skipping modules/snagtc (no Docker daemon)") {
+			t.Fatalf("no skip line without Docker:\n%s", out)
+		}
+	})
+
+	t.Run("runs the module suite when Docker answers", func(t *testing.T) {
+		r := newScriptRig(t)
+		if err := os.MkdirAll(filepath.Join(r.repo, "modules", "snagtc"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env := r.env("SNAG_PG_DIR="+filepath.Join(r.dir, "pg"), "SNAG_TEST_PG_DSN=postgres://u:p@127.0.0.1:1/db", "STUB_DOCKER_EXIT=0", "SNAG_TEST_IMAGE=snag:test")
+		out, code := r.run("integration.sh", env, "-run", "TestX")
+		if code != 0 || strings.Contains(out, "skipping") || strings.Contains(out, "SKIPPED") {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		if log := r.stubLog(); !strings.HasSuffix(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/...\ndocker info\ngo test -tags integration -race -count=1 -timeout 20m ./...\n") {
+			t.Fatalf("commands:\n%s", log)
+		}
+	})
+
+	t.Run("says loudly that the Docker tests skip without SNAG_TEST_IMAGE", func(t *testing.T) {
+		r := newScriptRig(t)
+		if err := os.MkdirAll(filepath.Join(r.repo, "modules", "snagtc"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env := r.env("SNAG_PG_DIR="+filepath.Join(r.dir, "pg"), "SNAG_TEST_PG_DSN=postgres://u:p@127.0.0.1:1/db", "STUB_DOCKER_EXIT=0")
+		out, code := r.run("integration.sh", env, "-run", "TestX")
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		var line string
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "integration.sh: Docker tests SKIPPED") {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "SNAG_TEST_IMAGE is not set") || !strings.Contains(line, `"docker build -t snag:test ."`) {
+			t.Fatalf("no SKIPPED line with the reason and the build command:\n%s", out)
+		}
+		if log := r.stubLog(); !strings.HasSuffix(log, "docker info\ngo test -tags integration -race -count=1 -timeout 20m ./...\n") {
+			t.Fatalf("the module suite did not run:\n%s", log)
 		}
 	})
 }
