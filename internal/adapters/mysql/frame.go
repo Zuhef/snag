@@ -86,9 +86,24 @@ func (f *frameReader) discard(n int) error {
 }
 
 // copyBody streams n body bytes to w without buffering the whole body.
+// It writes straight from the reader's buffer: io.CopyN into a
+// bufio.Writer reads into the writer's buffer, which the reader's source
+// may flush before it reads, corrupting the copy.
 func (f *frameReader) copyBody(w io.Writer, n int) error {
-	_, err := io.CopyN(w, f.br, int64(n))
-	return unexpected(err)
+	for n > 0 {
+		if f.br.Buffered() == 0 {
+			if _, err := f.br.Peek(1); err != nil {
+				return unexpected(err)
+			}
+		}
+		b, _ := f.br.Peek(min(n, f.br.Buffered()))
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		_, _ = f.br.Discard(len(b))
+		n -= len(b)
+	}
+	return nil
 }
 
 // unexpected turns a mid-packet EOF into io.ErrUnexpectedEOF.

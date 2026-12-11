@@ -65,6 +65,12 @@ func liveServers(t *testing.T) []*liveSrv {
 // Query attributes are never asked for, so COM_QUERY carries plain SQL.
 func (l *liveSrv) dial(t *testing.T, cfg mysqltest.Config) *mysqltest.Client {
 	t.Helper()
+	return l.dialAt(t, l.addr, cfg)
+}
+
+// dialAt is dial with the connection made to addr, such as a relay's.
+func (l *liveSrv) dialAt(t *testing.T, addr string, cfg mysqltest.Config) *mysqltest.Client {
+	t.Helper()
 	switch cfg.DB {
 	case "":
 		cfg.DB = l.db
@@ -76,7 +82,7 @@ func (l *liveSrv) dial(t *testing.T, cfg mysqltest.Config) *mysqltest.Client {
 	}
 	cfg.Caps &^= mysqltest.CapQueryAttributes
 	cfg.User, cfg.Password = l.user, l.pass
-	c, err := mysqltest.Dial(l.addr, cfg)
+	c, err := mysqltest.Dial(addr, cfg)
 	if err != nil {
 		t.Fatalf("%s: %v", l.name, err)
 	}
@@ -147,23 +153,38 @@ func livePrintable(b []byte) bool {
 // and nothing extra.
 func liveExchange(t *testing.T, c *mysqltest.Client, cmds ...[]byte) []string {
 	t.Helper()
+	var got []string
+	for _, k := range liveExchangeRaw(t, c, cmds...) {
+		got = append(got, liveDesc(k.seq, k.p))
+	}
+	return got
+}
+
+type livePkt struct {
+	seq byte
+	p   []byte
+}
+
+// liveExchangeRaw is liveExchange returning the packets themselves.
+func liveExchangeRaw(t *testing.T, c *mysqltest.Client, cmds ...[]byte) []livePkt {
+	t.Helper()
 	for _, cmd := range append(cmds, []byte("\x03SELECT 1 AS snag_end")) {
 		if err := c.WritePacket(0, cmd); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var got []string
+	var got []livePkt
 	for {
 		seq, p, err := c.ReadPacket()
 		if err != nil {
-			t.Fatalf("after %q: %v", got, err)
+			t.Fatalf("after %d packets: %v", len(got), err)
 		}
-		if d := liveDesc(seq, p); d != "2:col snag_end" {
-			got = append(got, d)
+		if liveDesc(seq, p) != "2:col snag_end" {
+			got = append(got, livePkt{seq, p})
 			continue
 		}
-		if got[len(got)-1] != "1:01" {
-			t.Fatalf("sentinel column count missing: %q", got)
+		if last := len(got) - 1; last < 0 || got[last].seq != 1 || !bytes.Equal(got[last].p, []byte{1}) {
+			t.Fatal("sentinel column count missing")
 		}
 		got = got[:len(got)-1]
 		break

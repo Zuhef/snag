@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func testHdr(n int, seq byte) []byte { return []byte{byte(n), byte(n >> 8), byte(n >> 16), seq} }
@@ -184,4 +185,35 @@ func TestWriteHeaderBounds(t *testing.T) {
 	if err := writeHeader(io.Discard, -1, 0); err == nil {
 		t.Fatal("accepted a negative length")
 	}
+}
+
+// TestCopyBodyFlushingSource streams a body through the relay's reader
+// shape: the source flushes the destination writer before each read, and
+// returns short reads as TLS records do.
+func TestCopyBodyFlushingSource(t *testing.T) {
+	body := make([]byte, 300000)
+	for i := range body {
+		body[i] = byte(i * 7)
+	}
+	var out bytes.Buffer
+	w := bufio.NewWriterSize(&out, bufSize)
+	w.WriteString("head") // something buffered before the body
+	br := bufio.NewReaderSize(&flushReader{r: iotest.HalfReader(bytes.NewReader(body)), w: w}, bufSize)
+	if err := newFrameReader(br).copyBody(w, len(body)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.Bytes(); !bytes.Equal(got, append([]byte("head"), body...)) {
+		t.Fatalf("got %d bytes, want %d; first difference at %d", len(got), 4+len(body), firstDiff(got, append([]byte("head"), body...)))
+	}
+}
+
+func firstDiff(a, b []byte) int {
+	i := 0
+	for i < min(len(a), len(b)) && a[i] == b[i] {
+		i++
+	}
+	return i
 }

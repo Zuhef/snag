@@ -259,6 +259,10 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
+// CloseWrite half-closes the connection: the server reads EOF after what
+// was sent and may still answer it.
+func (c *Client) CloseWrite() error { return c.conn.(*net.TCPConn).CloseWrite() }
+
 // write sends p with the next sequence id of the exchange.
 func (c *Client) write(p []byte) error {
 	seq, err := WritePacket(c.conn, c.seq, p)

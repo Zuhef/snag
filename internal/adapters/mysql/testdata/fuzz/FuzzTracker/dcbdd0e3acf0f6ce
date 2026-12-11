@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('\r')
+[]byte("\x03\x03\x030")
+[]byte("000\x01")

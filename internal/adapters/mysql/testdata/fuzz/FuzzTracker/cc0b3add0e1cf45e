@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('T')
+[]byte("8102")
+[]byte("0")
