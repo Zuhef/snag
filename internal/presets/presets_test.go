@@ -301,7 +301,7 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 	if !sort.StringsAreSorted(Names()) {
 		t.Error("Names() is not sorted")
 	}
-	cases := map[string]Kind{"3g": KindNetwork, "openai-429": KindHTTP, "deadlock_detected": KindPG, "redis_readonly": KindRedis}
+	cases := map[string]Kind{"3g": KindNetwork, "openai-429": KindHTTP, "deadlock_detected": KindPG, "redis_readonly": KindRedis, "mysql_deadlock": KindMySQL}
 	for n, k := range cases {
 		if got, ok := Lookup(n); !ok || got != k {
 			t.Errorf("Lookup(%q) = %v, %v; want %v", n, got, ok, k)
@@ -312,7 +312,7 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 	}
 	c := List()
 	if len(c.Network) != len(networkProfiles) || len(c.HTTP) != len(httpPresets) || len(c.PG) != len(pgPresets) ||
-		len(c.Redis) != len(redisPresets) {
+		len(c.Redis) != len(redisPresets) || len(c.MySQL) != len(mysqlPresets) {
 		t.Error("List() is incomplete")
 	}
 	// Returned slices are copies.
@@ -323,6 +323,10 @@ func TestNamesUniqueAndLookup(t *testing.T) {
 	c.Redis[0].Message = "x"
 	if p, _ := Redis(c.Redis[0].Name); p.Message == "x" {
 		t.Error("List() leaked redis storage")
+	}
+	c.MySQL[0].Errno = -1
+	if p, _ := MySQL(c.MySQL[0].Name); p.Errno == -1 {
+		t.Error("List() leaked mysql storage")
 	}
 }
 

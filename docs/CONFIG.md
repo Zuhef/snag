@@ -149,7 +149,7 @@ proxies:
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among proxies. |
-| `protocol` | string | required | `tcp`, `http`, `grpc`, `pg` or `redis`. |
+| `protocol` | string | required | `tcp`, `http`, `grpc`, `pg`, `redis` or `mysql`. |
 | `listen` | host:port | required | Port `0..65535` (`0` = any free port; the bound address is shown by `snag proxy ls`). A bare `:port` means `127.0.0.1:port`. `localhost` binds `127.0.0.1` without a name lookup. A host that is not `localhost` or a loopback IP needs `allow_remote: true`; without it, a listener that ends up on a non-loopback address is refused. |
 | `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. |
 | `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
@@ -1088,9 +1088,9 @@ expect:
       min_requests: 1          # not subject to min_samples
       min_samples: 50          # overrides the block's min_samples for this proxy
       max_error_rate: 0.01     # http and grpc
-      min_fault_rate: 0.02     # http, grpc, pg and redis
-      max_fault_rate: 0.10     # http, grpc, pg and redis; >= min_fault_rate
-      max_latency:             # http, grpc and redis
+      min_fault_rate: 0.02     # http, grpc, pg, redis and mysql
+      max_fault_rate: 0.10     # http, grpc, pg, redis and mysql; >= min_fault_rate
+      max_latency:             # http, grpc, redis and mysql
         - {quantile: 0.99, max_ms: 1000}
       max_retry_after_violations: 0  # http; the proxy must be covered by retry_after
 ```
@@ -1129,7 +1129,7 @@ during the run does not clear.
 | `rule_fired` (`rules[]`) | how often the rule fired, or applied `action` | inside / outside the bounds | rule statistics overflowed (more than 4096 rule names fired) and the rule has no entry of its own |
 | `unfired` (`fail_unfired`) | how often each ever-enabled rule fired | `>= 1` / `0` | same overflow; or more than 4096 rules were enabled during the run (one `unfired:_overflow` check) |
 | `min_requests` | requests | `>=` / `<` | the proxy is `tcp`; proxy statistics overflowed |
-| `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg`, `redis` or `tcp`; proxy statistics overflowed |
+| `error_rate` (`max_error_rate`) | requests with an upstream error / requests | `<=` / `>` | requests `< min_samples`; the proxy is `pg`, `redis`, `mysql` or `tcp`; proxy statistics overflowed |
 | `fault_rate` (`min_fault_rate`, `max_fault_rate`) | requests that got a fault / requests | inside / outside | requests `< min_samples`; the proxy is `tcp`; proxy statistics overflowed |
 | `latency` (`max_latency`) | latency histogram (below) | see below | observations `< min_samples`; the proxy is `pg` or `tcp`; the protocol is unknown (the proxy is in neither the start nor the final config); proxy statistics overflowed |
 | `retry_after_violations` (`max_retry_after_violations`) | early retries (`retry_after.violations`) | `<=` / `>` (an exact count: FAIL needs no `min_samples`) | not FAIL and no retry was ever checked (no honoured retry and no violation); the proxy is not `http`; proxy statistics overflowed |
@@ -1164,22 +1164,23 @@ that carries blocking commands its own latency bound, or none.
 
 Which proxies support which checks: `pg` durations are only the injected
 delay, `tcp` proxies have no requests, and only `http` and `grpc` proxies
-tell an upstream failure apart from an answer (a Redis error reply is an
-answer). So `max_error_rate` needs an `http` or `grpc` proxy,
-`max_latency` an `http`, `grpc` or `redis` proxy, and `min_requests` and
-the fault rates `http`, `grpc`, `pg` or `redis`. For proxies of the file,
+tell an upstream failure apart from an answer (a Redis or MySQL error
+reply is an answer). So `max_error_rate` needs an `http` or `grpc` proxy,
+`max_latency` an `http`, `grpc`, `redis` or `mysql` proxy, and
+`min_requests` and the fault rates `http`, `grpc`, `pg`, `redis` or
+`mysql`. For proxies of the file,
 `snag run` (exit 125) and `snag validate` (exit 1) report such a check as
 an error:
 
 ```
 expect.proxies[0].max_error_rate: only http and grpc proxies report upstream errors (proxy "cache" is redis)
-expect.proxies[1].max_latency: only http, grpc and redis proxies have this check (proxy "db" is pg)
-expect.proxies[2].min_requests: only http, grpc, pg and redis proxies count requests (proxy "raw" is tcp)
+expect.proxies[1].max_latency: only http, grpc, redis and mysql proxies have this check (proxy "db" is pg)
+expect.proxies[2].min_requests: only http, grpc, pg, redis and mysql proxies count requests (proxy "raw" is tcp)
 ```
 
 Proxies the command adds are only known at the end; there such a check
-is INCONCLUSIVE (`not measured for tcp proxies (only http, grpc, pg and
-redis count requests)`), never FAIL. `max_retry_after_violations` on a
+is INCONCLUSIVE (`not measured for tcp proxies (only http, grpc, pg,
+redis and mysql count requests)`), never FAIL. `max_retry_after_violations` on a
 proxy of the file is an error unless the proxy is `http` and covered by
 `retry_after` (`proxy "api" is not covered by retry_after`).
 

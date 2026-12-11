@@ -242,6 +242,19 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 			errs.add(path+".tls.upstream", "cannot be combined with pg.client_tls: passthrough")
 		}
 	}
+	if p.MySQL != nil {
+		if p.Protocol != ProtocolMySQL {
+			errs.add(path+".mysql", "only valid for protocol mysql")
+		}
+		switch p.MySQL.ClientTLS {
+		case "", ClientTLSDeny, ClientTLSPassthrough:
+		default:
+			errs.addf(path+".mysql.client_tls", "must be deny or passthrough (got %q)", p.MySQL.ClientTLS)
+		}
+		if p.MySQL.ClientTLS == ClientTLSPassthrough && p.TLS != nil && p.TLS.Upstream {
+			errs.add(path+".tls.upstream", "cannot be combined with mysql.client_tls: passthrough")
+		}
+	}
 }
 
 // phaseNeed is a rule element's requirement: which protocols support it and
@@ -312,7 +325,7 @@ func validateRule(path string, r *Rule, proxies map[string]*ProxySpec, errs *Val
 		}
 		ph := a.Phase()
 		if ph == "" {
-			continue // pg_error or redis_error with an invalid phase; already reported
+			continue // an error action with an invalid phase; already reported
 		}
 		if rulePhase == "" {
 			rulePhase, phaseFrom = ph, apath
@@ -344,6 +357,10 @@ func validateRule(path string, r *Rule, proxies map[string]*ProxySpec, errs *Val
 		if target.Protocol == ProtocolPG && target.PG != nil && target.PG.ClientTLS == ClientTLSPassthrough &&
 			rulePhase != "" && rulePhase != PhaseConn {
 			errs.addf(path+".actions", "proxy %q uses pg.client_tls: passthrough; only connection-phase actions are allowed", target.Name)
+		}
+		if target.Protocol == ProtocolMySQL && target.MySQL != nil && target.MySQL.ClientTLS == ClientTLSPassthrough &&
+			rulePhase != "" && rulePhase != PhaseConn {
+			errs.addf(path+".actions", "proxy %q uses mysql.client_tls: passthrough; only connection-phase actions are allowed", target.Name)
 		}
 	} else if r.Proxy == "*" {
 		set := allProtocols
@@ -401,7 +418,7 @@ func validateMatch(path string, m *Match, errs *ValidationErrors) []phaseNeed {
 		if len(m.Statement) > MaxStatementLen {
 			errs.addf(path+".statement", "longer than %d bytes", MaxStatementLen)
 		}
-		needs = append(needs, phaseNeed{path + ".statement", setOf(ProtocolPG), PhaseStatement})
+		needs = append(needs, phaseNeed{path + ".statement", setOf(ProtocolPG, ProtocolMySQL), PhaseStatement})
 	}
 	redis := func(name string) {
 		needs = append(needs, phaseNeed{path + "." + name, setOf(ProtocolRedis), PhaseCommand})
@@ -751,12 +768,59 @@ func validateActionParams(path string, a *Action, target Protocol, wildcard bool
 	case a.RedisDelay != nil:
 		checkRangeInt(errs, path+".ms", int64(a.RedisDelay.MS), 0, maxMS)
 		checkRangeInt(errs, path+".jitter_ms", int64(a.RedisDelay.JitterMS), 0, maxMS)
+	case a.MySQLError != nil:
+		// Only errors the relay can raise with SIGNAL: 65535 marks MariaDB
+		// progress reports, and SQLSTATE classes 00 and 01 are not errors.
+		p := a.MySQLError
+		var pre presets.MySQLPreset
+		if p.Preset != "" {
+			var ok bool
+			if pre, ok = presets.MySQL(p.Preset); !ok {
+				errs.addf(path+".preset", "unknown mysql preset %q", p.Preset)
+			}
+		}
+		switch {
+		case p.Errno == 0 && pre.Errno == 0:
+			errs.add(path+".errno", "required (or set preset)")
+		case p.Errno == 0:
+		case p.Errno < 1 || p.Errno > 65534:
+			errs.add(path+".errno", "must be 1..65534")
+		case p.Errno >= 2000 && p.Errno <= 2999:
+			errs.add(path+".errno", "2000-2999 are client library errors that a server never sends; use mysql_terminate for a lost connection (2013)")
+		}
+		switch p.Phase {
+		case "", PhaseStatement, PhaseStartup:
+		default:
+			errs.addf(path+".phase", "must be statement or startup (got %q)", p.Phase)
+		}
+		startup := mysqlErrorPhase(p) == PhaseStartup
+		switch {
+		case p.SQLState == "":
+		case startup:
+			errs.add(path+".sqlstate", "an ERR sent before the handshake carries no SQLSTATE")
+		case !sqlstateRe.MatchString(p.SQLState):
+			errs.add(path+".sqlstate", "must be 5 characters [0-9A-Z]")
+		case p.SQLState[:2] == "00" || p.SQLState[:2] == "01":
+			errs.add(path+".sqlstate", "class 00 is success and class 01 a warning; neither is an error")
+		}
+		if startup && p.Rollback != nil {
+			errs.add(path+".rollback", "only valid with phase statement")
+		}
+		if startup && p.Close != nil {
+			errs.add(path+".close", "only valid with phase statement")
+		}
+		if !redisText(p.Message) {
+			errs.addf(path+".message", "must be at most %d bytes of text without control characters", maxRedisMessage)
+		}
+	case a.MySQLDelay != nil:
+		checkRangeInt(errs, path+".ms", int64(a.MySQLDelay.MS), 0, maxMS)
+		checkRangeInt(errs, path+".jitter_ms", int64(a.MySQLDelay.JitterMS), 0, maxMS)
 	}
 }
 
 // redisText reports whether s fits in a Redis error line: at most
 // maxRedisMessage bytes of UTF-8 without C0 control bytes or DEL, so it
-// can never end the line early.
+// can never end the line early. mysql_error messages follow the same rule.
 func redisText(s string) bool {
 	if len(s) > maxRedisMessage || !utf8.ValidString(s) {
 		return false
@@ -861,6 +925,22 @@ func redisErrorPhase(p *RedisErrorAction) Phase {
 		return PhaseStartup
 	}
 	return PhaseCommand
+}
+
+// mysqlErrorPhase resolves the phase of a mysql_error: explicit, else
+// preset, else statement. Invalid phases return "".
+func mysqlErrorPhase(p *MySQLErrorAction) Phase {
+	switch p.Phase {
+	case PhaseStatement, PhaseStartup:
+		return p.Phase
+	case "":
+	default:
+		return ""
+	}
+	if pre, ok := presets.MySQL(p.Preset); ok && pre.Phase == presets.MySQLPhaseStartup {
+		return PhaseStartup
+	}
+	return PhaseStatement
 }
 
 // protocolNames lists Protocols for error messages.

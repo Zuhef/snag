@@ -5,15 +5,15 @@ import (
 	"unicode/utf8"
 )
 
-// Limits on Postgres statement regexps (match.statement). RE2 matching is
-// linear in the input, but its cost per input byte grows with the size of
-// the compiled program, and counted repetitions such as [^z]{1000} expand
-// into that many instructions. Parsing with case folding costs time in
-// proportion to the width of every character-class range. Bounding the
-// pattern bytes, the wide ranges, the total program size and the bytes
-// handed to the matcher bounds the memory a config can pin, the time a
-// Validate or Compile takes (the engine holds its lock, which panic mode
-// also needs, while compiling) and the CPU one statement can cost (an
+// Limits on Postgres and MySQL statement regexps (match.statement). RE2
+// matching is linear in the input, but its cost per input byte grows with
+// the size of the compiled program, and counted repetitions such as
+// [^z]{1000} expand into that many instructions. Parsing with case folding
+// costs time in proportion to the width of every character-class range.
+// Bounding the pattern bytes, the wide ranges, the total program size and
+// the bytes handed to the matcher bounds the memory a config can pin, the
+// time a Validate or Compile takes (the engine holds its lock, which panic
+// mode also needs, while compiling) and the CPU one statement can cost (an
 // Evaluate in progress cannot be interrupted by panic mode or a rule
 // change). Identical patterns (for example a YAML alias reused by many
 // rules) count, parse and compile once.
@@ -68,7 +68,9 @@ func (m *stmtMemo) match(cr *compiledRule, stmt string) bool {
 }
 
 // statementMatchText is the part of a statement the statement regexps are
-// matched against.
+// matched against. The cut backs up to a UTF-8 rune start; in a MySQL
+// statement sent in another character set it may cut inside a character,
+// which only changes what the last bytes match.
 func statementMatchText(s string) string {
 	if len(s) <= MaxStatementMatchBytes {
 		return s

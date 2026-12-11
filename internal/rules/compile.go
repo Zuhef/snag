@@ -38,7 +38,7 @@ type RuleSet struct {
 	// connStates holds the state of connection-scoped rules, the only
 	// ones with per-connection entries for ForgetConn to drop.
 	connStates []*ruleState
-	// passthrough holds pg proxies with client_tls passthrough; only
+	// passthrough holds pg and mysql proxies with client_tls passthrough; only
 	// conn-phase rules apply to them.
 	passthrough map[string]bool
 	// nStmt is the number of distinct statement regexps (see stmtMemo).
@@ -143,7 +143,8 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	protoOf := make(map[string]Protocol, len(c.Proxies))
 	for _, px := range c.Proxies {
 		protoOf[px.Name] = px.Protocol
-		if px.Protocol == ProtocolPG && px.PG != nil && px.PG.ClientTLS == ClientTLSPassthrough {
+		if px.Protocol == ProtocolPG && px.PG != nil && px.PG.ClientTLS == ClientTLSPassthrough ||
+			px.Protocol == ProtocolMySQL && px.MySQL != nil && px.MySQL.ClientTLS == ClientTLSPassthrough {
 			rs.passthrough[px.Name] = true
 		}
 	}
@@ -286,7 +287,7 @@ func compileRule(r *Rule, protoOf map[string]Protocol, stmts map[string]*compile
 		protos &= setOf(ProtocolGRPC)
 	}
 	if m.Statement != "" {
-		protos &= setOf(ProtocolPG)
+		protos &= setOf(ProtocolPG, ProtocolMySQL)
 	}
 	if m.RedisCommand != "" || m.RedisKey != "" || m.RedisCategory != "" {
 		protos &= setOf(ProtocolRedis)
@@ -402,6 +403,39 @@ func expandAction(a Action, defDir Direction) []Action {
 			p.Message = "injected fault"
 		}
 		p.Phase = redisErrorPhase(p)
+	case a.MySQLError != nil:
+		p := a.MySQLError
+		pre, _ := presets.MySQL(p.Preset)
+		if p.Errno == 0 {
+			p.Errno = pre.Errno
+		}
+		if p.Message == "" {
+			p.Message = pre.Message
+		}
+		if p.Message == "" {
+			p.Message = "simulated error injected by snag"
+		}
+		p.Phase = mysqlErrorPhase(p)
+		rollback, closeConn := pre.Rollback, pre.Close
+		if p.Rollback != nil {
+			rollback = *p.Rollback
+		}
+		if p.Close != nil {
+			closeConn = *p.Close
+		}
+		if p.Phase == PhaseStartup {
+			// An error sent before the greeting has no SQLSTATE and no
+			// transaction, and closes the connection anyway.
+			p.SQLState, rollback, closeConn = "", false, false
+		} else {
+			if p.SQLState == "" {
+				p.SQLState = pre.SQLState
+			}
+			if p.SQLState == "" {
+				p.SQLState = "HY000"
+			}
+		}
+		p.Rollback, p.Close = &rollback, &closeConn
 	default:
 		expandSSE(&a)
 	}

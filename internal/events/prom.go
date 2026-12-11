@@ -37,7 +37,7 @@ func (b *Bus) WritePrometheus(w io.Writer) error {
 		name, typ, help string
 		val             func(ProxyStats) string
 	}{
-		{"snag_requests_total", "counter", "Terminal requests (HTTP/gRPC requests, Postgres statements and Redis commands), passed or faulted.",
+		{"snag_requests_total", "counter", "Terminal requests (HTTP/gRPC requests, Postgres statements, Redis commands and MySQL statements), passed or faulted.",
 			func(ps ProxyStats) string { return strconv.FormatUint(ps.Requests, 10) }},
 		{"snag_passes_total", "counter", "Requests forwarded without any fault.",
 			func(ps ProxyStats) string { return strconv.FormatUint(ps.Passes, 10) }},

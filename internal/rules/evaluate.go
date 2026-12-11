@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	mysqllex "github.com/zuhef/snag/internal/sqllex/mysql"
 )
 
 // Facts describe one evaluation point (a connection, request, statement
@@ -194,6 +196,8 @@ func routeKey(f *Facts) string {
 		return joinMax(maxRouteKeyLen, "/", f.GRPCService, "/", f.GRPCMethod)
 	case ProtocolPG:
 		return StatementFingerprint(f.Statement)
+	case ProtocolMySQL:
+		return mysqllex.Fingerprint(f.Statement)
 	case ProtocolRedis:
 		// Unknown and invalid names share one route, so client words
 		// never enter keyed state.

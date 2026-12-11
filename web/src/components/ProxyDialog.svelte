@@ -63,7 +63,7 @@
     serverName = p?.tls?.server_name ?? '';
     caFile = p?.tls?.ca_file ?? '';
     insecure = p?.tls?.insecure_skip_verify ?? false;
-    clientTLS = p?.pg?.client_tls || 'deny';
+    clientTLS = p?.pg?.client_tls || p?.mysql?.client_tls || 'deny';
     error = '';
     errors = [];
     saving = false;
@@ -87,11 +87,11 @@
       if (caFile.trim()) spec.tls.ca_file = caFile.trim();
       if (insecure) spec.tls.insecure_skip_verify = true;
     }
-    if (protocol === 'pg' && clientTLS && clientTLS !== 'deny') spec.pg = { client_tls: clientTLS };
+    if ((protocol === 'pg' || protocol === 'mysql') && clientTLS && clientTLS !== 'deny') spec[protocol] = { client_tls: clientTLS };
     return spec;
   }
 
-  const known = ['name', 'protocol', 'listen', 'upstream', 'max_conns', 'enabled', 'allow_remote', 'tls.upstream', 'tls.server_name', 'tls.ca_file', 'tls.insecure_skip_verify', 'pg.client_tls'];
+  const known = ['name', 'protocol', 'listen', 'upstream', 'max_conns', 'enabled', 'allow_remote', 'tls.upstream', 'tls.server_name', 'tls.ca_file', 'tls.insecure_skip_verify', 'pg.client_tls', 'mysql.client_tls'];
   const otherErrors = $derived(errors.filter((e) => !known.includes(e.field)));
   const fe = (f: string) => fieldErrorFor(errors, f);
 
@@ -192,14 +192,14 @@
       </div>
     </fieldset>
 
-    {#if protocol === 'pg'}
+    {#if protocol === 'pg' || protocol === 'mysql'}
       <div class="field">
-        <label for={ids.clientTLS}>Client TLS (Postgres)</label>
-        <select id={ids.clientTLS} bind:value={clientTLS} aria-invalid={!!fe('pg.client_tls')}>
-          <option value="deny">deny: answer SSLRequest with N (L7 faults work)</option>
+        <label for={ids.clientTLS}>Client TLS ({protocol === 'pg' ? 'Postgres' : 'MySQL'})</label>
+        <select id={ids.clientTLS} bind:value={clientTLS} aria-invalid={!!fe(`${protocol}.client_tls`)}>
+          <option value="deny">{protocol === 'pg' ? 'deny: answer SSLRequest with N (L7 faults work)' : 'deny: hide TLS from the client (L7 faults work)'}</option>
           <option value="passthrough">passthrough: relay TLS (L4 faults only)</option>
         </select>
-        {#if fe('pg.client_tls')}<span class="field-error">{fe('pg.client_tls')}</span>{/if}
+        {#if fe(`${protocol}.client_tls`)}<span class="field-error">{fe(`${protocol}.client_tls`)}</span>{/if}
       </div>
     {/if}
   </form>

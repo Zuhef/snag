@@ -30,7 +30,8 @@ type Env struct {
 	RuleSet func() *rules.RuleSet
 
 	// Log returns the current logging settings (capture_bodies,
-	// max_body_bytes, pg_statements). Cheap; call per request.
+	// max_body_bytes, pg_statements, redis_keys, mysql_statements). Cheap;
+	// call per request.
 	Log func() rules.LogConfig
 
 	// Emit publishes an event. Never blocks. Seq is always assigned by the

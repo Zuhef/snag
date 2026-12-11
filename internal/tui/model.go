@@ -103,7 +103,7 @@ func (p *pending) overlays() bool {
 
 // presetItem is one preset offered by the "new rule" picker.
 type presetItem struct {
-	kind    string // network, http, pg or redis
+	kind    string // network, http, pg, redis or mysql
 	name    string
 	desc    string
 	trigger client.Trigger

@@ -25,6 +25,8 @@ export interface ParamDef {
   /** Choices for a select (values are strings; numeric when numeric is set). */
   options?: Option[];
   numeric?: boolean;
+  /** A select of '', 'true' and 'false' sent as a boolean, so an explicit false is kept apart from unset. */
+  boolean?: boolean;
   /** Whether the server requires it (for the form). */
   required?: boolean;
   /** One of a mutually exclusive group: shown as a knob only when set. */
@@ -41,7 +43,14 @@ export interface ActionDef {
   help: string;
 }
 
-const ALL: Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis'];
+const ALL: Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis', 'mysql'];
+
+/** Options of a boolean select: unset (the preset's value or false), yes or no. */
+const TRI_STATE: Option[] = [
+  { value: '', label: 'default' },
+  { value: 'true', label: 'yes' },
+  { value: 'false', label: 'no' },
+];
 
 /** Redis ACL categories, the values of match.redis_category. */
 export const REDIS_CATEGORIES: readonly string[] = [
@@ -459,6 +468,40 @@ export const ACTIONS: ActionDef[] = [
     params: [],
   },
   { kind: 'redis_terminate', label: 'Redis terminate', phase: 'command', protocols: ['redis'], help: 'Close both connections without sending the command.', params: [] },
+  {
+    kind: 'mysql_error',
+    label: 'MySQL error',
+    phase: 'statement',
+    protocols: ['mysql'],
+    help: 'Answer the statement with an error instead of running it (choose a preset or an error number).',
+    params: [
+      { key: 'preset', label: 'Preset', type: 'select', options: [] },
+      { key: 'errno', label: 'Error number', type: 'int', min: 1, max: 65534, step: 1 },
+      { key: 'sqlstate', label: 'SQLSTATE', type: 'text', hint: 'Default: HY000' },
+      { key: 'message', label: 'Message', type: 'text' },
+      {
+        key: 'phase',
+        label: 'Phase',
+        type: 'select',
+        options: [
+          { value: '', label: 'default' },
+          { value: 'statement', label: 'statement' },
+          { value: 'startup', label: 'startup (on connect, then close)' },
+        ],
+      },
+      { key: 'rollback', label: 'Roll back the transaction', type: 'select', options: TRI_STATE, boolean: true },
+      { key: 'close', label: 'Close the connection', type: 'select', options: TRI_STATE, boolean: true },
+    ],
+  },
+  {
+    kind: 'mysql_delay',
+    label: 'MySQL delay',
+    phase: 'statement',
+    protocols: ['mysql'],
+    help: 'Hold the statement, and everything pipelined after it, before forwarding it.',
+    params: [ms('ms', 'Delay', 10000, true, true), ms('jitter_ms', 'Jitter', 5000)],
+  },
+  { kind: 'mysql_terminate', label: 'MySQL terminate', phase: 'statement', protocols: ['mysql'], help: 'Close both connections without sending the statement.', params: [] },
   {
     kind: 'sse_truncate',
     label: 'Stream: truncate',

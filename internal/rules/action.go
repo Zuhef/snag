@@ -55,6 +55,11 @@ const (
 	KindRedisWatchAbort ActionKind = "redis_watch_abort"
 	KindRedisDrop       ActionKind = "redis_drop"
 	KindRedisTerminate  ActionKind = "redis_terminate"
+
+	// MySQL actions (phase statement; mysql_error also startup).
+	KindMySQLError     ActionKind = "mysql_error"
+	KindMySQLDelay     ActionKind = "mysql_delay"
+	KindMySQLTerminate ActionKind = "mysql_terminate"
 )
 
 // Empty is the parameter type of actions that take no parameters.
@@ -239,6 +244,34 @@ type RedisDelayAction struct {
 	JitterMS int `yaml:"jitter_ms,omitempty" json:"jitter_ms,omitempty"`
 }
 
+// MySQLErrorAction answers a MySQL statement (or, with phase startup, a
+// new connection) with an ERR packet. Preset fills Errno, SQLState,
+// Message, Phase, Rollback and Close from internal/presets; explicitly set
+// fields win, so an explicit rollback: false overrides a preset's true.
+// Compile fills defaults, so fired actions always carry Errno, Message and
+// Phase, a SQLState in the statement phase, and non-nil Rollback and Close
+// (false in the startup phase): SQLSTATE HY000, phase statement and a
+// generic message.
+type MySQLErrorAction struct {
+	Errno    int    `yaml:"errno,omitempty" json:"errno,omitempty"`
+	SQLState string `yaml:"sqlstate,omitempty" json:"sqlstate,omitempty"`
+	Message  string `yaml:"message,omitempty" json:"message,omitempty"`
+	Phase    Phase  `yaml:"phase,omitempty" json:"phase,omitempty"`
+	// Rollback ends the open transaction before the error, as a deadlock
+	// does. Statement phase only.
+	Rollback *bool `yaml:"rollback,omitempty" json:"rollback,omitempty"`
+	// Close closes the connection after the error. Statement phase only.
+	Close  *bool  `yaml:"close,omitempty" json:"close,omitempty"`
+	Preset string `yaml:"preset,omitempty" json:"preset,omitempty"`
+}
+
+// MySQLDelayAction holds a MySQL statement for MS (+/- JitterMS) before
+// forwarding it.
+type MySQLDelayAction struct {
+	MS       int `yaml:"ms" json:"ms"`
+	JitterMS int `yaml:"jitter_ms,omitempty" json:"jitter_ms,omitempty"`
+}
+
 // Action is a single-key union: exactly one field is non-nil. It encodes as
 // {"<kind>": {params}}; a bare string "<kind>" decodes as that kind with
 // zero parameters.
@@ -278,6 +311,10 @@ type Action struct {
 	RedisWatchAbort *Empty            `yaml:"redis_watch_abort,omitempty" json:"redis_watch_abort,omitempty"`
 	RedisDrop       *Empty            `yaml:"redis_drop,omitempty" json:"redis_drop,omitempty"`
 	RedisTerminate  *Empty            `yaml:"redis_terminate,omitempty" json:"redis_terminate,omitempty"`
+
+	MySQLError     *MySQLErrorAction `yaml:"mysql_error,omitempty" json:"mysql_error,omitempty"`
+	MySQLDelay     *MySQLDelayAction `yaml:"mysql_delay,omitempty" json:"mysql_delay,omitempty"`
+	MySQLTerminate *Empty            `yaml:"mysql_terminate,omitempty" json:"mysql_terminate,omitempty"`
 	// Event-stream (SSE) actions, see sse.go.
 	SSETruncate   *SSETruncateAction   `yaml:"sse_truncate,omitempty" json:"sse_truncate,omitempty"`
 	SSEDisconnect *SSEDisconnectAction `yaml:"sse_disconnect,omitempty" json:"sse_disconnect,omitempty"`
@@ -358,10 +395,10 @@ func (a Action) Params() any {
 	return nil
 }
 
-// Phase returns the phase the action runs in. pg_error and redis_error run
-// in their Phase (startup, or statement and command; preset and default
-// resolved), all others have a fixed phase. Unknown or empty actions and
-// an invalid Phase return "".
+// Phase returns the phase the action runs in. pg_error, redis_error and
+// mysql_error run in their Phase (startup, or statement and command;
+// preset and default resolved), all others have a fixed phase. Unknown or
+// empty actions and an invalid Phase return "".
 func (a Action) Phase() Phase {
 	if a.PGError != nil {
 		return pgErrorPhase(a.PGError)
@@ -369,12 +406,15 @@ func (a Action) Phase() Phase {
 	if a.RedisError != nil {
 		return redisErrorPhase(a.RedisError)
 	}
+	if a.MySQLError != nil {
+		return mysqlErrorPhase(a.MySQLError)
+	}
 	return a.Kind().Phase()
 }
 
-// Phase returns the fixed phase of an action kind. For pg_error and
-// redis_error, which can also run in startup, it returns their default
-// (PhaseStatement and PhaseCommand).
+// Phase returns the fixed phase of an action kind. For pg_error,
+// redis_error and mysql_error, which can also run in startup, it returns
+// their default (PhaseStatement, PhaseCommand and PhaseStatement).
 func (k ActionKind) Phase() Phase {
 	switch k {
 	case KindLatency, KindBandwidth, KindSlicer, KindStall, KindResetPeer, KindSlowClose,
@@ -383,7 +423,7 @@ func (k ActionKind) Phase() Phase {
 	case KindDelay, KindAbort, KindRateLimit, KindDelayBody, KindTruncate, KindCorruptBody,
 		KindJSONMutate, KindSetHeaders, KindRemoveHeaders, KindDrop, KindDeadline, KindResetStream:
 		return PhaseRequest
-	case KindPGError, KindPGDelay, KindPGTerminate:
+	case KindPGError, KindPGDelay, KindPGTerminate, KindMySQLError, KindMySQLDelay, KindMySQLTerminate:
 		return PhaseStatement
 	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
 		return PhaseCommand
@@ -430,6 +470,8 @@ func (k ActionKind) protoSet(a *Action) protoSet {
 		return setOf(ProtocolPG)
 	case KindRedisError, KindRedisDelay, KindRedisMiss, KindRedisWatchAbort, KindRedisDrop, KindRedisTerminate:
 		return setOf(ProtocolRedis)
+	case KindMySQLError, KindMySQLDelay, KindMySQLTerminate:
+		return setOf(ProtocolMySQL)
 	}
 	if k.IsSSE() {
 		return setOf(ProtocolHTTP)

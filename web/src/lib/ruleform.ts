@@ -264,7 +264,7 @@ export function modelToAction(m: ActionModel, index: number, errors: FieldError[
         break;
       }
       case 'select':
-        if (value !== '') params[p.key] = p.numeric ? Number(value) : value;
+        if (value !== '') params[p.key] = p.numeric ? Number(value) : p.boolean ? value === 'true' : value;
         break;
       case 'text':
         if (value !== '') params[p.key] = value;

@@ -186,6 +186,7 @@ const (
 	ProtocolGRPC  = rules.ProtocolGRPC
 	ProtocolPG    = rules.ProtocolPG
 	ProtocolRedis = rules.ProtocolRedis
+	ProtocolMySQL = rules.ProtocolMySQL
 )
 
 // Trigger counter scopes.

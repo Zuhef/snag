@@ -142,7 +142,7 @@ func TestValidateRedisBad(t *testing.T) {
 	cases := []struct {
 		name, yaml, field, msg string
 	}{
-		{"bad protocol lists redis", "proxies: [{name: a, protocol: memcached, listen: '127.0.0.1:1', upstream: 'a:1'}]", "proxies[0].protocol", `must be one of tcp, http, grpc, pg, redis (got "memcached")`},
+		{"bad protocol lists redis", "proxies: [{name: a, protocol: memcached, listen: '127.0.0.1:1', upstream: 'a:1'}]", "proxies[0].protocol", `must be one of tcp, http, grpc, pg, redis, mysql (got "memcached")`},
 		{"pg opts on redis", "proxies: [{name: a, protocol: redis, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: deny}}]", "proxies[0].pg", "only valid for protocol pg"},
 		{"code lower", r("  - {name: r, proxy: cache, actions: [{redis_error: {code: readonly}}]}"), "rules[0].actions[0].redis_error.code", "must be an upper-case error prefix such as READONLY (A-Z, 0-9, _; at most 32)"},
 		{"code digit first", r("  - {name: r, proxy: cache, actions: [{redis_error: {code: 1ERR}}]}"), "rules[0].actions[0].redis_error.code", "upper-case error prefix"},

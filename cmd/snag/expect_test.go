@@ -584,3 +584,32 @@ func TestReportWithoutExpectations(t *testing.T) {
 		}
 	}
 }
+
+// TestEvaluateMySQLProxyChecks: a mysql proxy counts statements, faults
+// and latency like a redis proxy and never reports upstream errors.
+func TestEvaluateMySQLProxyChecks(t *testing.T) {
+	exp := &rules.Expect{Proxies: []rules.ProxyExpect{{
+		Name: "sql", MinSamples: u64(5), MinRequests: u64(5), MaxErrorRate: f64(0.5), MinFaultRate: f64(0.4), MaxFaultRate: f64(0.4),
+		MaxLatency: []rules.LatencyExpect{{Quantile: 0.5, MaxMS: 10}},
+	}}}
+	life := events.Snapshot{Proxies: map[string]events.ProxyStats{"sql": {Requests: 5, Faults: 3, ConnFaults: 1, Latency: histo(0, 5)}}}
+	res := evaluateExpect(expectInput{expect: exp, lifetime: life, protocols: map[string]rules.Protocol{"sql": rules.ProtocolMySQL}})
+	if len(res.Checks) != 5 {
+		t.Fatalf("checks %+v", res.Checks)
+	}
+	for _, c := range res.Checks {
+		want := verdictPass
+		if c.Kind == checkErrorRate {
+			want = verdictInconclusive
+			if c.Observed != nil || c.Detail != "not measured for mysql proxies (only http and grpc report upstream errors)" {
+				t.Errorf("%s: %+v", c.ID, c)
+			}
+		}
+		if c.Verdict != want {
+			t.Errorf("%s: %+v, want %s", c.ID, c, want)
+		}
+	}
+	if res.Verdict != verdictInconclusive {
+		t.Errorf("verdict %s", res.Verdict)
+	}
+}

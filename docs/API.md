@@ -220,7 +220,7 @@ its container this way: its client connects to the mapped port and sends
 | GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
 | PUT | `/v1/config` | Config (YAML or JSON) | `{version, expired}`: the whole config replaced in one step; `expired` lists rules dropped because their deadline had passed |
 | POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
-| GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none) |
+| GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...], mysql: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none) |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
 | GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `since_seq` |
 | GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind` |
@@ -467,8 +467,8 @@ same event object:
 | `seq` | Monotonic sequence number. |
 | `time` | When the event was published (RFC 3339). |
 | `kind` | `fault`, `pass`, `conn_open`, `conn_close`, `error` or `config`. |
-| `proxy`, `protocol`, `conn_id` | Where it happened. `protocol` is `tcp`, `http`, `grpc`, `pg` or `redis`. |
-| `req_id` | Set on HTTP request, gRPC call, Postgres statement and Redis command events. Absent on connection-level events and on startup faults. |
+| `proxy`, `protocol`, `conn_id` | Where it happened. `protocol` is `tcp`, `http`, `grpc`, `pg`, `redis` or `mysql`. |
+| `req_id` | Set on HTTP request, gRPC call, Postgres statement, Redis command and MySQL statement events. Absent on connection-level events and on startup faults. |
 | `rule`, `action` | The first rule and action that took effect (mirrors `applied[0]`). |
 | `applied` | Every `{rule, action}` that took effect, in order, up to 64 entries. |
 | `applied_omitted` | Number of further entries left out of `applied` (absent when none). Statistics still count them; `rule` filters only match the entries kept. |
@@ -587,7 +587,7 @@ that cannot be read is left out rather than reported as 0.
 
 ```
 $ curl -s -H "Authorization: Bearer $TOKEN" $API/metrics | grep snag_requests_total
-# HELP snag_requests_total Terminal requests (HTTP/gRPC requests, Postgres statements and Redis commands), passed or faulted.
+# HELP snag_requests_total Terminal requests (HTTP/gRPC requests, Postgres statements, Redis commands and MySQL statements), passed or faulted.
 # TYPE snag_requests_total counter
 snag_requests_total{proxy="web"} 5
 ```

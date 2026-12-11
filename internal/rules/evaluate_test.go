@@ -18,6 +18,7 @@ proxies:
   - {name: db, protocol: pg, listen: "127.0.0.1:3", upstream: "a:1"}
   - {name: raw, protocol: tcp, listen: "127.0.0.1:4", upstream: "a:1"}
   - {name: cache, protocol: redis, listen: "127.0.0.1:5", upstream: "a:1"}
+  - {name: sql, protocol: mysql, listen: "127.0.0.1:6", upstream: "a:1"}
 rules:
 `
 

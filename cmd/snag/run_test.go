@@ -502,7 +502,7 @@ expect:
 		t.Fatal(err)
 	}
 	r := runCLI(t, "validate", "-c", p)
-	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc, pg and redis proxies count requests") ||
+	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc, pg, redis and mysql proxies count requests") ||
 		!strings.Contains(r.stdout, `expect.proxies[2].max_error_rate: only http and grpc proxies report upstream errors (proxy "cache" is redis)`) ||
 		strings.Count(r.stdout, "expect.proxies[") != 2 {
 		t.Fatalf("exit %d stdout %q stderr %q", r.code, r.stdout, r.stderr)

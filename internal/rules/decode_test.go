@@ -294,7 +294,7 @@ func TestActionKindAndMarshal(t *testing.T) {
 			t.Fatalf("%s marshals as %s", k, b)
 		}
 	}
-	if len(ActionKinds()) != 39 {
+	if len(ActionKinds()) != 42 {
 		t.Fatalf("got %d action kinds", len(ActionKinds()))
 	}
 }

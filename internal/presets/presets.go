@@ -429,11 +429,12 @@ type Catalog struct {
 	HTTP    []HTTPPreset     `json:"http"`
 	PG      []PGPreset       `json:"pg"`
 	Redis   []RedisPreset    `json:"redis"`
+	MySQL   []MySQLPreset    `json:"mysql"`
 }
 
 // List returns every preset, grouped by family.
 func List() Catalog {
-	return Catalog{Network: NetworkProfiles(), HTTP: HTTPPresets(), PG: PGPresets(), Redis: RedisPresets()}
+	return Catalog{Network: NetworkProfiles(), HTTP: HTTPPresets(), PG: PGPresets(), Redis: RedisPresets(), MySQL: MySQLPresets()}
 }
 
 // Lookup reports which family a preset name belongs to. Names are unique
@@ -451,12 +452,15 @@ func Lookup(name string) (Kind, bool) {
 	if _, ok := Redis(name); ok {
 		return KindRedis, true
 	}
+	if _, ok := MySQL(name); ok {
+		return KindMySQL, true
+	}
 	return "", false
 }
 
 // Names returns every preset name, sorted.
 func Names() []string {
-	out := make([]string, 0, len(networkProfiles)+len(httpPresets)+len(pgPresets)+len(redisPresets))
+	out := make([]string, 0, len(networkProfiles)+len(httpPresets)+len(pgPresets)+len(redisPresets)+len(mysqlPresets))
 	for _, p := range networkProfiles {
 		out = append(out, p.Name)
 	}
@@ -467,6 +471,9 @@ func Names() []string {
 		out = append(out, p.Name)
 	}
 	for _, p := range redisPresets {
+		out = append(out, p.Name)
+	}
+	for _, p := range mysqlPresets {
 		out = append(out, p.Name)
 	}
 	sort.Strings(out)

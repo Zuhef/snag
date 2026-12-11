@@ -945,6 +945,62 @@ async function main() {
   await nav.getByText('web', { exact: true }).click();
   log('redis proxy created from the dialog');
 
+  // 8f. MySQL: rollback and close are tri-state. An explicit false (which
+  // overrides the preset's true) and an absent field both survive a save
+  // from the form; a rule on "*" needs no mysql proxy.
+  const myActions = [
+    { mysql_error: { rollback: false, preset: 'mysql_deadlock' } },
+    { mysql_error: { errno: 1205, close: true } },
+  ];
+  await api('POST', '/v1/rules', { name: 'e2e-mysql', proxy: '*', match: { statement: '^insert' }, actions: myActions });
+  const myCard = page.locator('article[data-rule="e2e-mysql"]');
+  await myCard.waitFor();
+  await page.getByRole('button', { name: 'Edit rule e2e-mysql' }).click();
+  const myDlg = page.getByRole('dialog', { name: 'Edit rule e2e-mysql' });
+  await myDlg.getByText('✓ Valid').waitFor();
+  const rollbacks = myDlg.getByLabel('Roll back the transaction (optional)');
+  const closes = myDlg.getByLabel('Close the connection (optional)');
+  assert((await rollbacks.nth(0).inputValue()) === 'false', 'explicit rollback: false shown as no');
+  assert((await closes.nth(0).inputValue()) === '', 'absent close shown as default');
+  assert((await closes.nth(1).inputValue()) === 'true', 'close: true shown as yes');
+  await myDlg.getByRole('button', { name: 'Save rule' }).click();
+  await myDlg.waitFor({ state: 'hidden' });
+  const mySaved = await api('GET', '/v1/rules/e2e-mysql');
+  assert(require('node:util').isDeepStrictEqual(mySaved.actions, myActions), `mysql actions changed by a form save: ${JSON.stringify(mySaved.actions)}`);
+  // Choosing "no" in the form writes false; "default" leaves the key out.
+  await page.getByRole('button', { name: 'Edit rule e2e-mysql' }).click();
+  await myDlg.getByText('✓ Valid').waitFor();
+  await closes.nth(1).selectOption('false');
+  await rollbacks.nth(0).selectOption('');
+  await myDlg.getByRole('button', { name: 'Save rule' }).click();
+  await myDlg.waitFor({ state: 'hidden' });
+  const myEdited = await api('GET', '/v1/rules/e2e-mysql');
+  assert(
+    require('node:util').isDeepStrictEqual(myEdited.actions, [{ mysql_error: { preset: 'mysql_deadlock' } }, { mysql_error: { errno: 1205, close: false } }]),
+    `mysql tri-state edit: ${JSON.stringify(myEdited.actions)}`,
+  );
+  await api('DELETE', '/v1/rules/e2e-mysql');
+  await myCard.waitFor({ state: 'detached' });
+  log('mysql rollback/close: false, true and unset saved from the form as given');
+
+  // A mysql proxy's client_tls survives an edit in the proxy dialog.
+  await api('POST', '/v1/proxies', {
+    name: 'e2e-db', protocol: 'mysql', listen: `127.0.0.1:${await freePort()}`, upstream: '127.0.0.1:1',
+    enabled: false, mysql: { client_tls: 'passthrough' },
+  });
+  await nav.getByText('e2e-db', { exact: true }).click();
+  await page.getByRole('button', { name: 'Edit proxy' }).click();
+  const dbDlg = page.getByRole('dialog', { name: 'Edit proxy e2e-db' });
+  assert((await dbDlg.getByLabel('Client TLS (MySQL)').inputValue()) === 'passthrough', 'mysql client_tls shown');
+  await dbDlg.getByRole('button', { name: 'Save proxy' }).click();
+  await dbDlg.waitFor({ state: 'hidden' });
+  const db = await api('GET', '/v1/proxies/e2e-db');
+  assert(db.mysql?.client_tls === 'passthrough' && !db.pg, `mysql client_tls after a dialog save: ${JSON.stringify(db)}`);
+  await api('DELETE', '/v1/proxies/e2e-db');
+  await nav.getByText('e2e-db', { exact: true }).waitFor({ state: 'hidden' });
+  await nav.getByText('web', { exact: true }).click();
+  log('mysql proxy client_tls kept by the proxy dialog');
+
   // 9. Traffic: events in the log, charts update.
   await page.getByRole('tab', { name: 'Request log' }).click();
   const codes = await traffic(proxyPort, 60);

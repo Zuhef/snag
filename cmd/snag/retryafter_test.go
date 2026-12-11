@@ -180,6 +180,7 @@ func TestValidateRetryAfterRefs(t *testing.T) {
 		{base + "expect: {proxies: [{name: web, max_retry_after_violations: 0}]}\n", "not covered by retry_after"},
 		{base + "retry_after: {}\nexpect: {proxies: [{name: rpc, max_retry_after_violations: 0}]}\n", "only http proxies"},
 		{base + "  - {name: cache, protocol: redis, listen: '127.0.0.1:0', upstream: 'a:1'}\nretry_after: {}\nexpect: {proxies: [{name: cache, max_retry_after_violations: 0}]}\n", `only http proxies have Retry-After (proxy "cache" is redis)`},
+		{base + "  - {name: sql, protocol: mysql, listen: '127.0.0.1:0', upstream: 'a:1'}\nretry_after: {}\nexpect: {proxies: [{name: sql, max_retry_after_violations: 0}]}\n", `only http proxies have Retry-After (proxy "sql" is mysql)`},
 		{base + "retry_after: {refault: true}\n", "retry_after.refault: requires source: injected"},
 	} {
 		r := runCLIInput(t, tc.doc, "validate", "-c", "-")

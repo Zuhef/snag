@@ -35,11 +35,11 @@ import (
 )
 
 // Options configures an Engine. The zero value is usable: events go to a
-// new in-memory Bus, logs are discarded, and only tcp, pg and redis proxies
-// can run.
+// new in-memory Bus, logs are discarded, and only tcp, pg, redis and mysql
+// proxies can run.
 type Options struct {
 	// Factories builds the adapter Handler of each protocol. The engine
-	// provides pg and redis itself (an entry here overrides it); tcp
+	// provides pg, redis and mysql itself (an entry here overrides it); tcp
 	// proxies are relayed by the proxy manager and need none. A proxy whose
 	// protocol has no factory fails to start with a clear error.
 	Factories map[rules.Protocol]adapter.Factory
@@ -162,7 +162,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	lc := c.Log
 	e.logCfg.Store(&lc)
 
-	factories := map[rules.Protocol]adapter.Factory{rules.ProtocolPG: newPGHandler, rules.ProtocolRedis: newRedisHandler}
+	factories := map[rules.Protocol]adapter.Factory{rules.ProtocolPG: newPGHandler, rules.ProtocolRedis: newRedisHandler, rules.ProtocolMySQL: newMySQLHandler}
 	for p, f := range opts.Factories {
 		if f != nil {
 			factories[p] = f
@@ -541,8 +541,8 @@ func applyDetail(version uint64, cfg *rules.Config, started, stopped []string) s
 }
 
 // specEqual reports whether two proxy specs (with defaults applied) run
-// the same proxy. They are compared deeply, except that an absent tls or
-// pg block equals an empty one: the two only differ in how the config was
+// the same proxy. They are compared deeply, except that an absent tls, pg
+// or mysql block equals an empty one: the two only differ in how the config was
 // written (YAML export, a JSON body), and restarting the proxy for that
 // would drop its open connections.
 func specEqual(a, b rules.ProxySpec) bool {
@@ -555,6 +555,9 @@ func canonicalSpec(s rules.ProxySpec) rules.ProxySpec {
 	}
 	if s.PG != nil && *s.PG == (rules.PGOptions{}) {
 		s.PG = nil
+	}
+	if s.MySQL != nil && *s.MySQL == (rules.MySQLOptions{}) {
+		s.MySQL = nil
 	}
 	return s
 }

@@ -55,6 +55,13 @@ func FuzzLoad(f *testing.F) {
 		evalProxies + "  - {name: s, proxy: web, actions: [{sse_error: {provider: openai-responses, code: rate_limit_exceeded}}, {sse_strip_done: {markers: []}}]}\n",
 		`{"rules": [{"name": "s", "proxy": "*", "actions": [{"sse_truncate": {"after_events": null}}, {"sse_error": {"provider": "openai", "message": "\u00e9\u0000"}}]}]}`,
 		"expect: {rules: [{name: s, action: sse_truncate, min_fired: 1}]}",
+		mysqlFullYAML,
+		evalProxies + "  - {name: a, proxy: sql, match: {statement: '^sel'}, scope: route, trigger: {every_nth: 2}, actions: [{mysql_error: {errno: 1205, sqlstate: HY000, rollback: false}}, {mysql_delay: {ms: 1, jitter_ms: 1}}]}\n" +
+			"  - {name: b, proxy: '*', actions: [{mysql_error: {preset: mysql_deadlock, phase: startup}}]}\n" +
+			"  - {name: c, proxy: sql, actions: [{mysql_error: {preset: mysql_server_shutdown, close: false}}, mysql_terminate]}\n",
+		"log: {mysql_statements: true}\nproxies: [{name: m, protocol: mysql, listen: ':1', upstream: 'a:1', mysql: {client_tls: passthrough}}]\nrules: [{name: r, proxy: m, actions: [{latency: {ms: 1}}]}]",
+		`{"rules": [{"name": "r", "proxy": "*", "actions": [{"mysql_error": {"errno": 2013, "rollback": null, "close": true}}, {"mysql_delay": {"ms": 2}}, {"mysql_error": null}]}]}`,
+		"expect: {rules: [{name: m, action: mysql_error, min_fired: 1}]}",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

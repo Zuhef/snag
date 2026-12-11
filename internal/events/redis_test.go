@@ -352,7 +352,7 @@ func TestRedisStats(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"# HELP snag_requests_total Terminal requests (HTTP/gRPC requests, Postgres statements and Redis commands), passed or faulted.",
+		"# HELP snag_requests_total Terminal requests (HTTP/gRPC requests, Postgres statements, Redis commands and MySQL statements), passed or faulted.",
 		`snag_requests_total{proxy="cache"} 2`,
 	} {
 		if !strings.Contains(buf.String(), want) {

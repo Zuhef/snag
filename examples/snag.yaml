@@ -13,6 +13,7 @@ api:
 log:
   capture_bodies: false
   pg_statements: false
+  mysql_statements: false
 
 proxies:
   - name: orders-api             # HTTP/1.1 reverse proxy
@@ -36,6 +37,12 @@ proxies:
     listen: 127.0.0.1:16379
     upstream: 127.0.0.1:6379
     max_conns: 64
+
+  - name: mysql-main             # MySQL / MariaDB wire protocol
+    protocol: mysql
+    listen: 127.0.0.1:13306
+    upstream: 127.0.0.1:3306
+    mysql: { client_tls: deny }
 
   - name: memcached              # plain TCP (memcached, anything)
     protocol: tcp
@@ -129,6 +136,15 @@ rules:
     trigger: { every_nth: 3 }
     actions:
       - redis_miss
+
+  # 5% of INSERTs fail with a deadlock and their transaction is rolled
+  # back, as InnoDB does: does the application retry the whole transaction?
+  - name: mysql-deadlocks
+    proxy: mysql-main
+    match: { statement: '^\s*insert\b' }
+    trigger: { percent: 5 }
+    actions:
+      - mysql_error: { preset: mysql_deadlock }
 
   # Cache connections are reset after 10s, but only on demand.
   - name: cache-resets

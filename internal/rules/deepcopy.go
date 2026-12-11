@@ -40,6 +40,7 @@ func (p ProxySpec) DeepCopy() ProxySpec {
 		g := *p.PG
 		out.PG = &g
 	}
+	out.MySQL = clonePtr(p.MySQL)
 	return out
 }
 
@@ -103,6 +104,15 @@ func (a Action) DeepCopy() Action {
 		RedisWatchAbort: clonePtr(a.RedisWatchAbort),
 		RedisDrop:       clonePtr(a.RedisDrop),
 		RedisTerminate:  clonePtr(a.RedisTerminate),
+
+		MySQLDelay:     clonePtr(a.MySQLDelay),
+		MySQLTerminate: clonePtr(a.MySQLTerminate),
+	}
+	if a.MySQLError != nil {
+		e := *a.MySQLError
+		e.Rollback = clonePtr(e.Rollback)
+		e.Close = clonePtr(e.Close)
+		out.MySQLError = &e
 	}
 	deepCopySSE(a, &out)
 	if a.Abort != nil {

@@ -1,8 +1,8 @@
 // Wire types of the snag control API (internal/api, internal/rules,
 // internal/events). Fields the server omits when zero are optional.
 
-export type Protocol = 'tcp' | 'http' | 'grpc' | 'pg' | 'redis';
-export const PROTOCOLS: readonly Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis'];
+export type Protocol = 'tcp' | 'http' | 'grpc' | 'pg' | 'redis' | 'mysql';
+export const PROTOCOLS: readonly Protocol[] = ['tcp', 'http', 'grpc', 'pg', 'redis', 'mysql'];
 
 export interface TLSSpec {
   upstream?: boolean;
@@ -21,6 +21,7 @@ export interface ProxySpec {
   enabled: boolean;
   tls?: TLSSpec;
   pg?: { client_tls?: string };
+  mysql?: { client_tls?: string };
 }
 
 export interface ProxyStatus {

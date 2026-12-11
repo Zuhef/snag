@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
@@ -131,5 +132,76 @@ func TestExampleRedisProxyStarts(t *testing.T) {
 			t.Fatalf("pass events %+v", evs)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestExampleMySQLProxyStarts runs examples/snag.yaml with the adapters
+// snag ships, on free ports: its mysql proxy starts, relays a login and a
+// query to a fake MySQL server, and reports the query.
+func TestExampleMySQLProxyStarts(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "snag.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := rules.Load(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &mysqltest.Server{Users: map[string]mysqltest.User{"u": {Password: "p"}}, Respond: func([]byte) []byte {
+		return mysqltest.Packets(1, mysqltest.OK(0, 0, mysqltest.StatusAutocommit, 0))
+	}}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	mysqlProxies := 0
+	for i := range cfg.Proxies {
+		cfg.Proxies[i].Listen = "127.0.0.1:0"
+		if cfg.Proxies[i].Protocol == rules.ProtocolMySQL {
+			cfg.Proxies[i].Upstream = srv.Addr()
+			mysqlProxies++
+		}
+	}
+	if mysqlProxies == 0 {
+		t.Fatal("examples/snag.yaml has no mysql proxy")
+	}
+	e, err := engine.New(cfg, engine.Options{Factories: factories(), ShutdownGrace: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err := e.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range e.Status() {
+		i := slices.IndexFunc(cfg.Proxies, func(p rules.ProxySpec) bool { return p.Name == st.Name })
+		if cfg.Proxies[i].Protocol != rules.ProtocolMySQL {
+			continue
+		}
+		if !st.Listening || st.Error != "" {
+			t.Fatalf("%s: %+v", st.Name, st)
+		}
+		c, err := mysqltest.Dial(st.Addr, mysqltest.Config{User: "u", Password: "p"})
+		if err != nil {
+			t.Fatalf("%s: login: %v", st.Name, err)
+		}
+		if _, err := c.Query("SELECT 1"); err != nil {
+			t.Fatalf("%s: query: %v", st.Name, err)
+		}
+		c.Close()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		evs := e.Bus().Recent(events.Query{Kind: events.KindPass, Limit: 100})
+		if len(evs) == mysqlProxies && evs[0].Protocol == "mysql" && evs[0].MySQL != nil && evs[0].MySQL.Command == "query" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pass events %+v", evs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := srv.Err(); err != nil {
+		t.Fatal(err)
 	}
 }

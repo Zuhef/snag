@@ -21,6 +21,7 @@ type PresetCatalog struct {
 	HTTP    []HTTPPresetInfo         `json:"http"`
 	PG      []presets.PGPreset       `json:"pg"`
 	Redis   []presets.RedisPreset    `json:"redis"`
+	MySQL   []presets.MySQLPreset    `json:"mysql"`
 }
 
 // ListPresets returns all presets with HTTP presets decoded into typed
@@ -32,6 +33,7 @@ func ListPresets() PresetCatalog {
 		HTTP:    []HTTPPresetInfo{},
 		PG:      presets.PGPresets(),
 		Redis:   presets.RedisPresets(),
+		MySQL:   presets.MySQLPresets(),
 	}
 	for _, p := range presets.HTTPPresets() {
 		t, acts, err := PresetActions(p.Name)
@@ -45,9 +47,9 @@ func ListPresets() PresetCatalog {
 
 // PresetActions returns the trigger and actions a preset applies:
 // a network preset is a profile action, a pg preset a pg_error with that
-// preset, a Redis preset a redis_error with that preset, an HTTP preset its
-// decoded fragment. The trigger is empty (always) unless the preset defines
-// one.
+// preset, a Redis preset a redis_error with that preset, a MySQL preset a
+// mysql_error with that preset, an HTTP preset its decoded fragment. The
+// trigger is empty (always) unless the preset defines one.
 func PresetActions(name string) (Trigger, []Action, error) {
 	kind, ok := presets.Lookup(name)
 	if !ok {
@@ -60,6 +62,8 @@ func PresetActions(name string) (Trigger, []Action, error) {
 		return Trigger{}, []Action{{PGError: &PGErrorAction{Preset: name}}}, nil
 	case presets.KindRedis:
 		return Trigger{}, []Action{{RedisError: &RedisErrorAction{Preset: name}}}, nil
+	case presets.KindMySQL:
+		return Trigger{}, []Action{{MySQLError: &MySQLErrorAction{Preset: name}}}, nil
 	}
 	p, _ := presets.HTTP(name)
 	var t Trigger

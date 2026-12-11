@@ -63,12 +63,12 @@ type redisToken struct {
 	kind rules.ActionKind
 	term int
 	// delays are the contributing delays, for DelayActive.
-	delays []redisDelay
+	delays []ruleDelay
 }
 
-// redisDelay is one redis_delay of a decision: its rule, the rule's
+// ruleDelay is one delay action of a decision: its rule, the rule's
 // generation when it fired and the delay drawn.
-type redisDelay struct {
+type ruleDelay struct {
 	rule string
 	gen  uint64
 	d    time.Duration
@@ -231,7 +231,7 @@ func (h *redisHandler) decide(rs *rules.RuleSet, fired []rules.Fired, phase rule
 			case a.RedisDelay != nil && phase == rules.PhaseCommand:
 				d := max(0, time.Duration(a.RedisDelay.MS)*time.Millisecond+h.jitter(tok.pc, a.RedisDelay.JitterMS))
 				f.Delay += d
-				tok.delays = append(tok.delays, redisDelay{rule: fd.Rule.Name, gen: rs.RuleGen(fd.Rule.Name), d: d})
+				tok.delays = append(tok.delays, ruleDelay{rule: fd.Rule.Name, gen: rs.RuleGen(fd.Rule.Name), d: d})
 			case f.Kind != "":
 				continue
 			case a.RedisError != nil:

@@ -49,8 +49,8 @@ func (c *Config) ApplyDefaults() {
 	c.RetryAfter.ApplyDefaults()
 }
 
-// ApplyDefaults normalizes the listen address and sets pg.client_tls to
-// "deny" for pg proxies.
+// ApplyDefaults normalizes the listen address and sets pg.client_tls and
+// mysql.client_tls to "deny" for pg and mysql proxies.
 func (p *ProxySpec) ApplyDefaults() {
 	p.Listen = NormalizeListen(p.Listen)
 	if p.Protocol == ProtocolPG {
@@ -59,6 +59,14 @@ func (p *ProxySpec) ApplyDefaults() {
 		}
 		if p.PG.ClientTLS == "" {
 			p.PG.ClientTLS = ClientTLSDeny
+		}
+	}
+	if p.Protocol == ProtocolMySQL {
+		if p.MySQL == nil {
+			p.MySQL = &MySQLOptions{}
+		}
+		if p.MySQL.ClientTLS == "" {
+			p.MySQL.ClientTLS = ClientTLSDeny
 		}
 	}
 }

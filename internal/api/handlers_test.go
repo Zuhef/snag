@@ -561,7 +561,7 @@ func TestReadOnlyEndpoints(t *testing.T) {
 	expect(t, r, http.StatusOK)
 	var pc map[string]json.RawMessage
 	r.json(t, &pc)
-	for _, k := range []string{"network", "http", "pg", "redis"} {
+	for _, k := range []string{"network", "http", "pg", "redis", "mysql"} {
 		if len(pc[k]) < 3 {
 			t.Errorf("presets %q: %s", k, pc[k])
 		}
@@ -569,6 +569,10 @@ func TestReadOnlyEndpoints(t *testing.T) {
 	var redis []presets.RedisPreset
 	if err := json.Unmarshal(pc["redis"], &redis); err != nil || !reflect.DeepEqual(redis, presets.RedisPresets()) {
 		t.Errorf("presets redis: %v %s", err, pc["redis"])
+	}
+	var mysql []presets.MySQLPreset
+	if err := json.Unmarshal(pc["mysql"], &mysql); err != nil || !reflect.DeepEqual(mysql, presets.MySQLPresets()) {
+		t.Errorf("presets mysql: %v %s", err, pc["mysql"])
 	}
 
 	// Traffic through the proxy produces conn events and stats.

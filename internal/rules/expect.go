@@ -37,13 +37,13 @@ const (
 
 // The proxy protocols each kind of proxy check of the expect block can
 // measure. Only http and grpc mark requests that failed because of the
-// upstream: a redis server's error replies are ordinary results.
+// upstream: redis and mysql servers' error replies are ordinary results.
 var (
 	ExpectErrorRateProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC}
-	ExpectLatencyProtocols   = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolRedis}
+	ExpectLatencyProtocols   = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolRedis, ProtocolMySQL}
 	// ExpectRequestProtocols count requests: min_requests and the fault
 	// rates.
-	ExpectRequestProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis}
+	ExpectRequestProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis, ProtocolMySQL}
 )
 
 // ProtocolList names protocols in prose, as in "http, grpc and redis".
@@ -102,7 +102,7 @@ type ProxyExpect struct {
 	// Name is the proxy; it need not exist when the run starts.
 	Name string `yaml:"name" json:"name"`
 	// MinRequests is the least number of requests the proxy must see
-	// (http, grpc, pg and redis).
+	// (http, grpc, pg, redis and mysql).
 	MinRequests *uint64 `yaml:"min_requests,omitempty" json:"min_requests,omitempty"`
 	// MinSamples overrides Expect.MinSamples for this proxy.
 	MinSamples *uint64 `yaml:"min_samples,omitempty" json:"min_samples,omitempty"`
@@ -110,10 +110,10 @@ type ProxyExpect struct {
 	// the upstream (http and grpc).
 	MaxErrorRate *float64 `yaml:"max_error_rate,omitempty" json:"max_error_rate,omitempty"`
 	// MinFaultRate and MaxFaultRate bound the share of requests that got
-	// a fault (http, grpc, pg and redis).
+	// a fault (http, grpc, pg, redis and mysql).
 	MinFaultRate *float64 `yaml:"min_fault_rate,omitempty" json:"min_fault_rate,omitempty"`
 	MaxFaultRate *float64 `yaml:"max_fault_rate,omitempty" json:"max_fault_rate,omitempty"`
-	// MaxLatency bounds latency quantiles (http, grpc and redis).
+	// MaxLatency bounds latency quantiles (http, grpc, redis and mysql).
 	MaxLatency []LatencyExpect `yaml:"max_latency,omitempty" json:"max_latency,omitempty"`
 	// MaxRetryAfterViolations bounds the early retries the Retry-After
 	// checker counted (http proxies covered by the retry_after block).

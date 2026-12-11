@@ -361,7 +361,7 @@ snag-live.yaml: ok (2 proxies, 3 rules)
 
 ```
 $ snag validate -c examples/snag.yaml
-examples/snag.yaml: ok (5 proxies, 10 rules)
+examples/snag.yaml: ok (6 proxies, 11 rules)
 ```
 
 ## snag proxy
@@ -372,13 +372,13 @@ Only the affected listener restarts.
 ### snag proxy add
 
 ```
-snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis --listen ADDR --upstream HOST:PORT [flags]
+snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis|mysql --listen ADDR --upstream HOST:PORT [flags]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--name` | Proxy name (`[a-z0-9][a-z0-9-]{0,62}`). |
-| `--protocol` | `tcp`, `http`, `grpc`, `pg` or `redis` (default `tcp`). |
+| `--protocol` | `tcp`, `http`, `grpc`, `pg`, `redis` or `mysql` (default `tcp`). |
 | `--listen` | Listen address; a bare `:port` means `127.0.0.1:port`. |
 | `--upstream` | Upstream `host:port`. |
 | `--max-conns N` | Maximum concurrent client connections (`0` = unlimited). |

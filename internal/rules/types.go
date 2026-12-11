@@ -18,11 +18,12 @@ const (
 	ProtocolGRPC  Protocol = "grpc"
 	ProtocolPG    Protocol = "pg"
 	ProtocolRedis Protocol = "redis"
+	ProtocolMySQL Protocol = "mysql"
 )
 
 // Protocols lists every supported protocol. A protocol's index is its bit
 // in protocol sets, so new protocols are appended (at most 8).
-var Protocols = []Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis}
+var Protocols = []Protocol{ProtocolTCP, ProtocolHTTP, ProtocolGRPC, ProtocolPG, ProtocolRedis, ProtocolMySQL}
 
 // Phase is the point in a connection's life at which rules are evaluated.
 type Phase string
@@ -33,11 +34,13 @@ const (
 	PhaseConn Phase = "conn"
 	// PhaseRequest is evaluated once per HTTP request or gRPC call.
 	PhaseRequest Phase = "request"
-	// PhaseStatement is evaluated once per Postgres statement (simple Query or Parse).
+	// PhaseStatement is evaluated once per Postgres statement (simple
+	// Query or Parse) or MySQL statement execution (COM_QUERY or
+	// COM_STMT_EXECUTE).
 	PhaseStatement Phase = "statement"
 	// PhaseStartup is evaluated once per Postgres startup, before
-	// AuthenticationOk, and once per accepted Redis connection, before
-	// anything is read or dialed.
+	// AuthenticationOk, and once per accepted Redis or MySQL connection,
+	// before anything is read or dialed.
 	PhaseStartup Phase = "startup"
 	// PhaseCommand is evaluated once per inspected Redis command.
 	PhaseCommand Phase = "command"
@@ -53,7 +56,7 @@ const (
 	ScopeRule Scope = "rule"
 	// ScopeRoute keeps one counter per route: "METHOD /path" for HTTP, the
 	// full method "/pkg.Service/Method" for gRPC, the statement
-	// fingerprint for Postgres and the command name for Redis.
+	// fingerprint for Postgres and MySQL and the command name for Redis.
 	ScopeRoute Scope = "route"
 	// ScopeConnection keeps one counter per client connection.
 	ScopeConnection Scope = "connection"
@@ -78,9 +81,10 @@ const (
 	DistNormal  Distribution = "normal"
 )
 
-// Postgres client TLS handling modes.
+// Client TLS handling modes of pg and mysql proxies.
 const (
-	// ClientTLSDeny answers SSLRequest/GSSENCRequest with 'N'.
+	// ClientTLSDeny refuses client TLS: pg answers SSLRequest and
+	// GSSENCRequest with 'N', mysql never offers TLS in its greeting.
 	ClientTLSDeny = "deny"
 	// ClientTLSPassthrough relays TLS untouched; only L4 actions apply.
 	ClientTLSPassthrough = "passthrough"
@@ -239,6 +243,9 @@ type LogConfig struct {
 	// RedisKeys records the first examined key of each Redis command in
 	// events (escaped, at most 200 bytes). Off by default.
 	RedisKeys bool `yaml:"redis_keys,omitempty" json:"redis_keys,omitempty"`
+	// MySQLStatements records the normalized text of each MySQL statement
+	// in events (literals replaced by ?). Off by default.
+	MySQLStatements bool `yaml:"mysql_statements,omitempty" json:"mysql_statements,omitempty"`
 }
 
 // ProxySpec declares one listener and its upstream.
@@ -246,15 +253,16 @@ type LogConfig struct {
 // Enabled defaults to true when decoded from YAML or JSON; a ProxySpec
 // built as a Go literal must set it explicitly.
 type ProxySpec struct {
-	Name        string     `yaml:"name" json:"name"`
-	Protocol    Protocol   `yaml:"protocol" json:"protocol"`
-	Listen      string     `yaml:"listen" json:"listen"`
-	Upstream    string     `yaml:"upstream" json:"upstream"`
-	AllowRemote bool       `yaml:"allow_remote,omitempty" json:"allow_remote,omitempty"`
-	MaxConns    int        `yaml:"max_conns,omitempty" json:"max_conns,omitempty"`
-	Enabled     bool       `yaml:"enabled" json:"enabled"`
-	TLS         *TLSSpec   `yaml:"tls,omitempty" json:"tls,omitempty"`
-	PG          *PGOptions `yaml:"pg,omitempty" json:"pg,omitempty"`
+	Name        string        `yaml:"name" json:"name"`
+	Protocol    Protocol      `yaml:"protocol" json:"protocol"`
+	Listen      string        `yaml:"listen" json:"listen"`
+	Upstream    string        `yaml:"upstream" json:"upstream"`
+	AllowRemote bool          `yaml:"allow_remote,omitempty" json:"allow_remote,omitempty"`
+	MaxConns    int           `yaml:"max_conns,omitempty" json:"max_conns,omitempty"`
+	Enabled     bool          `yaml:"enabled" json:"enabled"`
+	TLS         *TLSSpec      `yaml:"tls,omitempty" json:"tls,omitempty"`
+	PG          *PGOptions    `yaml:"pg,omitempty" json:"pg,omitempty"`
+	MySQL       *MySQLOptions `yaml:"mysql,omitempty" json:"mysql,omitempty"`
 }
 
 // TLSSpec configures TLS from snag to the upstream. Client-side TLS is not
@@ -268,6 +276,12 @@ type TLSSpec struct {
 
 // PGOptions holds Postgres-specific proxy options.
 type PGOptions struct {
+	// ClientTLS is ClientTLSDeny (default) or ClientTLSPassthrough.
+	ClientTLS string `yaml:"client_tls,omitempty" json:"client_tls,omitempty"`
+}
+
+// MySQLOptions holds MySQL-specific proxy options.
+type MySQLOptions struct {
 	// ClientTLS is ClientTLSDeny (default) or ClientTLSPassthrough.
 	ClientTLS string `yaml:"client_tls,omitempty" json:"client_tls,omitempty"`
 }
@@ -309,7 +323,8 @@ type Match struct {
 	GRPCService string `yaml:"grpc_service,omitempty" json:"grpc_service,omitempty"`
 	// GRPCMethod is a glob on "Method" from "/pkg.Service/Method".
 	GRPCMethod string `yaml:"grpc_method,omitempty" json:"grpc_method,omitempty"`
-	// Statement is a case-insensitive RE2 regexp on Postgres query text.
+	// Statement is a case-insensitive RE2 regexp on Postgres or MySQL
+	// statement text.
 	Statement string `yaml:"statement,omitempty" json:"statement,omitempty"`
 	// Direction, for conn-phase rules, is the default direction of
 	// directional actions (latency, bandwidth, limit_data, corrupt_bytes)

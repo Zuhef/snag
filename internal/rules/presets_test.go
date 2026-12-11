@@ -11,7 +11,7 @@ import (
 )
 
 func TestEveryPresetBuildsAValidRule(t *testing.T) {
-	proxyFor := map[presets.Kind]string{presets.KindNetwork: "raw", presets.KindHTTP: "web", presets.KindPG: "db", presets.KindRedis: "cache"}
+	proxyFor := map[presets.Kind]string{presets.KindNetwork: "raw", presets.KindHTTP: "web", presets.KindPG: "db", presets.KindRedis: "cache", presets.KindMySQL: "sql"}
 	for _, name := range presets.Names() {
 		kind, ok := presets.Lookup(name)
 		if !ok {
