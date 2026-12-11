@@ -53,21 +53,14 @@ const (
 // Client talks to a snag control API. It is safe for concurrent use.
 // Call Close when done with it to release idle connections.
 type Client struct {
-	base       *url.URL // scheme://host, no path
-	cred       *credential
-	hc         *http.Client // REST calls (Timeout set)
-	wsc        *http.Client // WebSocket dials (no Timeout; contexts bound them)
+	base       *url.URL      // scheme://host, no path
+	token      func() string // a func, so no fmt verb on a Client value can print the token
+	hc         *http.Client  // REST calls (Timeout set)
+	wsc        *http.Client  // WebSocket dials (no Timeout; contexts bound them)
 	ownsTr     bool
 	maxRespLen int64
 	timeout    time.Duration
 	host       string // Host header override; "" sends the base URL's host
-}
-
-// credential holds the token behind a pointer, so formatting a Client
-// value (fmt.Sprintf("%+v", *c), which bypasses String) prints an address
-// instead of the token.
-type credential struct {
-	token string
 }
 
 // options collects what Option functions set.
@@ -169,7 +162,7 @@ func New(baseURL string, token string, opts ...Option) (*Client, error) {
 	if o.maxResp <= 0 {
 		o.maxResp = DefaultMaxResponseBytes
 	}
-	c := &Client{base: base, cred: &credential{token: token}, maxRespLen: o.maxResp, timeout: o.timeout, host: o.host}
+	c := &Client{base: base, token: func() string { return token }, maxRespLen: o.maxResp, timeout: o.timeout, host: o.host}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if o.hc != nil {
 		hc := *o.hc
@@ -419,7 +412,7 @@ func (c *Client) send(ctx context.Context, req request) (*http.Response, error) 
 	if c.host != "" {
 		hr.Host = c.host
 	}
-	hr.Header.Set("Authorization", "Bearer "+c.cred.token)
+	hr.Header.Set("Authorization", "Bearer "+c.token())
 	hr.Header.Set("User-Agent", "snag-client")
 	if req.contentType != "" {
 		hr.Header.Set("Content-Type", req.contentType)
