@@ -7,7 +7,9 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +43,8 @@ const MaxSessions = 1024
 // Failed-auth rate limiting. Token guesses drain a token bucket; while
 // it is empty, tokens on that channel are not checked at all (429), so
 // guessing is capped at the refill rate and a 429 reveals nothing. There
-// are two buckets, one per channel a token can be presented on:
+// is one bucket per channel a token can be presented on, and the Bearer
+// channel is split in two when the API is bound to a non-loopback address:
 //
 //   - GET /auth?t=: reachable by any web page the user visits (an image
 //     tag needs no CORS). Browsers mark such subresource requests with
@@ -51,8 +54,26 @@ const MaxSessions = 1024
 //     dashboard logins blocked (in browsers without Sec-Fetch headers it
 //     still can, which only delays new logins).
 //   - Authorization: Bearer: browsers cannot send it cross-origin without
-//     a CORS preflight, which the API never grants, so only local programs
-//     can drain it. A page therefore cannot lock out the CLI.
+//     a CORS preflight, which the API never grants, so only programs can
+//     drain it. A page therefore cannot lock out the CLI. With a loopback
+//     bind this is one bucket. With a non-loopback bind (AllowRemote and
+//     a bound listener that is not loopback), programs elsewhere on the
+//     network can drain it too, so failures whose connection source (the
+//     RemoteAddr IP, IPv4-mapped IPv6 unmapped; never a header such as
+//     X-Forwarded-For) is loopback charge a bucket of their own, apart
+//     from every other source: guessing from non-loopback sources cannot
+//     lock out local clients (snag commands run in a container, its
+//     HEALTHCHECK, "snag panic on"), and local failures are still
+//     limited. Anything that reaches the API over a loopback connection
+//     counts as local and shares that bucket: a sidecar, port-forward,
+//     tunnel or relay in the same network namespace can still lock out
+//     local clients. A client that can reach the API both directly and
+//     over loopback draws on both Bearer buckets (twice the rate);
+//     MinRemoteTokenLen keeps that irrelevant.
+//
+// The /auth?t= bucket is not split: the clients protected above use
+// Bearer, and a dashboard user of a remote API connects from a
+// non-loopback address anyway.
 //
 // Session cookies are not rate limited: a session id is 256 random bits
 // issued by the server, so it cannot be guessed, and a stale cookie (after
@@ -269,7 +290,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, key string
 		s.unauthorized(w, r)
 		return authNone
 	}
-	ok, limited, wait := s.bearerLimiter.attempt(func() (bool, bool) {
+	ok, limited, wait := s.bearerLimiterFor(r).attempt(func() (bool, bool) {
 		return tok != "" && s.tokenMatches(tok), true
 	})
 	switch {
@@ -281,6 +302,30 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, key string
 	}
 	s.unauthorized(w, r)
 	return authNone
+}
+
+// bearerLimiterFor returns the bucket a failed Bearer attempt of r
+// charges: loopbackBearerLimiter when the API is bound to a non-loopback
+// address and r's connection comes from a loopback address, else
+// bearerLimiter. Only the connection's source address counts, never a
+// header (X-Forwarded-For and the like are set by the client).
+func (s *Server) bearerLimiterFor(r *http.Request) *failLimiter {
+	if s.splitLoopback.Load() && loopbackSource(r) {
+		return s.loopbackBearerLimiter
+	}
+	return s.bearerLimiter
+}
+
+// loopbackSource reports whether r's connection comes from a loopback IP
+// (an IPv4-mapped IPv6 address counts as its IPv4 address). An address
+// that does not parse is not loopback.
+func loopbackSource(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 // unauthorized writes a 401. On dashboard pages it also clears the origin

@@ -16,6 +16,7 @@ snag log       Print the decision log (recent events, or follow live)
 snag export    Print the running configuration as YAML
 snag import    Replace the running configuration (YAML or JSON) atomically
 snag tui       Open the live terminal UI
+snag health    Check that a running snag answers and every enabled proxy listens
 snag version   Print the snag version
 ```
 
@@ -35,6 +36,7 @@ snag version   Print the snag version
 - [snag export](#snag-export)
 - [snag import](#snag-import)
 - [snag tui](#snag-tui)
+- [snag health](#snag-health)
 - [snag version](#snag-version)
 
 ## Global flag
@@ -115,7 +117,8 @@ from the dashboard. The API listens on `api.listen` of the config, or
 `--api` (default `127.0.0.1:8475`). `snag up` prints the dashboard login URL
 (it carries the API token: do not share it) or, with `--no-ui`, the API URL.
 The token comes from `SNAG_TOKEN`, or is generated and written to the token
-file that client commands read.
+file that client commands read. With `--allow-remote-api`, a token from
+`SNAG_TOKEN` must be at least 32 characters (generated tokens are 43).
 
 | Flag | Meaning |
 |---|---|
@@ -134,6 +137,17 @@ web    http      127.0.0.1:18000  127.0.0.1:8000  listening
 Seed: 7
 ```
 
+With `SNAG_PRINT_TOKEN=0` (exactly `0`) the token is left out of that line,
+for logs that others can read, such as a container's:
+
+```
+Dashboard: http://127.0.0.1:8475/auth?t=<token>
+(token not printed: use $SNAG_TOKEN or the token file /home/me/.local/state/snag/token)
+```
+
+When the token comes from `SNAG_TOKEN`, the second line is
+`(token not printed: use $SNAG_TOKEN)`. Any other value prints the token.
+
 With `--no-ui` the first line is `API: http://127.0.0.1:8475`. Without
 proxies the table is replaced by `Proxies: none (add one with "snag proxy add")`.
 Log lines (proxy listening, API listening, the token file path) go to
@@ -145,6 +159,8 @@ bound, or the API address is not loopback without `--allow-remote-api`:
 ```
 $ snag up --api 0.0.0.0:8475
 snag: api: refusing to listen on non-loopback address "0.0.0.0:8475" without --allow-remote-api
+$ SNAG_TOKEN=too-short-for-remote snag up --api 0.0.0.0:8475 --allow-remote-api
+snag: api: with --allow-remote-api the token must be at least 32 characters
 ```
 
 ## snag run
@@ -787,6 +803,36 @@ On a proxy covered by a `retry_after` block, log lines show the
 Retry-After checker's result: `early retry 1.2s (armed by #41)` (with
 `, refaulted` when snag answered it again), `retry ok after 2.1s` and
 `retry-after 2s` on the response that armed a wait.
+
+## snag health
+
+```
+snag health [--api URL]
+```
+
+Ask a running snag for its state (`GET /v1/state`) and check that every
+enabled proxy is listening. Disabled proxies are not checked. It finds the
+API and the token like every client command.
+
+Exits 0 and prints `ok: N proxies listening` (N counts every listening
+proxy; `0` when there are none). Exits 1 when the API cannot be reached or
+refuses the request, or when an enabled proxy is not listening; the first
+such proxy is reported on stderr:
+
+```
+$ snag health
+ok: 2 proxies listening
+$ snag health          # snag stopped
+snag: snag client: GET /v1/state: dial tcp 127.0.0.1:8475: connect: connection refused
+```
+
+Without `SNAG_TOKEN` or a token file (snag never started on this machine)
+it exits 1 with the usual `no API token` hint instead.
+
+A proxy that is not listening is reported as `snag: proxy NAME: ERROR`.
+
+The container image uses it as its `HEALTHCHECK` (see
+[Container](../README.md#container)).
 
 ## snag version
 

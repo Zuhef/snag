@@ -18,6 +18,10 @@ const TokenBytes = 32
 // are 43 characters (32 bytes, base64url without padding).
 const MinTokenLen = 16
 
+// MinRemoteTokenLen is the shortest token Options.Token may be with
+// Options.AllowRemote, where the token may be guessed over the network.
+const MinRemoteTokenLen = 32
+
 // MaxTokenLen is the longest token Options.Token may be.
 const MaxTokenLen = 512
 

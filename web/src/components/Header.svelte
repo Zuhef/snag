@@ -128,8 +128,12 @@
 
 <header class="top">
   <div class="brand">
-    <span class="logo" aria-hidden="true"></span>
-    <h1>snag</h1>
+    <h1>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/logo-dark.svg" />
+        <img class="wordmark" src="/logo-light.svg" alt="snag" />
+      </picture>
+    </h1>
   </div>
   {#if st}
     <span class="badge {st.panic ? 'err' : 'ok'}" data-testid="run-state">
@@ -227,11 +231,10 @@
     align-items: center;
     gap: var(--s2);
   }
-  .logo {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    background: url('/favicon.svg') center / contain no-repeat;
+  .wordmark {
+    display: block;
+    height: 38px;
+    width: auto;
   }
   h1 {
     font-size: 18px;

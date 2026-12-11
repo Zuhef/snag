@@ -86,8 +86,15 @@ survive a restart.
 
 **Rate limiting.** Wrong tokens drain a token bucket (30 attempts, refilled
 at 10 per second). There is one bucket for `Authorization: Bearer` and one
-for `/auth?t=`. While a bucket is empty, requests that present a token on
-that channel get 429 with `Retry-After` and the token is not checked.
+for `/auth?t=`. When the API is bound to a non-loopback address
+(`--allow-remote-api`), wrong Bearer tokens from a loopback connection
+source drain a third bucket of their own, so guessing from non-loopback
+connection sources cannot lock out local clients. Only the connection's
+address counts, never a header such as `X-Forwarded-For`, so requests that
+a proxy, sidecar or tunnel in the same network namespace forwards over
+loopback count as local and share the local bucket. While a bucket is empty, requests that
+present a token on that channel get 429 with `Retry-After` and the token is
+not checked.
 Session cookies are not rate limited.
 
 ## Request rules and errors

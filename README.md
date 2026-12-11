@@ -28,6 +28,7 @@ think they do.
 - [Pointing an application at snag](#pointing-an-application-at-snag)
 - [CI: snag run](#ci-snag-run)
 - [Go client in tests](#go-client-in-tests)
+- [Container](#container)
 - [Security model](#security-model)
 - [Limitations](#limitations)
 - [Project layout](#project-layout)
@@ -799,6 +800,124 @@ themselves. Run `go doc github.com/zuhef/snag/pkg/client` for the full API,
 including `PatchRule`, `SetRuleTTL`, `SetPanic`, `SetPanicFor`, `Stats`,
 `Log` and the `Events` stream.
 
+## Container
+
+The repository has a `Dockerfile` and a Compose example in
+[examples/docker/](examples/docker/). No image is published: build it
+yourself.
+
+```sh
+docker build -t snag .
+# or from exactly what is committed, without local changes:
+git archive HEAD | docker build -t snag -
+```
+
+The build stage and the final image (`gcr.io/distroless/static-debian12`,
+`nonroot`) are pinned by digest. The image holds one static binary, has no
+shell, runs as user and group 65532, exposes no ports and declares no
+volumes. Build arguments: `VERSION` (what `snag version` reports),
+`GO_IMAGE` and `BASE_IMAGE` (to swap the pinned images, for example for a
+mirror).
+
+The default command is `snag up -c /etc/snag/snag.yaml --no-ui`, and the
+built-in `/etc/snag/snag.yaml` has no proxies: mount your own config over
+it. The state directory is `/var/lib/snag` (`XDG_STATE_HOME`, mode 0700),
+so the token file is `/var/lib/snag/snag/token`. A new token is generated
+each time the container starts, unless `SNAG_TOKEN` is set.
+
+The image's `HEALTHCHECK` runs `snag health` every 10 seconds: healthy
+when the control API answers and every enabled proxy is listening. If you
+move the API off port 8475, set `SNAG_API` (for example
+`http://127.0.0.1:9000`) in the container's environment so that the health
+check and `docker exec` commands find it. The image also sets
+`SNAG_PRINT_TOKEN=0`, so the `Dashboard:` line in `docker logs` shows
+`<token>` instead of the token.
+
+### Compose example
+
+```sh
+cd examples/docker
+docker compose up -d
+docker compose exec snag snag preset apply deadlock_detected --proxy pg --ttl 5m
+docker compose exec snag snag log --follow
+```
+
+The app container reaches Postgres through snag (`snag:15432`). The proxy
+listens on `0.0.0.0` inside the container with `allow_remote: true`, so
+other containers on the same network can connect to it. The one published
+port is bound to `127.0.0.1`.
+
+- **Publish ports as `127.0.0.1:PORT:PORT` only.** Docker writes its own
+  firewall rules for published ports, so a bare `PORT:PORT` is reachable
+  from other machines even when the host firewall blocks that port.
+- **Bridge networks only.** Never `network_mode: host`: it puts every
+  proxy listening on `0.0.0.0` on the host's interfaces.
+- **Drive snag with `docker compose exec`.** The control API stays on the
+  container's own loopback interface, and the CLI inside the container
+  finds the token file itself. Anything that shares the container's network
+  namespace (a `docker exec`, a container with `network_mode: service:snag`,
+  another container in the same Kubernetes pod) counts as loopback and can
+  reach the API.
+- **`init: true`** gives the container an init process that reaps child
+  processes, which matters for `snag run` (it starts a command).
+- **Read-only root filesystem.** Add `read_only: true` and keep the state
+  directory in memory with a `tmpfs` entry
+  `/var/lib/snag:uid=65532,gid=65532,mode=0700`. Both are in the example,
+  commented out.
+- **Upstreams.** snag in a container reaches other containers by service
+  name. A service on the host's own loopback interface is not reachable as
+  `127.0.0.1` from inside the container; use `host.docker.internal`
+  (Docker Desktop, or `extra_hosts: ["host.docker.internal:host-gateway"]`
+  on Linux) and make that service listen on an address the container can
+  reach.
+
+### Control API from the host
+
+The Compose example has a commented block that serves the API on
+`0.0.0.0:8475` with `--allow-remote-api` and publishes it on
+`127.0.0.1:8475`. Read this before you turn it on:
+
+- The API becomes reachable from every container on the same network,
+  including the application under test, not only from the host. Prefer
+  `docker compose exec`, or put snag's API on a network of its own.
+- The example block requires `SNAG_TOKEN`, at least 32 characters, for
+  example from `openssl rand -hex 24`. Anyone who can run `docker inspect` or
+  `docker compose config`, or read `/proc/1/environ` in the container, can
+  read it, and every process started with `docker exec` inherits it.
+- Publish the same port on both sides (`127.0.0.1:8475:8475`). The API
+  checks the port in the `Host` header, so a remapping such as
+  `18475:8475` is refused.
+- Instead of `SNAG_TOKEN` (leave the `environment:` lines commented),
+  you can use the generated token: create a
+  private directory (`mkdir -m 700 snag-state`), mount it as
+  `./snag-state:/var/lib/snag`, and run the container as your own user
+  with `user: "${SNAG_UID:?}:${SNAG_GID:?}"`, started as
+  `SNAG_UID=$(id -u) SNAG_GID=$(id -g) docker compose up -d`. The token is
+  then in `snag-state/snag/token` on the host, and
+  `XDG_STATE_HOME=$PWD/snag-state` points the host CLI at it.
+- From the host: `SNAG_API=http://127.0.0.1:8475 snag rule ls` with the
+  same `SNAG_TOKEN`. For the dashboard, also drop `--no-ui` from the command
+  and open `http://127.0.0.1:8475/auth?t=<token>`.
+- Other containers cannot use the snag CLI against `http://snag:8475`:
+  the CLI only talks to loopback addresses, and the API refuses host names
+  in `Host`. Drive faults from the host, with `docker compose exec`, or
+  from Go with `client.WithAllowRemote()` and an IP-literal URL on the same
+  port.
+- Wrong tokens sent from other containers or the host cannot lock out
+  clients inside the container (`docker exec`, the health check): those
+  have a failed-attempt bucket of their own (see
+  [Limitations](#limitations)). This does not hold for anything that
+  forwards to snag over the container's loopback interface, such as a
+  service-mesh sidecar, `kubectl port-forward` or a relay in the same
+  network namespace: that traffic counts as local.
+
+`bash scripts/docker-smoke.sh` builds the image and checks it against a
+running Docker daemon (user, ports, volumes, health check, the state
+directory's mode, that the token stays out of `docker logs`, and the remote
+API checks). It is manual: no CI job runs it. When the default build image
+cannot reach the Go module proxy, pass extra `docker build` arguments in
+`SNAG_SMOKE_BUILD_ARGS`.
+
 ## Security model
 
 snag can reconfigure itself to open listeners and forward to arbitrary
@@ -829,7 +948,9 @@ hosts, so its control API is locked to the local user by default.
   alone. The last instance to start owns the file. Client commands refuse a token file
   whose permissions are looser than 0600. Tokens are compared in constant time and
   never logged. The only place the token is printed is the `Dashboard:`
-  line of `snag up` on stdout.
+  line of `snag up` on stdout, and with `SNAG_PRINT_TOKEN=0` (set in the
+  container image) not even there. With `--allow-remote-api`, a token from
+  `SNAG_TOKEN` must be at least 32 characters.
 - **Requests.** Every endpoint except `GET /auth` needs
   `Authorization: Bearer <token>` or a dashboard session cookie. The `Host`
   header must be `127.0.0.1`, `localhost` or `[::1]` with the API port,
@@ -1428,7 +1549,13 @@ loopback API instead.
   not use it.
 - Wrong Bearer tokens drain one process-wide bucket (30 attempts, refilled
   at 10 per second). A local process that sends wrong tokens can make CLI
-  calls get 429 for a short time. Web pages cannot, because browsers do not
+  calls get 429 for a short time. When the API is bound to a non-loopback
+  address, wrong tokens from loopback connections drain a separate bucket,
+  so guessing from other machines and containers cannot lock out local
+  clients, unless it reaches snag through something that forwards over
+  loopback in the same network namespace (a service-mesh sidecar,
+  `kubectl port-forward`, a tunnel or relay). Local processes, and such
+  forwarders, can still lock out each other. Web pages cannot, because browsers do not
   send an `Authorization` header cross-origin without a CORS preflight,
   which the API never grants.
 - Requests that Go's HTTP server rejects before snag's handler runs
@@ -1494,6 +1621,10 @@ test/integration/         end-to-end tests against the built binary (HTTP, gRPC,
 examples/                 example configs
 docs/                     reference documentation
 docs/logo/                logo files (SVG): light and dark lockups, icon, small icon, one colour
+Dockerfile                container image: static binary on distroless, non-root, with a health check
+scripts/docker-smoke.sh   manual smoke test of the container image (needs Docker)
+docker/                   default config built into the image
+examples/docker/          Compose example: snag between an application and Postgres
 ```
 
 ## License

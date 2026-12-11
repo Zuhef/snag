@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zuhef/snag/internal/engine"
@@ -47,7 +48,8 @@ type Options struct {
 	// binding Listen; a failed Start leaves TokenFile untouched. A provided
 	// token is not written anywhere. It must be MinTokenLen..MaxTokenLen
 	// printable ASCII characters without spaces, quotes, backslashes,
-	// commas or semicolons.
+	// commas or semicolons, and at least MinRemoteTokenLen characters
+	// with AllowRemote.
 	Token string
 	// TokenFile is where a generated token is written. Empty means
 	// client.DefaultTokenPath().
@@ -74,10 +76,15 @@ type Server struct {
 
 	sessions *sessions
 	// bearerLimiter throttles wrong Bearer tokens and authLimiter wrong
-	// GET /auth?t= tokens (see authFailBurst).
-	bearerLimiter *failLimiter
-	authLimiter   *failLimiter
-	handler       http.Handler
+	// GET /auth?t= tokens (see authFailBurst). loopbackBearerLimiter
+	// throttles wrong Bearer tokens from loopback sources instead of
+	// bearerLimiter while splitLoopback is set: Start sets it when the
+	// bound listener is not a loopback address.
+	bearerLimiter         *failLimiter
+	loopbackBearerLimiter *failLimiter
+	authLimiter           *failLimiter
+	splitLoopback         atomic.Bool
+	handler               http.Handler
 
 	// Background contexts for WebSocket sessions; canceled on Shutdown.
 	baseCtx    context.Context
@@ -128,21 +135,25 @@ func New(eng *engine.Engine, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		eng:           eng,
-		opts:          opts,
-		logger:        opts.Logger,
-		sessions:      newSessions(MaxSessions),
-		bearerLimiter: newFailLimiter(authFailBurst, authFailPerSec),
-		authLimiter:   newFailLimiter(authFailBurst, authFailPerSec),
-		wsSlots:       make(chan struct{}, MaxWebSockets),
-		statsEvery:    time.Second,
-		stateEvery:    250 * time.Millisecond,
-		pingEvery:     20 * time.Second,
+		eng:                   eng,
+		opts:                  opts,
+		logger:                opts.Logger,
+		sessions:              newSessions(MaxSessions),
+		bearerLimiter:         newFailLimiter(authFailBurst, authFailPerSec),
+		loopbackBearerLimiter: newFailLimiter(authFailBurst, authFailPerSec),
+		authLimiter:           newFailLimiter(authFailBurst, authFailPerSec),
+		wsSlots:               make(chan struct{}, MaxWebSockets),
+		statsEvery:            time.Second,
+		stateEvery:            250 * time.Millisecond,
+		pingEvery:             20 * time.Second,
 	}
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
 	}
 	if opts.Token != "" {
+		if opts.AllowRemote && len(opts.Token) < MinRemoteTokenLen {
+			return nil, fmt.Errorf("api: with --allow-remote-api the token must be at least %d characters", MinRemoteTokenLen)
+		}
 		if err := checkToken(opts.Token); err != nil {
 			return nil, err
 		}
@@ -246,6 +257,9 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		}
 	}
 	if !loopback {
+		// Remote token guessing must not lock out loopback clients (see
+		// authFailBurst).
+		s.splitLoopback.Store(true)
 		s.logger.Warn("SECURITY WARNING: the snag control API is listening on a non-loopback address; anyone who can reach it and obtains the token controls every proxy",
 			"addr", addr)
 	}

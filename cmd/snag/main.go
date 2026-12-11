@@ -212,6 +212,7 @@ SNAG_TOKEN or the token file snag up writes.`,
 		newExportCmd(cf),
 		newImportCmd(cf),
 		newTUICmd(cf),
+		newHealthCmd(cf),
 		newVersionCmd(),
 	)
 	return root

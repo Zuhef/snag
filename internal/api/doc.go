@@ -26,7 +26,12 @@
 // mutations also need "X-Snag-CSRF: 1". Bodies are capped at 1 MiB (413).
 // Wrong tokens drain a token bucket per channel (one for Bearer, one for
 // /auth?t=); while a bucket is empty, tokens on that channel are not
-// checked (429). Any web page can reach /auth, so it has its own bucket
+// checked (429). When the bound address is not loopback, wrong Bearer
+// tokens from loopback connection sources (RemoteAddr, never a header)
+// drain a third bucket, so guessing from non-loopback sources cannot lock
+// out local clients; traffic forwarded over loopback (sidecars,
+// port-forwards, tunnels in the same network namespace) counts as local.
+// Any web page can reach /auth, so it has its own bucket
 // and cannot lock out Bearer clients; requests a browser marks as
 // subresource loads (Sec-Fetch-Dest other than document, Sec-Fetch-Mode
 // other than navigate) are refused with 403 before the token is checked,
