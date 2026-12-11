@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,21 +33,37 @@ const testIO = 5 * time.Second
 // connection's result arrives on the returned channel.
 func startRelay(t *testing.T, dial DialFunc, inj Injector, opts Options) (addr string, results <-chan error) {
 	t.Helper()
+	return startRelayCtx(t, context.Background(), dial, inj, opts)
+}
+
+// startRelayCtx is startRelay with connections served under ctx.
+func startRelayCtx(t *testing.T, ctx context.Context, dial DialFunc, inj Injector, opts Options) (addr string, results <-chan error) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	res := make(chan error, 64)
-	r := New(dial, inj, opts)
+	chk := &checkInjector{t: t, inj: inj, open: map[uint64]int{}}
+	if inj == nil {
+		chk.inj = nopInjector{}
+	}
+	r := New(dial, chk, opts)
 	var wg sync.WaitGroup
+	var ids atomic.Uint64
 	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			wg.Go(func() { res <- r.HandleConn(ctx, c, 1) })
+			id := ids.Add(1)
+			wg.Go(func() {
+				err := r.HandleConn(ctx, c, id)
+				chk.ended(id)
+				res <- err
+			})
 		}
 	})
 	t.Cleanup(func() { cancel(); ln.Close(); wg.Wait() })
@@ -188,20 +205,25 @@ func login(t *testing.T, cl, up net.Conn, greet, resp []byte) (seq byte, got []b
 }
 
 func TestOptionsWithDefaults(t *testing.T) {
+	type ints struct{ outstand, inspect, stmts, stmtBytes, savedTypes int }
 	for _, tc := range []struct {
-		in       Options
-		start    time.Duration
-		connect  time.Duration
-		outstand int
+		in      Options
+		start   time.Duration
+		connect time.Duration
+		ints
 	}{
-		{Options{}, 60 * time.Second, 30 * time.Second, 1024},
-		{Options{StartupTimeout: -1, ConnectTimeout: -1, MaxOutstanding: -1}, 60 * time.Second, 30 * time.Second, 1024},
-		{Options{StartupTimeout: time.Second, ConnectTimeout: 2 * time.Second, MaxOutstanding: 8}, time.Second, 2 * time.Second, 8},
-		{Options{StartupTimeout: time.Hour, ConnectTimeout: time.Hour, MaxOutstanding: 1 << 20}, 10 * time.Minute, 10 * time.Minute, 1024},
+		{Options{}, 60 * time.Second, 30 * time.Second, ints{1024, 0xFFFFFE, 4096, 8 << 20, 1 << 20}},
+		{Options{StartupTimeout: -1, ConnectTimeout: -1, MaxOutstanding: -1, MaxInspectBytes: -1, MaxStatements: -1, MaxStatementBytes: -1, MaxSavedTypeBytes: -1},
+			60 * time.Second, 30 * time.Second, ints{1024, 0xFFFFFE, 4096, 8 << 20, 1 << 20}},
+		{Options{StartupTimeout: time.Second, ConnectTimeout: 2 * time.Second, MaxOutstanding: 8, MaxInspectBytes: 100, MaxStatements: 3, MaxStatementBytes: 1000, MaxSavedTypeBytes: 7},
+			time.Second, 2 * time.Second, ints{8, 100, 3, 1000, 7}},
+		{Options{StartupTimeout: time.Hour, ConnectTimeout: time.Hour, MaxOutstanding: 1 << 20, MaxInspectBytes: 1 << 30, MaxStatements: 1 << 20, MaxStatementBytes: 1 << 30, MaxSavedTypeBytes: 1 << 30},
+			10 * time.Minute, 10 * time.Minute, ints{1024, 0xFFFFFE, 4096, 8 << 20, 1 << 20}},
 	} {
 		o := tc.in.withDefaults()
-		if o.StartupTimeout != tc.start || o.ConnectTimeout != tc.connect || o.MaxOutstanding != tc.outstand || o.Logger == nil {
-			t.Errorf("%+v -> startup %v connect %v outstanding %d logger %v", tc.in, o.StartupTimeout, o.ConnectTimeout, o.MaxOutstanding, o.Logger)
+		got := ints{o.MaxOutstanding, o.MaxInspectBytes, o.MaxStatements, o.MaxStatementBytes, o.MaxSavedTypeBytes}
+		if o.StartupTimeout != tc.start || o.ConnectTimeout != tc.connect || got != tc.ints || o.Logger == nil {
+			t.Errorf("%+v -> startup %v connect %v limits %+v logger %v", tc.in, o.StartupTimeout, o.ConnectTimeout, got, o.Logger)
 		}
 	}
 }
@@ -641,12 +663,106 @@ func TestRelayUpstreamRefusals(t *testing.T) {
 	}
 }
 
-type startupInjector struct {
-	f     *Fault
-	calls atomic.Int32
+// checkInjector wraps the Injector of every test relay: it hands out its
+// own tokens and fails the test when a token is settled twice, or when
+// HandleConn returns with one of its connection's tokens unsettled.
+type checkInjector struct {
+	t    *testing.T
+	inj  Injector
+	mu   sync.Mutex
+	open map[uint64]int // connection id -> tokens not yet settled
 }
 
-func (s *startupInjector) Startup(id uint64) *Fault { s.calls.Add(1); return s.f }
+type checkToken struct {
+	conn uint64
+	tok  Token
+	done atomic.Bool
+}
+
+func (c *checkInjector) Startup(id uint64) *Fault { return c.inj.Startup(id) }
+
+func (c *checkInjector) Statement(id uint64, st StatementInfo) (*Fault, Token) {
+	f, tok := c.inj.Statement(id, st)
+	c.mu.Lock()
+	c.open[id]++
+	c.mu.Unlock()
+	return f, &checkToken{conn: id, tok: tok}
+}
+
+func (c *checkInjector) DelayActive(tok Token) time.Duration {
+	return c.inj.DelayActive(tok.(*checkToken).tok)
+}
+
+func (c *checkInjector) Done(tok Token, out Outcome) {
+	ct := tok.(*checkToken)
+	if ct.done.Swap(true) {
+		c.t.Errorf("connection %d: Done called twice for a token (%+v)", ct.conn, out)
+		return
+	}
+	c.mu.Lock()
+	c.open[ct.conn]--
+	c.mu.Unlock()
+	c.inj.Done(ct.tok, out)
+}
+
+func (c *checkInjector) ended(id uint64) {
+	c.mu.Lock()
+	n := c.open[id]
+	delete(c.open, id)
+	c.mu.Unlock()
+	if n != 0 {
+		c.t.Errorf("connection %d: HandleConn returned with %d tokens unsettled", id, n)
+	}
+}
+
+// recordInjector counts Startup calls and answers them with f. Statement
+// answers with fault(st) when set, and every outcome is recorded.
+type recordInjector struct {
+	f      *Fault
+	calls  atomic.Int32
+	fault  func(StatementInfo) *Fault
+	active func() time.Duration // DelayActive; nil: the whole delay
+
+	mu    sync.Mutex
+	asked []StatementInfo
+	outs  []Outcome
+}
+
+func (s *recordInjector) Startup(id uint64) *Fault { s.calls.Add(1); return s.f }
+
+func (s *recordInjector) Statement(_ uint64, st StatementInfo) (*Fault, Token) {
+	s.mu.Lock()
+	s.asked = append(s.asked, st)
+	s.mu.Unlock()
+	if s.fault == nil {
+		return nil, st.SQL
+	}
+	f := s.fault(st)
+	return f, f
+}
+
+func (s *recordInjector) DelayActive(tok Token) time.Duration {
+	if s.active != nil {
+		return s.active()
+	}
+	if f, ok := tok.(*Fault); ok && f != nil {
+		return f.Delay
+	}
+	return 0
+}
+
+func (s *recordInjector) Done(_ Token, out Outcome) {
+	s.mu.Lock()
+	s.outs = append(s.outs, out)
+	s.mu.Unlock()
+}
+
+// seen returns the statements asked about and the outcomes reported.
+func (s *recordInjector) seen() ([]StatementInfo, []Outcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.asked), slices.Clone(s.outs)
+}
 
 // TestRelayStartupFault refuses at accept without dialing.
 func TestRelayStartupFault(t *testing.T) {
@@ -659,9 +775,11 @@ func TestRelayStartupFault(t *testing.T) {
 		// Cut to 512 bytes at a character boundary.
 		{ErrorSpec{Message: "x" + strings.Repeat("é", 300)}, []byte("\x02\x02\x00\x00\xff\x13\x04x" + strings.Repeat("é", 255))},
 		{ErrorSpec{Message: strings.Repeat("y", 17<<20)}, append([]byte("\x03\x02\x00\x00\xff\x13\x04"), strings.Repeat("y", 512)...)},
+		// Invalid UTF-8 becomes U+FFFD.
+		{ErrorSpec{Message: "a\xff\xfeb"}, []byte("\x08\x00\x00\x00\xff\x13\x04a�b")},
 	} {
 		var dials atomic.Int32
-		inj := &startupInjector{f: &Fault{Error: &c.spec}}
+		inj := &recordInjector{f: &Fault{Error: &c.spec}}
 		addr, res := startRelay(t, func(context.Context) (net.Conn, error) {
 			dials.Add(1)
 			return nil, errors.New("dialed")
@@ -676,7 +794,7 @@ func TestRelayStartupFault(t *testing.T) {
 	}
 	// A Fault without an error lets the connection through.
 	dial, ups := fakeUpstream(t)
-	addr, res := startRelay(t, dial, &startupInjector{f: &Fault{}}, Options{})
+	addr, res := startRelay(t, dial, &recordInjector{f: &Fault{}}, Options{})
 	cl := dialRelay(t, addr)
 	up := accept(t, ups)
 	login(t, cl, up, testGreeting(mysqldCaps, 0), testResponse(cliCaps, 0))

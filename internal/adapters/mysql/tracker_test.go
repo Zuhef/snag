@@ -3,14 +3,18 @@ package mysql
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,12 +88,14 @@ func TestTrackerRecorded(t *testing.T) {
 		if strings.HasSuffix(files[i], "-de.s2c") {
 			eff |= capDeprecateEOF
 		}
-		tr := newTracker(eff, 1024)
+		tr := newTracker(eff, (&Options{}).withDefaults(), false)
 		tr.mode = modeCommand
 		for _, c := range seedScript {
-			if v, err := tr.admit(len(c), 0, c); err != nil || v != vPush {
+			v, err := tr.admit(len(c), 0, c)
+			if err != nil || v != vPush && v != vInspect {
 				t.Fatalf("%s: admit % x: %v %v", files[i], c, v, err)
 			}
+			heldRead(&tr, v, c)
 		}
 		if err := feedServer(&tr, commandPhase(t, b)); err != nil {
 			t.Fatalf("%s: %v", files[i], err)
@@ -177,8 +183,10 @@ func col(name string) []byte { return mysqltest.Column(name, mysqltest.TypeVarSt
 
 func u32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 
+// execute is a COM_STMT_EXECUTE of a statement of one parameter, without
+// its type: a NULL bitmap of 0 and the bind flag 0.
 func execute(id uint32, flags byte) []byte {
-	return append(append(append([]byte{comStmtExecute}, u32(id)...), flags), 1, 0, 0, 0)
+	return append(append(append([]byte{comStmtExecute}, u32(id)...), flags), 1, 0, 0, 0, 0, 0)
 }
 
 // term is the terminator of a result set or column list.
@@ -716,6 +724,61 @@ func TestTrackerLinger(t *testing.T) {
 	}
 }
 
+// brokenConn is an upstream whose writes fail with EPIPE once broken is
+// set, as when the server stopped reading, while its reads go on.
+type brokenConn struct {
+	net.Conn
+	broken atomic.Bool
+	failed chan struct{} // closed at the first failed write
+	once   sync.Once
+}
+
+func (c *brokenConn) Write(p []byte) (int, error) {
+	if c.broken.Load() {
+		c.once.Do(func() { close(c.failed) })
+		return 0, syscall.EPIPE
+	}
+	return c.Conn.Write(p)
+}
+
+// TestTrackerLingerWriteFailed: once a write to the server fails, the
+// relay keeps reading the server for a while, so the error the server
+// sends after it stopped reading still reaches the client.
+func TestTrackerLingerWriteFailed(t *testing.T) {
+	dial, ups := fakeUpstream(t)
+	bc := &brokenConn{failed: make(chan struct{})}
+	inj := &recordInjector{}
+	addr, res := startRelay(t, func(ctx context.Context) (net.Conn, error) {
+		c, err := dial(ctx)
+		bc.Conn = c
+		return bc, err
+	}, inj, Options{})
+	cl := dialRelay(t, addr)
+	up := accept(t, ups)
+	login(t, cl, up, testGreeting(mysqldCaps, 0), testResponse(deCaps, 0))
+	writePkt(t, up, 2, mysqltest.OK(0, 0, 2, 0))
+	readPkt(t, cl)
+	bc.broken.Store(true)
+	writePkt(t, cl, 0, q("SELECT 1"))
+	select {
+	case <-bc.failed:
+	case <-time.After(testIO):
+		t.Fatal("the relay wrote nothing to the server")
+	}
+	time.Sleep(100 * time.Millisecond) // well past an immediate close
+	bye := mysqltest.Err(4031, "HY000", "inactivity")
+	writePkt(t, up, 0, bye)
+	up.Close()
+	expectPkt(t, cl, 0, bye)
+	expectEOF(t, cl, "client")
+	if err := result(t, res); err != nil {
+		t.Fatal(err)
+	}
+	if _, outs := inj.seen(); !slices.Equal(outcomesOf(outs), []string{"2/false/0/"}) {
+		t.Fatalf("outcomes %q", outcomesOf(outs))
+	}
+}
+
 // TestTrackerBackpressure checks that at MaxOutstanding commands without
 // an answer the relay stops reading the client.
 func TestTrackerBackpressure(t *testing.T) {
@@ -842,7 +905,7 @@ func TestTrackerLeaks(t *testing.T) {
 	}
 	defer srv.Close()
 	addr, res := startRelay(t, dialAddr(srv.Addr()), nil, Options{})
-	faultAddr, faultRes := startRelay(t, dialAddr(srv.Addr()), &startupInjector{f: &Fault{Error: &ErrorSpec{Errno: 1040, Message: "Too many connections"}}}, Options{})
+	faultAddr, faultRes := startRelay(t, dialAddr(srv.Addr()), &recordInjector{f: &Fault{Error: &ErrorSpec{Errno: 1040, Message: "Too many connections"}}}, Options{})
 	base := runtime.NumGoroutine()
 	var wg sync.WaitGroup
 	for i := range 1000 {

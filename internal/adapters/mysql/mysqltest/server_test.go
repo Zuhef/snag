@@ -360,3 +360,17 @@ func TestForcedCapsAndSchema(t *testing.T) {
 		t.Fatalf("after the response: seq %d % x %v", seq, p, err)
 	}
 }
+
+func TestRespond(t *testing.T) {
+	// After the script, Respond answers every command.
+	srv := start(t, &Server{Users: map[string]User{"u": {}}, Script: []Step{{Reply: Packets(1, OK(0, 0, 0, 0))}},
+		Respond: func(cmd []byte) []byte { return Packets(1, Err(1064, "42000", string(cmd[1:]))) }})
+	cl := dial(t, srv.Addr(), Config{User: "u", Caps: DefaultCaps &^ CapQueryAttributes})
+	for i, sql := range []string{"SELECT 1", "SELECT 2", "SELECT 3"} {
+		_, err := cl.Query(sql)
+		if want := "ERROR 1064 (42000): " + sql; i > 0 && (err == nil || err.Error() != want) || i == 0 && err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+	cl.Close()
+}

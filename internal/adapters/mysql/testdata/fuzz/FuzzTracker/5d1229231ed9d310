@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('ò')
+[]byte("0a0011")
+[]byte("0")

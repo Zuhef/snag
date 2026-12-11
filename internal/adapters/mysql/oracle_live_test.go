@@ -337,7 +337,7 @@ func TestLiveRelayOracle(t *testing.T) {
 
 // oracleRuns runs every workload directly and through a relay with opts.
 func oracleRuns(t *testing.T, m liveMode, opts Options, ends <-chan string) {
-	inj := &startupInjector{}
+	inj := &recordInjector{}
 	relay, res := startRelay(t, dialAddr(m.srv.addr), inj, opts)
 	for _, w := range oracleWorkloads {
 		t.Run(m.key()+"/"+w.name, func(t *testing.T) {
@@ -356,10 +356,15 @@ func oracleRuns(t *testing.T, m liveMode, opts Options, ends <-chan string) {
 			// Registered first, so it runs after the client closed even
 			// when the workload fails.
 			calls := inj.calls.Load()
+			decided, _ := inj.seen()
 			t.Cleanup(func() {
 				relayEnded(t, res, ends, w.name)
 				if n := inj.calls.Load() - calls; n != 1 {
 					t.Errorf("Startup consulted %d times for one connection", n)
+				}
+				// Past an opaque switch nothing is inspected.
+				if asked, _ := inj.seen(); (len(asked) > len(decided)) != (w.name != "opaque") {
+					t.Errorf("%d statements decided", len(asked)-len(decided))
 				}
 			})
 			via := run("relay", relay)
@@ -497,7 +502,7 @@ func TestLiveRelayOracleClients(t *testing.T) {
 	for _, s := range servers {
 		t.Run(s.name, func(t *testing.T) {
 			oracleSetup(t, s)
-			inj := &startupInjector{}
+			inj := &recordInjector{}
 			relay, res := startRelay(t, dialAddr(s.addr), inj, Options{})
 			pw := filepath.Join(t.TempDir(), "pw")
 			if err := os.WriteFile(pw, []byte(s.pass), 0o600); err != nil {

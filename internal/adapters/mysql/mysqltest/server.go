@@ -42,9 +42,9 @@ type Step struct {
 // (fast_auth_success, then OK; an empty password gets the OK alone, as on
 // mysqld), a wrong one gets the full-authentication request and then ERR 1045,
 // whatever the client sends. After authentication it serves Script on every
-// connection. COM_QUIT ends a connection at any point. A command beyond
-// the script or other than a step's Cmd is recorded (see Err) and closes
-// the connection.
+// connection, then answers with Respond. COM_QUIT ends a connection at any
+// point. A command other than a step's Cmd, or beyond the script without
+// Respond, is recorded (see Err) and closes the connection.
 type Server struct {
 	Version string // greeting version; "" means "8.0.46-mysqltest"
 	Caps    uint32 // greeting flags; 0 means ServerCaps
@@ -52,6 +52,9 @@ type Server struct {
 	Plugin  string // greeting auth plugin; "" means mysql_native_password
 	Users   map[string]User
 	Script  []Step
+	// Respond, when set, answers every command after the Script with the
+	// wire bytes it returns.
+	Respond func(cmd []byte) []byte
 
 	ln     net.Listener
 	wg     sync.WaitGroup
@@ -268,9 +271,19 @@ func (s *Server) serve(c net.Conn, id uint32) {
 			return
 		}
 	}
-	_, cmd, err := ReadPacket(br)
-	if err == nil && !(len(cmd) == 1 && cmd[0] == comQuit) {
-		s.fail("connection %d: unscripted command %q", id, cmd)
+	for {
+		_, cmd, err := ReadPacket(br)
+		switch {
+		case err != nil || len(cmd) == 1 && cmd[0] == comQuit:
+			return
+		case s.Respond == nil:
+			s.fail("connection %d: unscripted command %q", id, cmd)
+			return
+		}
+		bw.Write(s.Respond(cmd))
+		if bw.Flush() != nil {
+			return
+		}
 	}
 }
 

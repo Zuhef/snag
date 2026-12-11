@@ -310,7 +310,7 @@ func (r *Relay) connect(ctx context.Context, client net.Conn) (s *session, err e
 		upstream, shift = tc, 1
 		binary.LittleEndian.PutUint32(resp, eff|capSSL)
 	}
-	s = newSession(ctx, r, client, cbr, cfr, upstream, stopU, shift, eff, deadline)
+	s = newSession(ctx, r, client, cbr, cfr, upstream, stopU, shift, eff, g.mariadb, deadline)
 	if _, err := writePacket(s.uw, 1+shift, resp); err != nil || s.uw.Flush() != nil {
 		client.Close()
 		return nil, nil
