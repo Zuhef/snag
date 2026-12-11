@@ -1,0 +1,162 @@
+---
+name: snag
+description: Inject latency, errors, connection resets, Postgres SQLSTATEs and broken event streams between an app and its dependencies with the local snag proxy, with automatic cleanup of every fault you add.
+---
+
+# snag
+
+snag is a fault-injecting proxy that runs on the user's machine. The app
+talks to a snag proxy (loopback only by default) instead of its real
+dependency; rules on the proxy add faults. You drive it with the `snag`
+CLI, a client of snag's control API. The CLI reads the API token from
+`SNAG_TOKEN` or from the token file `snag up` writes; client commands
+never print it.
+
+## Safety rules (must)
+
+- Every rule you add gets `--ttl` (use `10m`; never longer than the task
+  needs). A forgotten rule then removes itself.
+- Give your rules a unique prefix, for example `t-<task>-`. Names are
+  lowercase letters, digits and `-`, at most 63 characters.
+- Do not start `snag up` unless the user asks: each `snag up` started
+  without `SNAG_TOKEN` replaces the token file, which locks the user's CLI out of an instance that is
+  already running. For tests, use `snag run` (it leaves the token file
+  alone). When you do start one, use `snag up --no-ui`: without
+  `--no-ui`, snag prints a dashboard URL that contains the token.
+- Never use `--allow-remote-api` or `allow_remote: true` unless the user
+  asked for it.
+- Never print, log or commit the token or a dashboard URL. Never read,
+  copy or edit the token file.
+- On an instance you did not start, do not run `snag reset` or
+  `snag import`, and do not replace its whole config through the API.
+- Clean up: `snag rule rm` each rule you added (only those whose add
+  succeeded). `404 rule not found` (exit 1) means it already expired.
+  Check with `snag rule ls`.
+- Emergency stop: `snag panic on` bypasses **every** rule on the
+  instance. Use it on an instance you started, or with the user's
+  consent, and tell the user. Do not add `--ttl` to an emergency stop: it
+  turns faults back on by itself. Run `snag panic off` only if you turned
+  panic on, and only after your rules are removed (`snag panic` shows the
+  state).
+
+## Workflow on a running instance
+
+```sh
+snag health
+snag proxy ls
+snag rule add --name t-fix-slow --proxy api --action delay.ms=2000 --ttl 10m
+# exercise the app, then see what fired
+snag log --json --rule t-fix-slow --limit 20
+snag rule ls
+snag rule rm t-fix-slow
+```
+
+`snag health` exits 0 with `ok: N proxies listening`. Otherwise:
+
+- `connection refused`: no snag on that address (`SNAG_API`, default
+  `http://127.0.0.1:8475`).
+- `401 unauthorized`: the token does not match, usually because another
+  `snag up` replaced the token file. Tell the user; do not start more
+  instances.
+- `no API token`: no `SNAG_TOKEN` and no token file.
+- `proxy NAME: ...`: snag runs but that proxy is not listening.
+
+If the user asks you to start snag from their config (it runs in the
+foreground until stopped with Ctrl-C or SIGTERM):
+
+```sh
+snag up -c snag.yaml --no-ui
+```
+
+Inside a container: `docker compose exec snag snag rule ls` and so on.
+
+## CI and tests
+
+```sh
+snag run -c ci.yaml --fail-unfired --report snag-report.json -- go test ./...
+```
+
+`snag run` starts snag with `ci.yaml`, runs the command with `SNAG_API`
+and `SNAG_TOKEN` set, and stops snag when it exits. Exit status: the
+command's own status if it failed; 122 when an expectation failed; 121
+when expectations were inconclusive (too little traffic, or nothing to
+check); 125 when snag
+itself failed. `--fail-unfired` fails the run when an enabled rule never
+fired.
+
+`expect` and `retry_after` are blocks of the config file you pass to
+`snag run -c` (or to your own `snag up -c`). Never push them onto a
+shared instance. A rule named in `expect` must be in the same file's
+`rules:` or be added by the command.
+
+```yaml
+expect:
+  rules:
+    - name: t-ci-deadlock
+      min_fired: 1
+  proxies:
+    - name: api
+      max_error_rate: 0.01
+```
+
+## Recipes
+
+Latency on every 4th request; 503 on 5% of requests:
+
+```sh
+snag rule add --name t-x-slow --proxy api --action delay.ms=3000 --trigger every_nth=4 --ttl 10m
+snag rule add --name t-x-503 --proxy api --action abort.status=503 --trigger percent=5 --ttl 10m
+```
+
+Postgres deadlock (SQLSTATE 40P01) on a `pg` proxy:
+
+```sh
+snag preset apply deadlock_detected --proxy pg --name t-x-deadlock --ttl 10m
+```
+
+Cut an LLM token stream (event-stream responses):
+
+```sh
+snag preset apply openai-stream-cut --proxy llm --name t-x-cut --ttl 10m
+snag preset apply anthropic-stream-cut --proxy llm --name t-x-cut2 --ttl 10m
+```
+
+Check that a client honours `Retry-After` (in the `snag run -c` file):
+
+```yaml
+retry_after:
+  statuses: [429, 503]
+expect:
+  proxies:
+    - name: api
+      max_retry_after_violations: 0
+```
+
+Something must send a 429 or 503 with `Retry-After` (otherwise the check
+is inconclusive), for example a rule the command adds:
+
+```sh
+snag preset apply http-429-retry-after --proxy api --name t-x-429 --ttl 10m
+```
+
+## Commands
+
+| Command | Use |
+|---|---|
+| `snag health` | Is snag up and every enabled proxy listening? |
+| `snag proxy ls` | Proxies, their listen and upstream addresses. |
+| `snag rule add ... --ttl 10m` | Add a fault rule. |
+| `snag preset ls` / `snag preset apply NAME --proxy P --name t-... --ttl 10m` | Ready-made faults. |
+| `snag rule ls` / `snag rule rm NAME` | List and remove rules. |
+| `snag log --json --rule NAME` | Events of one rule (`--follow` to stream). |
+| `snag panic on` / `snag panic off` | Bypass every rule at once / resume. |
+| `snag run -c FILE -- CMD` | Private instance for one command (CI). |
+| `snag validate -c FILE` | Check a config file without starting anything. |
+
+Run `snag COMMAND --help` for every flag.
+
+## Installing this file
+
+`snag skill print` prints this file. `snag skill install --dir DIR`
+writes it to `DIR/snag/SKILL.md`; pass your tool's skills folder (project
+or user level) as `DIR`.

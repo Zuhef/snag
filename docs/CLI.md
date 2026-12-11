@@ -17,6 +17,7 @@ snag export    Print the running configuration as YAML
 snag import    Replace the running configuration (YAML or JSON) atomically
 snag tui       Open the live terminal UI
 snag health    Check that a running snag answers and every enabled proxy listens
+snag skill     Print or install SKILL.md, a short instruction file that tells automated tools how to drive snag safely
 snag version   Print the snag version
 ```
 
@@ -37,6 +38,7 @@ snag version   Print the snag version
 - [snag import](#snag-import)
 - [snag tui](#snag-tui)
 - [snag health](#snag-health)
+- [snag skill](#snag-skill)
 - [snag version](#snag-version)
 
 ## Global flag
@@ -775,6 +777,32 @@ A proxy that is not listening is reported as `snag: proxy NAME: ERROR`.
 
 The container image uses it as its `HEALTHCHECK` (see
 [Container](../README.md#container)).
+
+## snag skill
+
+```
+snag skill print
+snag skill install --dir DIR [--force]
+```
+
+Print or install SKILL.md, a short instruction file that tells automated
+tools how to drive snag safely (see the
+[README](../README.md#instruction-file-for-automated-clients)).
+
+`print` writes the file to stdout. `install` writes `DIR/snag/SKILL.md`
+and prints `installed DIR/snag/SKILL.md`. `DIR` must be an existing
+directory; `--dir` is required (exit 2 without it).
+
+- An identical existing file: `up to date: DIR/snag/SKILL.md`, exit 0.
+- A different existing file: exit 1 with
+  `DIR/snag/SKILL.md exists; use --force to replace it`. `--force`
+  replaces it.
+- `DIR/snag` that is not a directory (a symbolic link included), or a
+  `SKILL.md` that is a symbolic link or not a regular file: exit 1, also
+  with `--force`.
+
+The file is written to a temporary name and renamed into place, so a
+reader never sees half a file.
 
 ## snag version
 

@@ -27,6 +27,7 @@ think they do.
 - [CI: snag run](#ci-snag-run)
 - [Go client in tests](#go-client-in-tests)
 - [Container](#container)
+- [Instruction file for automated clients](#instruction-file-for-automated-clients)
 - [Security model](#security-model)
 - [Limitations](#limitations)
 - [Project layout](#project-layout)
@@ -845,6 +846,23 @@ API checks). It is manual: no CI job runs it. When the default build image
 cannot reach the Go module proxy, pass extra `docker build` arguments in
 `SNAG_SMOKE_BUILD_ARGS`.
 
+## Instruction file for automated clients
+
+[internal/skill/SKILL.md](internal/skill/SKILL.md) is a short instruction
+file for tools that drive snag on a user's behalf: how to add faults that
+remove themselves (`--ttl`), how to clean up, and what never to do with
+the token or a shared instance. It is built into the binary:
+
+```sh
+snag skill print                      # print it
+snag skill install --dir DIR          # write DIR/snag/SKILL.md
+```
+
+`install` refuses to replace a different existing file unless `--force`
+is given. A symbolic link at `DIR/snag` or `DIR/snag/SKILL.md`, or
+anything there that is not a directory or regular file, is refused even
+with `--force`.
+
 ## Security model
 
 snag can reconfigure itself to open listeners and forward to arbitrary
@@ -1418,6 +1436,7 @@ Dockerfile                container image: static binary on distroless, non-root
 scripts/docker-smoke.sh   manual smoke test of the container image (needs Docker)
 docker/                   default config built into the image
 examples/docker/          Compose example: snag between an application and Postgres
+internal/skill/           SKILL.md, the instruction file printed and installed by snag skill
 ```
 
 ## License
