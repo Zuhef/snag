@@ -29,6 +29,7 @@ think they do.
 - [CI: snag run](#ci-snag-run)
 - [Go client in tests](#go-client-in-tests)
 - [Container](#container)
+- [Instruction file for automated clients](#instruction-file-for-automated-clients)
 - [Security model](#security-model)
 - [Limitations](#limitations)
 - [Project layout](#project-layout)
@@ -746,7 +747,9 @@ jobs:
 
 `pkg/client` talks to the control API. `client.FromEnv` reads `SNAG_API`
 (default `http://127.0.0.1:8475`) and `SNAG_TOKEN`, falling back to the
-token file of `snag up`. `client.WithFault` adds a rule (always enabled)
+token file of `snag up`. It also reads `SNAG_API_HOST`, an optional `Host`
+header override (see
+[Reaching the API through a port mapping](docs/API.md#reaching-the-api-through-a-port-mapping)). `client.WithFault` adds a rule (always enabled)
 and returns a function that removes it again. `client.MustFault(t, c, rule)`
 does the same and registers the removal with `t.Cleanup`.
 
@@ -886,7 +889,9 @@ The Compose example has a commented block that serves the API on
   read it, and every process started with `docker exec` inherits it.
 - Publish the same port on both sides (`127.0.0.1:8475:8475`). The API
   checks the port in the `Host` header, so a remapping such as
-  `18475:8475` is refused.
+  `18475:8475` is refused, unless the client sends the API's own port
+  with `--api-host 127.0.0.1:8475` (`SNAG_API_HOST`, or
+  `client.WithHostHeader` in Go). The dashboard needs the same port.
 - Instead of `SNAG_TOKEN` (leave the `environment:` lines commented),
   you can use the generated token: create a
   private directory (`mkdir -m 700 snag-state`), mount it as
@@ -917,6 +922,23 @@ directory's mode, that the token stays out of `docker logs`, and the remote
 API checks). It is manual: no CI job runs it. When the default build image
 cannot reach the Go module proxy, pass extra `docker build` arguments in
 `SNAG_SMOKE_BUILD_ARGS`.
+
+## Instruction file for automated clients
+
+[internal/skill/SKILL.md](internal/skill/SKILL.md) is a short instruction
+file for tools that drive snag on a user's behalf: how to add faults that
+remove themselves (`--ttl`), how to clean up, and what never to do with
+the token or a shared instance. It is built into the binary:
+
+```sh
+snag skill print                      # print it
+snag skill install --dir DIR          # write DIR/snag/SKILL.md
+```
+
+`install` refuses to replace a different existing file unless `--force`
+is given. A symbolic link at `DIR/snag` or `DIR/snag/SKILL.md`, or
+anything there that is not a directory or regular file, is refused even
+with `--force`.
 
 ## Security model
 
@@ -1625,6 +1647,7 @@ Dockerfile                container image: static binary on distroless, non-root
 scripts/docker-smoke.sh   manual smoke test of the container image (needs Docker)
 docker/                   default config built into the image
 examples/docker/          Compose example: snag between an application and Postgres
+internal/skill/           SKILL.md, the instruction file printed and installed by snag skill
 ```
 
 ## License

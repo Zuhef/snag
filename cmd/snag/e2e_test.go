@@ -439,8 +439,9 @@ func TestE2ERun(t *testing.T) {
 			report, junit := filepath.Join(dir, "report.json"), filepath.Join(dir, "junit.xml")
 			env := testEnv(home, envChild+"=env", envChildOut+"="+childOut, envChildDial+"=echo",
 				fmt.Sprintf("%s=%d", envChildExit, code),
-				// A SNAG_TOKEN of the parent must not leak into the child.
-				client.EnvToken+"=parent-token-must-be-replaced")
+				// A SNAG_TOKEN of the parent must not leak into the child,
+				// nor a Host override that would get it refused.
+				client.EnvToken+"=parent-token-must-be-replaced", client.EnvAPIHost+"=127.0.0.1:1")
 			r := runBinary(t, bin, env, "run", "-c", cfgPath, "--report", report, "--junit", junit, "--", self, "-test.run=^$")
 			if r.code != code {
 				t.Fatalf("exit %d, want %d; stderr:\n%s", r.code, code, r.stderr)

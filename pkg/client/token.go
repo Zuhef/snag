@@ -13,6 +13,34 @@ import (
 // MaxTokenFileBytes bounds how much of a token file ReadToken reads.
 const MaxTokenFileBytes = 4096
 
+// Token limits of the snag server.
+const (
+	// MinRemoteTokenBytes is the shortest token snag accepts when its API
+	// listens on a non-loopback address (--allow-remote-api).
+	MinRemoteTokenBytes = 32
+	// MaxServerTokenBytes is the longest token snag accepts.
+	MaxServerTokenBytes = 512
+)
+
+// CheckRemoteToken reports whether snag would accept tok as its API token
+// with --allow-remote-api: MinRemoteTokenBytes to MaxServerTokenBytes of
+// printable ASCII without spaces, double quotes, backslashes, commas or
+// semicolons. The error never contains the token.
+func CheckRemoteToken(tok string) error {
+	if len(tok) < MinRemoteTokenBytes {
+		return fmt.Errorf("snag client: the token must be at least %d characters", MinRemoteTokenBytes)
+	}
+	if len(tok) > MaxServerTokenBytes {
+		return fmt.Errorf("snag client: the token must be at most %d characters", MaxServerTokenBytes)
+	}
+	for i := 0; i < len(tok); i++ {
+		if c := tok[i]; c <= ' ' || c > '~' || strings.IndexByte(`"\;,`, c) >= 0 {
+			return errors.New("snag client: the token must be printable ASCII without spaces, quotes, backslashes, commas or semicolons")
+		}
+	}
+	return nil
+}
+
 // DefaultTokenPath returns where snag keeps the control API token:
 // $XDG_STATE_HOME/snag/token when XDG_STATE_HOME is set to an absolute
 // path, otherwise ~/.local/state/snag/token. The API server writes the file

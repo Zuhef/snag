@@ -17,6 +17,7 @@ snag export    Print the running configuration as YAML
 snag import    Replace the running configuration (YAML or JSON) atomically
 snag tui       Open the live terminal UI
 snag health    Check that a running snag answers and every enabled proxy listens
+snag skill     Print or install SKILL.md, a short instruction file that tells automated tools how to drive snag safely
 snag version   Print the snag version
 ```
 
@@ -37,6 +38,7 @@ snag version   Print the snag version
 - [snag import](#snag-import)
 - [snag tui](#snag-tui)
 - [snag health](#snag-health)
+- [snag skill](#snag-skill)
 - [snag version](#snag-version)
 
 ## Global flag
@@ -55,6 +57,14 @@ and `version` is a client of a running one:
   address. `localhost` connects to `127.0.0.1` (the address `snag up`
   binds for `localhost`), never to `::1`; write `http://[::1]:PORT` for an
   API listening on `::1`.
+- The `Host` header names that address, unless `--api-host HOST:PORT` (else
+  `SNAG_API_HOST`) replaces it. Use it for an API reached through a port
+  mapping, such as a container port published on another host port: the
+  API answers 421 to a `Host` that does not carry its own port. The value
+  must be `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT` with the port
+  the API listens on. An invalid `--api-host` exits 2, an invalid
+  `SNAG_API_HOST` exits 1. See
+  [Reaching the API through a port mapping](API.md#reaching-the-api-through-a-port-mapping).
 - The token comes from `SNAG_TOKEN`, else from the token file `snag up`
   writes: `$XDG_STATE_HOME/snag/token`, or `~/.local/state/snag/token` when
   `XDG_STATE_HOME` is unset. A token file with permissions looser than 0600
@@ -63,7 +73,14 @@ and `version` is a client of a running one:
   the running one. The last `snag up` to start owns the file.
 
 Inside `snag run`, the command it starts gets `SNAG_API` and `SNAG_TOKEN`,
-so client commands work there without flags.
+and an empty `SNAG_API_HOST`, so client commands work there without flags.
+
+Client commands take these flags:
+
+| Flag | Meaning |
+|---|---|
+| `--api URL` | Control API address (default `$SNAG_API`, else `http://127.0.0.1:8475`). |
+| `--api-host HOST:PORT` | `Host` header to send to the API, for an API reached through a port mapping (default `$SNAG_API_HOST`). |
 
 ## Exit codes
 
@@ -761,7 +778,7 @@ expired: flaky,mobile (dropped)
 ## snag tui
 
 ```
-snag tui [--api URL]
+snag tui [--api URL] [--api-host HOST:PORT]
 ```
 
 Open the live terminal UI. It fails without touching the terminal when the
@@ -807,7 +824,7 @@ Retry-After checker's result: `early retry 1.2s (armed by #41)` (with
 ## snag health
 
 ```
-snag health [--api URL]
+snag health [--api URL] [--api-host HOST:PORT]
 ```
 
 Ask a running snag for its state (`GET /v1/state`) and check that every
@@ -833,6 +850,32 @@ A proxy that is not listening is reported as `snag: proxy NAME: ERROR`.
 
 The container image uses it as its `HEALTHCHECK` (see
 [Container](../README.md#container)).
+
+## snag skill
+
+```
+snag skill print
+snag skill install --dir DIR [--force]
+```
+
+Print or install SKILL.md, a short instruction file that tells automated
+tools how to drive snag safely (see the
+[README](../README.md#instruction-file-for-automated-clients)).
+
+`print` writes the file to stdout. `install` writes `DIR/snag/SKILL.md`
+and prints `installed DIR/snag/SKILL.md`. `DIR` must be an existing
+directory; `--dir` is required (exit 2 without it).
+
+- An identical existing file: `up to date: DIR/snag/SKILL.md`, exit 0.
+- A different existing file: exit 1 with
+  `DIR/snag/SKILL.md exists; use --force to replace it`. `--force`
+  replaces it.
+- `DIR/snag` that is not a directory (a symbolic link included), or a
+  `SKILL.md` that is a symbolic link or not a regular file: exit 1, also
+  with `--force`.
+
+The file is written to a temporary name and renamed into place, so a
+reader never sees half a file.
 
 ## snag version
 

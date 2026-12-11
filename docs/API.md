@@ -171,6 +171,27 @@ whole configs they are absolute (`rules[2].actions[0].abort.status`):
 {"error":"validation failed","field":"actions[0].abort.status","errors":[{"field":"actions[0].abort.status","error":"must be 100..599"}]}
 ```
 
+### Reaching the API through a port mapping
+
+The `Host` check compares the port too, so an API reached through a port
+mapping (a container port published on another host port, an SSH tunnel)
+answers 421: the client names the mapped port. The check is the API's
+defence against DNS rebinding, and browsers cannot change `Host`, so the
+server does not relax it. Instead, a client that is not a browser sends the
+API's own address as `Host` while it connects to the mapped port:
+
+- CLI: `--api-host 127.0.0.1:8475`, or `SNAG_API_HOST=127.0.0.1:8475`
+  (the flag wins).
+- Go client: `client.WithHostHeader("127.0.0.1:8475")`; `client.FromEnv`
+  reads `SNAG_API_HOST`.
+- curl: `-H "Host: 127.0.0.1:8475"`.
+
+The value must be `127.0.0.1:PORT`, `localhost:PORT` or `[::1]:PORT`, where
+PORT is the port the API listens on (8475 by default), not the mapped one.
+It changes only the header: the CLI still connects only to loopback
+addresses, and so does the Go client unless `WithAllowRemote` is set. The
+dashboard cannot be used through a remapped port.
+
 ## Endpoints
 
 | Method | Path | Body | Response |

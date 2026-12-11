@@ -282,14 +282,18 @@ func isExitError(err error) bool {
 	return errors.As(err, &ee)
 }
 
-// childEnv returns env with SNAG_API and SNAG_TOKEN replaced.
+// childEnv returns env with SNAG_API and SNAG_TOKEN replaced and
+// SNAG_API_HOST emptied: the child talks to this run's own API directly,
+// so an inherited Host override would make the API refuse it. The empty
+// entry comes last so that it also wins over a differently cased name on
+// Windows, where os/exec keeps the last of case-insensitive duplicates.
 func childEnv(env []string, apiURL, token string) []string {
-	out := make([]string, 0, len(env)+2)
+	out := make([]string, 0, len(env)+3)
 	for _, kv := range env {
-		if strings.HasPrefix(kv, client.EnvAPI+"=") || strings.HasPrefix(kv, client.EnvToken+"=") {
+		if strings.HasPrefix(kv, client.EnvAPI+"=") || strings.HasPrefix(kv, client.EnvToken+"=") || strings.HasPrefix(kv, client.EnvAPIHost+"=") {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, client.EnvAPI+"="+apiURL, client.EnvToken+"="+token)
+	return append(out, client.EnvAPI+"="+apiURL, client.EnvToken+"="+token, client.EnvAPIHost+"=")
 }

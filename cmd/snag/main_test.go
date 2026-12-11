@@ -328,6 +328,7 @@ func isolateHome(t *testing.T) string {
 	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv(client.EnvAPI, "")
 	t.Setenv(client.EnvToken, "")
+	t.Setenv(client.EnvAPIHost, "")
 	t.Setenv(envPrintToken, "")
 	return dir
 }
