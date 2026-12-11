@@ -20,9 +20,11 @@ import (
 )
 
 // The tests in this file run scripts/pg-test-server.sh,
-// scripts/redis-test-server.sh and scripts/integration.sh against stub
-// initdb, pg_ctl, su, redis-server, redis-cli and go commands, so they never
-// start a real Postgres or Redis or touch a running one.
+// scripts/redis-test-server.sh and scripts/integration.sh, and those in
+// mysqlscripts_test.go run scripts/mysql-test-server.sh and
+// scripts/mariadb-test-server.sh, against stub initdb, pg_ctl, su,
+// redis-server, redis-cli, mysqld, mysql, mysqladmin, docker and go commands,
+// so they never start a real server or container or touch a running one.
 
 const stubPGCtl = `#!/bin/bash
 printf 'pg_ctl %s\n' "$*" >> "$STUB_LOG"
@@ -74,6 +76,8 @@ const stubGo = `#!/bin/bash
 printf 'go %s\n' "$*" >> "$STUB_LOG"
 printf '%s' "${SNAG_TEST_PG_DSN:-}" > "$STUB_DSN"
 printf '%s' "${SNAG_TEST_REDIS_URL-unset}" > "$STUB_REDIS_URL"
+printf '%s' "${SNAG_TEST_MYSQL_DSN-unset}" > "$STUB_MYSQL_DSN"
+printf '%s' "${SNAG_TEST_MARIADB_DSN-unset}" > "$STUB_MARIADB_DSN"
 exit "${STUB_GO_EXIT:-0}"
 `
 
@@ -89,6 +93,29 @@ printf 'redis-cli auth=%s %s\n' "${REDISCLI_AUTH:+env}" "$*" >> "$STUB_LOG"
 SNAG_INTEG_CHILD=redis-cli exec "$STUB_TESTBIN" "$@"
 `
 
+// The MySQL and Docker stubs run the fakes of mysqlfake_test.go; the
+// mysqladmin and dockerd stubs only shadow the real commands, which the
+// scripts must never run.
+const stubMySQLD = `#!/bin/bash
+printf 'mysqld %s\n' "$*" >> "$STUB_LOG"
+SNAG_INTEG_CHILD=mysqld exec "$STUB_TESTBIN" "$@"
+`
+
+const stubMySQL = `#!/bin/bash
+printf 'mysql pwd=%s %s\n' "${MYSQL_PWD+set}" "$*" >> "$STUB_LOG"
+SNAG_INTEG_CHILD=mysql exec "$STUB_TESTBIN" "$@"
+`
+
+const stubDocker = `#!/bin/bash
+printf 'docker %s\n' "$*" >> "$STUB_LOG"
+SNAG_INTEG_CHILD=docker exec "$STUB_TESTBIN" "$@"
+`
+
+const stubForbidden = `#!/bin/bash
+printf 'forbidden %s %s\n' "$(basename "$0")" "$*" >> "$STUB_LOG"
+exit 1
+`
+
 type scriptRig struct {
 	t                 *testing.T
 	dir, bin, pathDir string
@@ -97,6 +124,10 @@ type scriptRig struct {
 	// rdir is the test Redis directory. It lives in its own short temporary
 	// directory, since its unix socket path must fit in a socket address.
 	rdir, redisURL, redisPIDs string
+	// mdir and mbdir are the test MySQL and MariaDB directories, next to
+	// rdir; the fake mysqld and containers record their PIDs in the files
+	// mysqldPIDs and dockerPIDs.
+	mdir, mbdir, mysqlDSN, mariadbDSN, dockerDir, mysqldPIDs, dockerPIDs string
 }
 
 func newScriptRig(t *testing.T) *scriptRig {
@@ -117,6 +148,11 @@ func newScriptRig(t *testing.T) *scriptRig {
 	writeExec(t, filepath.Join(r.pathDir, "go"), stubGo)
 	writeExec(t, filepath.Join(r.pathDir, "redis-server"), stubRedisServer)
 	writeExec(t, filepath.Join(r.pathDir, "redis-cli"), stubRedisCLI)
+	writeExec(t, filepath.Join(r.pathDir, "mysqld"), stubMySQLD)
+	writeExec(t, filepath.Join(r.pathDir, "mysql"), stubMySQL)
+	writeExec(t, filepath.Join(r.pathDir, "docker"), stubDocker)
+	writeExec(t, filepath.Join(r.pathDir, "mysqladmin"), stubForbidden)
+	writeExec(t, filepath.Join(r.pathDir, "dockerd"), stubForbidden)
 	short, err := os.MkdirTemp("", "snag-rd-")
 	if err != nil {
 		t.Fatal(err)
@@ -125,14 +161,21 @@ func newScriptRig(t *testing.T) *scriptRig {
 	r.rdir = filepath.Join(short, "redis")
 	r.redisURL = filepath.Join(d, "stub.redis-url")
 	r.redisPIDs = filepath.Join(short, "pids")
-	t.Cleanup(r.killFakeRedis)
+	r.mdir, r.mbdir = filepath.Join(short, "mysql"), filepath.Join(short, "mariadb")
+	r.mysqlDSN, r.mariadbDSN = filepath.Join(d, "stub.mysql-dsn"), filepath.Join(d, "stub.mariadb-dsn")
+	r.dockerDir = filepath.Join(d, "docker")
+	if err := os.Mkdir(r.dockerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.mysqldPIDs, r.dockerPIDs = filepath.Join(short, "mysqld-pids"), filepath.Join(short, "docker-pids")
+	t.Cleanup(r.killFakes)
 	root, err := moduleRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	// integration.sh runs from its parent directory: give it a copy with no
 	// go.mod, so even a real go command could not run the suite again.
-	for _, s := range []string{"pg-test-server.sh", "redis-test-server.sh", "integration.sh"} {
+	for _, s := range []string{"pg-test-server.sh", "redis-test-server.sh", "mysql-test-server.sh", "mariadb-test-server.sh", "integration.sh"} {
 		b, err := os.ReadFile(filepath.Join(root, "scripts", s))
 		if err != nil {
 			t.Fatal(err)
@@ -153,8 +196,8 @@ func writeExec(t *testing.T, path, body string) {
 }
 
 // env returns a clean environment for the scripts: none of the caller's
-// Postgres or Redis settings leak in, and extra (KEY=VALUE) entries come
-// last.
+// Postgres, Redis, MySQL or MariaDB settings leak in, and extra (KEY=VALUE)
+// entries come last.
 func (r *scriptRig) env(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -162,6 +205,8 @@ func (r *scriptRig) env(extra ...string) []string {
 		switch {
 		case strings.HasPrefix(k, "SNAG_PG_"), strings.HasPrefix(k, "SNAG_TEST_PG"), strings.HasPrefix(k, "STUB_"),
 			strings.HasPrefix(k, "SNAG_REDIS_"), strings.HasPrefix(k, "SNAG_TEST_REDIS"),
+			strings.HasPrefix(k, "SNAG_MYSQL"), strings.HasPrefix(k, "SNAG_TEST_MYSQL"), strings.HasPrefix(k, "MYSQL_"),
+			strings.HasPrefix(k, "SNAG_MARIADB_"), strings.HasPrefix(k, "SNAG_TEST_MARIADB"),
 			k == "PATH", k == "HOME", k == "XDG_STATE_HOME":
 			continue
 		}
@@ -178,13 +223,20 @@ func (r *scriptRig) env(extra ...string) []string {
 		"SNAG_PG_BIN="+r.bin, "SNAG_PG_PORT=55987",
 		"SNAG_REDIS_DIR="+r.rdir,
 		"STUB_LOG="+r.log, "STUB_PW="+r.pw, "STUB_DSN="+r.dsnFile,
-		"STUB_TESTBIN="+testBin, "STUB_REDIS_URL="+r.redisURL, "STUB_REDIS_PIDS="+r.redisPIDs)
+		"STUB_TESTBIN="+testBin, "STUB_REDIS_URL="+r.redisURL, "STUB_REDIS_PIDS="+r.redisPIDs,
+		"SNAG_MYSQL_DIR="+r.mdir, "SNAG_MARIADB_DIR="+r.mbdir,
+		"STUB_MYSQL_DSN="+r.mysqlDSN, "STUB_MARIADB_DSN="+r.mariadbDSN, "STUB_DOCKER_DIR="+r.dockerDir,
+		"STUB_MYSQLD_PIDS="+r.mysqldPIDs, "STUB_DOCKER_PIDS="+r.dockerPIDs)
 	return append(env, extra...)
 }
 
-// fakeRedisPIDs returns the fake servers started so far that still run.
-func (r *scriptRig) fakeRedisPIDs() []int {
-	b, _ := os.ReadFile(r.redisPIDs)
+// fakeRedisPIDs returns the fake Redis servers started so far that still
+// run.
+func (r *scriptRig) fakeRedisPIDs() []int { return r.fakePIDs(r.redisPIDs) }
+
+// fakePIDs returns the fakes listed in file that still run.
+func (r *scriptRig) fakePIDs(file string) []int {
+	b, _ := os.ReadFile(file)
 	testBin, _ := os.Executable()
 	var pids []int
 	for _, f := range strings.Fields(string(b)) {
@@ -201,20 +253,12 @@ func (r *scriptRig) fakeRedisPIDs() []int {
 	return pids
 }
 
-func (r *scriptRig) killFakeRedis() {
-	for _, pid := range r.fakeRedisPIDs() {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+func (r *scriptRig) killFakes() {
+	for _, f := range []string{r.redisPIDs, r.mysqldPIDs, r.dockerPIDs} {
+		for _, pid := range r.fakePIDs(f) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
 	}
-}
-
-// procRunning reports whether pid exists and is not a zombie.
-func procRunning(pid int) bool {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return false
-	}
-	i := bytes.LastIndexByte(b, ')')
-	return i >= 0 && i+2 < len(b) && b[i+2] != 'Z'
 }
 
 func (r *scriptRig) run(script string, env []string, args ...string) (string, int) {

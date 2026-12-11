@@ -21,9 +21,9 @@ import (
 // really listens on its loopback port and unix socket (so the script's port
 // ownership check sees a real listener), and answers AUTH, PING and INFO
 // with the configured password. It never runs longer than
-// fakeRedisLifetime, so a leaked one cannot outlive the test run for long.
+// fakeLifetime, so a leaked one cannot outlive the test run for long.
 
-const fakeRedisLifetime = 2 * time.Minute
+const fakeLifetime = 2 * time.Minute
 
 type fakeRedisConfig struct {
 	port, password, socket, logfile string
@@ -124,7 +124,7 @@ func fakeRedisServer(args []string) int {
 			}
 		}(ln)
 	}
-	time.Sleep(fakeRedisLifetime)
+	time.Sleep(fakeLifetime)
 	return 0
 }
 
