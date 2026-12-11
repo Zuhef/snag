@@ -204,6 +204,8 @@ func TestConnDecisionMadeOnce(t *testing.T) {
 	e.setRules(specs, `  - {name: first, proxy: p, trigger: {first_n: 1}, actions: [{latency: {ms: 300}}]}`+"\n")
 	addr := e.start(spec)
 	c1 := dial(t, addr)
+	// The trigger counts accepts, so c1 must be accepted before c2 is dialed.
+	waitFor(t, "first conn_open", func() bool { return len(e.rec.kind(events.KindConnOpen)) == 1 })
 	c2 := dial(t, addr)
 	if d := rtt(t, c1); d < 590*time.Millisecond {
 		t.Fatalf("first conn rtt %v, want shaped", d)
