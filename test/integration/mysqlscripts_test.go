@@ -765,7 +765,8 @@ func TestIntegrationScriptMySQL(t *testing.T) {
 		if got(r, r.mysqlDSN) != my || got(r, r.mariadbDSN) != mb {
 			t.Fatalf("go test got %q and %q", got(r, r.mysqlDSN), got(r, r.mariadbDSN))
 		}
-		if log := r.stubLog(); strings.Contains(log, "mysqld") || strings.Contains(log, "docker") {
+		// The one docker info is the module suite's Docker check.
+		if log := r.stubLog(); strings.Contains(log, "mysqld") || strings.Contains(strings.Replace(log, "docker info\n", "", 1), "docker") {
 			t.Fatalf("integration.sh touched the test servers:\n%s", log)
 		}
 	})

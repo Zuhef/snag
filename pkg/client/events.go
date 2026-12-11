@@ -145,7 +145,7 @@ func (c *Client) Events(ctx context.Context, filter Filter) (*Stream, error) {
 	conn, resp, err := websocket.Dial(dialCtx, u.String(), &websocket.DialOptions{
 		HTTPClient:      c.wsc,
 		Host:            c.host,
-		HTTPHeader:      http.Header{"Authorization": {"Bearer " + c.cred.token}, "User-Agent": {"snag-client"}},
+		HTTPHeader:      http.Header{"Authorization": {"Bearer " + c.token()}, "User-Agent": {"snag-client"}},
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {

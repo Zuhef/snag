@@ -99,6 +99,20 @@ expect:
       max_error_rate: 0.01
 ```
 
+### Containers in Go tests
+
+The `modules/snagtc` Go module starts snag in a Docker container from a
+Go test. If the user asks for such a test, the container's config needs
+every proxy on `0.0.0.0` with `allow_remote: true` (the container's own
+loopback is unreachable from the test). Never add `--allow-remote-api`
+yourself: the module sets it inside the container. Build the image with
+`docker build -t snag:test .` in a checkout of snag and pass that tag to
+`snagtc.Run`; the module has no default image. Never pass
+`snagtc.WithAllowGatewayHost()` or `snagtc.WithAllowRemoteHost()` unless
+the user asked for it; if `Run` asks for one, stop and tell the user. Do
+not use `snagtc.WithToken` (`docker inspect` shows the token), and never
+print the token or the file `TokenEnv` writes.
+
 ## Recipes
 
 Latency on every 4th request; 503 on 5% of requests:

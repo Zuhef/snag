@@ -178,6 +178,14 @@ Changing a proxy at runtime restarts only that proxy's listener. Its
 in-flight connections get 2 seconds to finish. Changing rules never
 restarts a listener.
 
+In a container (the image, or `modules/snagtc` in Go tests), a proxy
+reached through a published port must listen on `0.0.0.0:PORT` with
+`allow_remote: true`: the container's own loopback cannot be reached from
+outside it. Paths such as `tls.ca_file` are read inside the container, so
+use an absolute path there; `modules/snagtc` copies files given with
+`WithAsset` to `/etc/snag/snag-files/`. See
+[Testcontainers (Go)](../README.md#testcontainers-go).
+
 ## rules
 
 ```yaml

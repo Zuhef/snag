@@ -212,7 +212,13 @@ skips when the default Python is not usable. The driver tests
 interpreter (with psycopg 3) in `SNAG_PYTHON` and the pgJDBC jar in
 `SNAG_JDBC_JAR`; by default `snag/venv/bin/python` and
 `snag/jdbc/postgresql.jar` in your cache directory (`$XDG_CACHE_HOME` or
-`~/.cache`).
+`~/.cache`). After `test/integration`, `scripts/integration.sh` runs the
+Docker tests of `modules/snagtc` (see
+[Testcontainers (Go)](#testcontainers-go)).
+
+`bash scripts/modules.sh` builds, vets and tests the nested Go module
+`modules/snagtc`, which `./...` in the repository root does not reach, and
+runs govulncheck on it.
 
 `snag version` reports `dev` unless the version is set at link time:
 
@@ -803,6 +809,315 @@ themselves. Run `go doc github.com/zuhef/snag/pkg/client` for the full API,
 including `PatchRule`, `SetRuleTTL`, `SetPanic`, `SetPanicFor`, `Stats`,
 `Log` and the `Events` stream.
 
+## Testcontainers (Go)
+
+`modules/snagtc` starts snag in a Docker container from a Go test, with
+[testcontainers-go](https://golang.testcontainers.org/), and hands back a
+ready `pkg/client` client and the host addresses of the container's
+proxies. It is a separate Go module,
+`github.com/zuhef/snag/modules/snagtc`, and imports only `pkg/client`.
+
+**Use it from a checkout.** There are no tagged releases yet, so the
+module cannot be fetched by version. Point your `go.mod` at a checkout of
+this repository (`../snag` below is an example path) and run
+`go mod tidy`. Both `replace` lines are needed:
+Go ignores the module's own `replace` of the repository root when the
+module is a dependency.
+
+```
+require github.com/zuhef/snag/modules/snagtc v0.0.0 // placeholder; the replace lines decide
+
+replace (
+	github.com/zuhef/snag => ../snag
+	github.com/zuhef/snag/modules/snagtc => ../snag/modules/snagtc
+)
+```
+
+**Build the image.** The module has no default image. Build one in the
+checkout and pass its tag to `Run`:
+
+```sh
+docker build -t snag:test .
+```
+
+The build arguments of [Container](#container) apply (`GO_IMAGE` and
+`BASE_IMAGE`, for example for a mirror). Build the image from the same
+checkout as the module: the module validates configs with its own copy of
+snag's loader, and an image of another version can accept or refuse fields
+differently. testcontainers' `WithDockerfile` does not build snag's
+`Dockerfile`: testcontainers uses Docker's classic builder, and the
+Dockerfile needs BuildKit.
+
+```go
+package snagtc_test
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/network"
+	"github.com/testcontainers/testcontainers-go/wait"
+	"github.com/zuhef/snag/modules/snagtc"
+	"github.com/zuhef/snag/pkg/client"
+)
+
+// Put snag between the code under test and Postgres, both on one Docker
+// network, and make every statement fail with deadlock_detected for a
+// minute. In a test, register testcontainers.CleanupContainer instead of
+// the deferred calls and use client.MustFault.
+func ExampleRun() {
+	ctx := context.Background()
+	nw, err := network.New(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer nw.Remove(ctx)
+
+	pg, err := testcontainers.Run(ctx, "postgres:17-alpine",
+		testcontainers.WithEnv(map[string]string{"POSTGRES_PASSWORD": "example"}),
+		network.WithNetwork([]string{"db"}, nw),
+		testcontainers.WithWaitStrategy(wait.ForLog("database system is ready to accept connections").WithOccurrence(2)))
+	defer testcontainers.TerminateContainer(pg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	sn, err := snagtc.Run(ctx, "snag:test", // built with "docker build -t snag:test ."
+		snagtc.WithConfigYAML([]byte(`
+version: 1
+seed: 7
+proxies:
+  - name: pg
+    protocol: pg
+    listen: 0.0.0.0:15432
+    upstream: db:5432
+    allow_remote: true
+`)),
+		network.WithNetwork([]string{"snag"}, nw),
+	)
+	defer testcontainers.TerminateContainer(sn)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	remove, err := client.WithFault(ctx, sn.Client(), client.Rule{
+		Name: "deadlock", Proxy: "pg",
+		TTL:     client.TTL(time.Minute),
+		Actions: []client.Action{{PGError: &client.PGErrorAction{Preset: "deadlock_detected"}}},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer remove()
+
+	ep, err := sn.ProxyEndpoint("pg") // e.g. 127.0.0.1:32771
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("connect the code under test to", ep)
+}
+```
+
+If a container was created but a later step failed, `Run` returns the
+container with the error and does not remove it, so in a test register
+`testcontainers.CleanupContainer(t, sn)` before checking the error.
+
+**What runs.** `Run` copies the config to `/etc/snag/snag.yaml` and runs
+`snag up -c /etc/snag/snag.yaml --no-ui --api 0.0.0.0:8475
+--allow-remote-api` (with `--seed N` from `WithSeed`). It publishes the
+API port and every proxy port on one host address, copies the token that
+snag generates out of the container through the Docker API, and waits
+(60 seconds by default, `WithStartupTimeout`) until the API answers and
+every enabled proxy listens. A container that exits, a proxy that fails to
+listen, a rejected token (401), a refused `Host` header (421) and a
+lockout (429) end the wait at once; most errors carry the end of the
+container's log.
+
+**Config rules.** `WithConfigYAML`, `WithConfigFile` or `WithConfig` sets
+the config, which is checked on the host with snag's own loader before
+Docker is contacted. Without one, snag runs with no proxies.
+
+- Every proxy listens on `0.0.0.0:PORT` with `allow_remote: true`. The
+  module refuses a loopback `listen` (the container's own loopback cannot
+  be reached through a published port) and any other address that is not
+  a wildcard, and snag refuses a non-loopback `listen` without
+  `allow_remote: true`. Prefer `0.0.0.0` to `[::]`, which fails to listen
+  when the container has IPv6 disabled.
+- The published ports come from the config: every proxy's listen port,
+  disabled proxies included, plus the ports of `WithProxyPorts`. Port 0
+  and the API port 8475 cannot be published, and at most 64 ports are
+  (`MaxPublishedPorts`).
+- Paths in the config are read inside the container. `tls.ca_file` must
+  be an absolute path there: `WithAsset(hostPath, "ca.pem")` copies a file
+  to `/etc/snag/snag-files/ca.pem`, and the config names that path. An
+  asset is read once, when the option is applied, and is at most 8 MiB;
+  at most 256 assets and 64 MiB in total. `Run` holds the config and the
+  assets in memory until they are copied, which peaks near 80 MiB with the
+  largest inputs. `log.file` must be writable by the image's user, for
+  example under `/var/lib/snag`.
+
+**Accessors** of the returned `*snagtc.Container`:
+
+- `Client()`: the ready client, which sends the token and the `Host`
+  header the API expects; nil when `Run` failed before snag was ready.
+  Close event streams from `Client().Events` yourself.
+- `APIURL()`: the URL the client dials, for example
+  `http://127.0.0.1:32770`.
+- `HostMode()`: `HostLoopback`, `HostGateway` or `HostRemote` (below).
+- `Seed()`: the seed snag reported when it became ready. `WithSeed`
+  overrides the config's `seed`; with 0 or no seed, snag picks a random
+  one, and `Seed()` returns it.
+- `ProxyEndpoint(name)`: the host address of a config proxy
+  (`ErrUnknownProxy` for another name). `MappedEndpoint(port)`: the host
+  address of a config proxy's port or of a port given to
+  `WithProxyPorts` (`APIURL()` gives the API's). (`PortEndpoint` is testcontainers' own method.)
+- `TokenEnv(dir)`: writes the token to `dir/snag/token` (mode 0600, in a
+  0700 directory) and returns `SNAG_API=<APIURL>`,
+  `SNAG_API_HOST=127.0.0.1:8475` and `XDG_STATE_HOME=<dir>` for the snag
+  CLI or TUI. The lines hold no token, so they can be logged. `dir` must
+  be an absolute path to an existing directory, such as one from
+  `t.TempDir()`, and an existing `dir/snag` must be a real directory owned
+  by the current user, without group or other permissions. It works only
+  in loopback mode (`ErrNotLoopback`) and not after `Terminate`
+  (`ErrTerminated`).
+- `Terminate(ctx)` removes the container and releases the client's idle
+  connections; it is safe on a nil `*Container`. `*Container` is a
+  `testcontainers.Container`, so `testcontainers.CleanupContainer` works.
+
+**Host modes.** Every port is published on one address, chosen from how
+testcontainers reaches the Docker daemon:
+
+- Loopback: a loopback published host, with either a local daemon and
+  the test not itself in a container, or a `DOCKER_HOST` on loopback.
+  Ports are bound to `127.0.0.1`.
+- Gateway: the test itself runs in a container on a local daemon. Ports
+  are bound to the Docker bridge gateway address, where every container on
+  that Docker host and every local user of it can reach the API and the
+  proxies, and the token crosses the bridge in clear text. It needs
+  `WithAllowGatewayHost()`; without it `Run` fails before any container
+  is created.
+- Remote: any other Docker host. Ports are bound to its address when that
+  is an IP literal, otherwise to all its interfaces; they are reachable
+  from the network and the token crosses it in clear text. It needs
+  `WithAllowRemoteHost()`. An unspecified Docker host address (`0.0.0.0`,
+  `::`) is refused: set `TESTCONTAINERS_HOST_OVERRIDE` to a concrete
+  address.
+
+The host mode is settled after the module's options and the config are
+checked but before any other customizer runs and before the image is
+checked, so on a gateway or remote host a missing opt-in is reported
+before a missing image. A loopback
+published host with a daemon that is not local (for example
+`TESTCONTAINERS_HOST_OVERRIDE=localhost` with a remote daemon) is refused
+too. A `DOCKER_HOST` on `127.0.0.1` or `localhost` that tunnels to
+another machine looks local and cannot be detected: set
+`TESTCONTAINERS_HOST_OVERRIDE` to that machine's address.
+
+**Refused setups.** Other testcontainers customizers passed to `Run` are
+applied after the module's options. The module refuses:
+
+- `testcontainers.WithReuseByName` (a reused container would start
+  without the module's checks) and `testcontainers.WithNoStart` (`Run`
+  waits for snag);
+- files from `testcontainers.WithFiles` that land on a path the module
+  manages (`/etc/snag/snag.yaml`, `/etc/snag/snag-files`,
+  `/var/lib/snag`), anything under one or one of their parents (a host
+  directory lands under its own name in the parent of its target): use
+  `WithConfig*` and `WithAsset`;
+- mounts, tmpfs included, on `/etc/snag`, anything under it or one of its
+  parents;
+- a changed command or entrypoint, `SNAG_*` variables other than
+  `SNAG_PRINT_TOKEN` (and the `SNAG_TOKEN` of `WithToken`), a changed or
+  missing `XDG_STATE_HOME`, host or container networking,
+  `PublishAllPorts` and port bindings on another address;
+- with `WithToken`, an environment that lost `SNAG_TOKEN` or holds a
+  different one.
+
+These checks catch mistakes; they are not a sandbox. A volume on the
+state directory `/var/lib/snag` is allowed. A token file left on it by an
+earlier run is handled: snag listens before it writes its new token, so
+`Run` may read the old file first, and after a 401 it reads the file once
+more (not with `WithToken`).
+
+**Runtime proxies.** Published ports are fixed when the container is
+created. A proxy added at run time with `Client().AddProxy` is reachable
+from the host only on a port of the config or of `WithProxyPorts`, and it
+must listen on `0.0.0.0` with `allow_remote: true`; `MappedEndpoint(port)`
+gives its host address.
+
+**Restarts.** Stopping and starting the container is not supported: snag
+starts with a new token and maybe new ports. To make snag unavailable for
+a while, disable a proxy or use panic mode.
+
+**Security.**
+
+- The token is generated by snag in each container and copied out through
+  the Docker API. It is never put in the environment, the command, labels
+  or logs, and it is scrubbed from errors and from the log tails they
+  carry; printing a `Container` does not show it. `WithToken` puts a token
+  of your choosing in the container's environment, where `docker inspect`
+  shows it; prefer the generated one.
+- Ports are bound only to the address of the host mode (`127.0.0.1` in
+  loopback mode; all interfaces in remote mode when the Docker host is a
+  name, not an IP).
+- From the host, the API is reached through its mapped port, with the
+  `Host: 127.0.0.1:8475` header the module's client sends (see
+  [Reaching the API through a port mapping](docs/API.md#reaching-the-api-through-a-port-mapping));
+  the dashboard is off. Inside Docker, snag listens on `0.0.0.0:8475` with
+  `--allow-remote-api`, so every container on its networks can connect;
+  the token is still required, and the `SECURITY WARNING` snag logs at
+  start is expected.
+- Failed token attempts from addresses other than the container's own
+  loopback share one failed-attempt bucket. The test's client reaches snag
+  through Docker's port forwarding, so any sibling container or local user
+  of the Docker host, and in remote mode anyone who can reach the
+  published API port, can lock the test client out with wrong tokens;
+  `Run` then reports HTTP 429.
+- `allow_remote: true` also turns off the DNS-rebinding `Host` guard of
+  `http` proxies: while the test runs, a web page in a browser on the same
+  machine could reach upstream responses through a published proxy port.
+  Keep upstreams in tests to test data.
+- testcontainers' own helper containers are outside the module's control.
+  Ryuk, its cleanup container, mounts the Docker socket and publishes its
+  port on all interfaces; `testcontainers.WithHostPortAccess` starts an SSH
+  sidecar, also on all interfaces. On hosts attached to untrusted networks
+  set `TESTCONTAINERS_RYUK_DISABLED=true` (remove leftover containers with
+  `docker rm`) and run upstreams as containers on a shared network.
+
+**Portability.** The module is tested only on Linux with Docker Engine.
+Docker Desktop on macOS and Windows, Podman and rootless Docker are
+untested.
+
+**The module's own tests:**
+
+```sh
+bash scripts/modules.sh
+SNAG_TEST_IMAGE=snag:test bash scripts/integration.sh
+```
+
+`scripts/modules.sh` builds the module, vets it with and without the
+`integration` build tag, runs its unit tests with `-race` and runs
+govulncheck at a pinned version. `scripts/integration.sh` runs the
+end-to-end tests of `test/integration` first (they need Postgres, see
+[Build from source](#build-from-source)), then the module's Docker tests
+when `docker info` answers; otherwise it prints `integration.sh: skipping
+modules/snagtc (no Docker daemon)`. Without `SNAG_TEST_IMAGE` the Docker
+tests skip and the script prints a line starting `integration.sh: Docker
+tests SKIPPED` on stderr. The tests use these images:
+
+- the snag image named by `SNAG_TEST_IMAGE`;
+- `postgres:17-alpine` for the Postgres test, which skips when the image
+  is not present locally (it is never pulled);
+- testcontainers' Ryuk image, which testcontainers starts (and pulls when
+  it is missing) unless `TESTCONTAINERS_RYUK_DISABLED=true`.
+
+Its helper images (a test upstream and a fake snag) are built `FROM
+scratch` from Go programs in `modules/snagtc/testdata`, compiled by the
+test, and removed when the tests end.
+
 ## Container
 
 The repository has a `Dockerfile` and a Compose example in
@@ -1172,6 +1487,19 @@ hosts, so its control API is locked to the local user by default.
   injected error events are encoded from validated configuration values.
   The buffer and the `sse_disconnect` timer are released when the request
   ends, however it ends.
+
+**Testcontainers module.** `modules/snagtc` runs snag with
+`--api 0.0.0.0:8475 --allow-remote-api` inside its container and
+publishes the API and proxy ports only on the address of its host mode
+(`127.0.0.1` unless gateway or remote mode is accepted with an option;
+all interfaces in remote mode when the Docker host is a name, not an IP).
+The token is generated per container (unless `WithToken` sets one),
+never printed and scrubbed from errors. All clients that do not connect over the container's own
+loopback share one failed-attempt bucket, the test's client included, so
+any sibling container or local user of the Docker host, and in remote
+mode anyone who can reach the published API port, can lock it out
+(429). See
+[Testcontainers (Go)](#testcontainers-go).
 
 **Test tooling.** `scripts/pg-test-server.sh` runs a Postgres superuser
 on `127.0.0.1`, which every local user can connect to, and a superuser can
@@ -1579,7 +1907,10 @@ loopback API instead.
   `kubectl port-forward`, a tunnel or relay). Local processes, and such
   forwarders, can still lock out each other. Web pages cannot, because browsers do not
   send an `Authorization` header cross-origin without a CORS preflight,
-  which the API never grants.
+  which the API never grants. The client of `modules/snagtc` reaches snag
+  through Docker's port forwarding, not over loopback, so any sibling
+  container or local user of the Docker host, and in remote mode anyone
+  who can reach the published API port, can lock it out.
 - Requests that Go's HTTP server rejects before snag's handler runs
   (malformed requests, headers over 64 KiB) get a plain 400 or 431 without
   snag's security headers.
@@ -1601,6 +1932,13 @@ loopback API instead.
   with such clients, and `[::1]` only for an API bound to `::1`. Go
   clients built with `client.WithHTTPClient` use their own dialer and do
   not get this mapping.
+
+**Testcontainers module.** `modules/snagtc` has no tagged release and is
+used from a checkout. It is tested only on Linux with Docker Engine;
+Docker Desktop, Podman and rootless Docker are untested. testcontainers'
+`WithDockerfile` cannot build snag's `Dockerfile` (it needs BuildKit), so
+build the image with `docker build`. Stopping and starting its container
+is not supported.
 
 **Terminal UI.** Tested in tmux and in a pseudo-terminal with
 `TERM=xterm-256color` only.
@@ -1635,7 +1973,9 @@ internal/webui/           embedded dashboard build (dist/)
 internal/tui/             terminal UI; talks only to pkg/client
 pkg/client/               public Go client for the control API
 web/                      dashboard source (Svelte, TypeScript, Vite)
-scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh, integration.sh, bench.sh
+scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh, integration.sh, bench.sh,
+                          modules.sh (build, vet, test and scan modules/snagtc)
+modules/snagtc/           Testcontainers module (separate Go module): snag in a container from Go tests
 test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, Redis,
                           TCP, snag run, security, determinism, soak, benchmark), Postgres driver
                           checks (psycopg, node-postgres, pgJDBC) and Redis client checks
