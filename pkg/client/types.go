@@ -326,6 +326,11 @@ type State struct {
 	Proxies []ProxyView `json:"proxies"`
 	// Rules lists every rule in evaluation order.
 	Rules []Rule `json:"rules"`
+
+	// Scenarios summarizes every defined scenario; ScenarioRules says how
+	// running scenarios hold their managed rules, by rule name.
+	Scenarios     []ScenarioSummary            `json:"scenarios,omitempty"`
+	ScenarioRules map[string]ScenarioRuleState `json:"scenario_rules,omitempty"`
 }
 
 // PanicState is the result of SetPanic and SetPanicFor.
@@ -380,6 +385,9 @@ type LogQuery struct {
 	Kind  string
 	// SinceSeq, when non-zero, returns only events with a larger Seq.
 	SinceSeq uint64
+
+	// Scenario filters like Filter.Scenario.
+	Scenario string
 }
 
 // versionView is the body of responses that report only a version.

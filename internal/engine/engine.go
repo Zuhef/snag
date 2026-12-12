@@ -32,6 +32,7 @@ import (
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/scenario"
 )
 
 // Options configures an Engine. The zero value is usable: events go to a
@@ -64,9 +65,18 @@ type Options struct {
 	Clock clock.Clock
 	// OnCommit, when set, is called after every commit of a new
 	// configuration (New, Apply, Reset and rule expiry) with a deep copy of
-	// it. It runs with the engine's mutation lock held: it must not block
-	// and must not call the engine.
+	// it, and after every scenario commit with the unchanged one. It runs
+	// with the engine's mutation lock held: it must not block and must not
+	// call a method that mutates the engine (that deadlocks); the readers
+	// (RuleSet, Config, Version, Scenarios and the like) are safe and see
+	// the commit.
 	OnCommit func(cfg *rules.Config)
+	// OnEffective, when set, is called after every commit (including
+	// scenario transitions, start, stop and the rollback when panic mode
+	// ends the running scenarios) with the names of the rules enabled in
+	// the rule set in force, base and running scenarios, in rule order. It
+	// runs like OnCommit, after it, under the same rules.
+	OnEffective func(enabled []string)
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
@@ -111,6 +121,29 @@ type Engine struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	// Scenario runs. runs is published like rs: written under mu, read
+	// without it, replaced and never modified.
+	onEffective        func(enabled []string)
+	runs               atomic.Pointer[runTable]
+	runSeq             uint64        // runs started; guarded by mu
+	scenarioGen        atomic.Uint64 // see ScenarioGen
+	scenarioPauseUntil time.Time     // like expiryPauseUntil, for scenario transitions; guarded by mu
+	// panicPending counts SetPanic and SetPanicTTL calls that want mu: a
+	// timer callback steps aside for them.
+	panicPending atomic.Int32
+	// compileFault, set by tests only, makes compileLocked fail with its
+	// error.
+	compileFault func(validate bool) error
+
+	// phaseStats holds the phase stats of the runs in runs, published
+	// like runs.
+	phaseStats atomic.Pointer[statsTable]
+
+	// rollbackFailed is set when a scenario rollback could not compile and
+	// panic mode was turned on over the rule set that still holds the
+	// overlay; turning panic off recompiles first. Guarded by mu.
+	rollbackFailed bool
 }
 
 // New applies defaults to a copy of cfg, validates it, replaces seed 0 with
@@ -134,6 +167,8 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		startErrs: map[string]string{},
 		clock:     opts.Clock,
 		onCommit:  opts.OnCommit,
+
+		onEffective: opts.OnEffective,
 	}
 	if e.logger == nil {
 		e.logger = slog.New(slog.DiscardHandler)
@@ -152,7 +187,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	for _, name := range dropped {
 		e.logger.Warn("rule expired before start; dropped", "rule", name)
 	}
-	rs, err := rules.Compile(c, 1)
+	rs, err := e.compileLocked(c, nil, 1, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -270,6 +305,7 @@ func (e *Engine) Close() error {
 		e.mu.Lock()
 		e.closed = true
 		e.stopTimerLocked()
+		e.shutdownRunsLocked()
 		e.mu.Unlock()
 		e.closeErr = e.mgr.Close()
 		if e.ownBus {
@@ -291,7 +327,7 @@ func (e *Engine) Config() *rules.Config { return e.cfg.Load().DeepCopy() }
 func (e *Engine) Bus() *events.Bus { return e.bus }
 
 // Version returns the version of the current rule set. It increases with
-// every successful Apply and Reset.
+// every successful Apply and Reset, and every scenario commit.
 func (e *Engine) Version() uint64 { return e.rs.Load().Version() }
 
 // Seed returns the global seed.
@@ -302,11 +338,17 @@ func (e *Engine) Panic() bool { return e.rs.Load().Panic() }
 
 // SetPanic turns panic mode on or off: while on, every rule is bypassed,
 // including the shaping of connections that are already open. It does not
-// change the version. It clears any panic deadline: SetPanic(true) is
+// change the version, except that turning it on ends every running
+// scenario (result panic) in a commit that does, and turning it off after
+// a failed scenario rollback recompiles the rules without any scenario
+// first (if that fails, panic mode stays on). Turning it off resumes no
+// scenario. It clears any panic deadline: SetPanic(true) is
 // indefinite, also when timed panic mode was on.
 func (e *Engine) SetPanic(on bool) {
+	e.panicPending.Add(1)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.panicPending.Add(-1) // before the unlock: a callback armed below must not skip
 	if e.closed {
 		return
 	}
@@ -340,17 +382,20 @@ func (e *Engine) Reset() (uint64, error) {
 		return 0, err
 	}
 	cur := e.rs.Load()
-	rs, err := rules.Compile(next, cur.Version()+1)
+	tab, ended := planRuns(e.runTab(), now, endAll(scenario.ResultReset))
+	rs, err := e.compileLocked(next, tab, cur.Version()+1, nil, true)
 	if err != nil {
 		return 0, err
 	}
 	rs = rs.WithPanic(cur.Panic())
 	e.cfg.Store(next)
 	e.rs.Store(rs)
+	e.runs.Store(&tab)
 	e.mono = mono
 	e.bus.ResetStats()
 	detail := fmt.Sprintf("reset v%d: %d rules disabled, statistics cleared", rs.Version(), len(next.Rules))
 	e.emitConfig(withExpired(detail, expired), expired)
+	e.runEventsLocked(ended, rs.Version(), false, true, now)
 	e.afterCommitLocked(now)
 	return rs.Version(), nil
 }
@@ -487,7 +532,8 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 		return ApplyResult{}, err
 	}
 	prev := e.rs.Load()
-	rs, err := rules.Compile(next, prev.Version()+1, prev)
+	tab, changed := e.planApplyLocked(next, now)
+	rs, err := e.compileLocked(next, tab, prev.Version()+1, prev, true)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -497,6 +543,7 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 		lc := next.Log
 		e.logCfg.Store(&lc)
 		e.mono = mono
+		e.runs.Store(&tab)
 	}
 	var started, stopped []string
 	if e.started {
@@ -515,6 +562,7 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 		detail = withExpired(applyDetail(rs.Version(), next, started, stopped), expired)
 	}
 	e.emitConfig(detail, expired)
+	e.runEventsLocked(changed, rs.Version(), !reflect.DeepEqual(cur.Scenarios, next.Scenarios), true, now)
 	e.afterCommitLocked(now)
 	return ApplyResult{Version: rs.Version(), Expired: expired, Config: next.DeepCopy()}, nil
 }

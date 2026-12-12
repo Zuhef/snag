@@ -49,6 +49,10 @@ type Facts struct {
 type Fired struct {
 	Rule    *Rule
 	Actions []Action
+
+	// Scenario and ScenarioPhase name the running scenario phase that
+	// set the rule's state in the deciding RuleSet ("" if none).
+	Scenario, ScenarioPhase string
 }
 
 // Evaluate returns the rules that fire for f, in rule order. It returns nil
@@ -135,7 +139,7 @@ func (rs *RuleSet) evaluateRule(cr *compiledRule, f *Facts, ec *evalCtx) (Fired,
 	if len(acts) == 0 {
 		return Fired{}, false
 	}
-	return Fired{Rule: cr.rule, Actions: acts}, true
+	return Fired{Rule: cr.rule, Actions: acts, Scenario: cr.owner.scenario, ScenarioPhase: cr.owner.phase}, true
 }
 
 func (cr *compiledRule) matches(f *Facts, ec *evalCtx) bool {

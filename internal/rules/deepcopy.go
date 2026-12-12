@@ -26,6 +26,7 @@ func (c *Config) DeepCopy() *Config {
 	}
 	out.Expect = c.Expect.DeepCopy()
 	out.RetryAfter = c.RetryAfter.DeepCopy()
+	out.Scenarios = deepCopyScenarios(c.Scenarios)
 	return &out
 }
 

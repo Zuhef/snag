@@ -10,6 +10,7 @@ snag validate  Check a config file without starting anything
 snag proxy     Manage proxies of a running snag (add, ls, rm, enable, disable)
 snag rule      Manage fault rules of a running snag (add, ls, get, set, rm, on, off)
 snag preset    List presets and add rules from them (ls, apply)
+snag scenario  Run and manage scenarios (timelines of rule phases) of a running snag (ls, get, add, replace, rm, start, stop, status)
 snag panic     Show or set panic mode (bypass every rule at once)
 snag reset     Disable every rule and reset statistics (proxies are kept)
 snag log       Print the decision log (recent events, or follow live)
@@ -33,6 +34,7 @@ snag version   Print the snag version
 - [snag preset](#snag-preset)
 - [snag panic](#snag-panic)
 - [snag reset](#snag-reset)
+- [snag scenario](#snag-scenario)
 - [snag log](#snag-log)
 - [snag export](#snag-export)
 - [snag import](#snag-import)
@@ -183,7 +185,7 @@ snag: api: with --allow-remote-api the token must be at least 32 characters
 ## snag run
 
 ```
-snag run [-c ci.yaml] [--report FILE] [--junit FILE] -- COMMAND [ARGS...]
+snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... -- COMMAND [ARGS...]
 ```
 
 Start the proxies of the config and the control API in-process, run COMMAND
@@ -204,6 +206,7 @@ not served.
 | `--junit FILE` | Write a JUnit XML report to FILE. |
 | `--seed N` | Global seed (overrides the config; `0` = random). |
 | `--fail-unfired` | Require every rule that was enabled at any time during the run to fire at least once (sets `expect.fail_unfired: true`, creating the block when the config has none). |
+| `--scenario NAME` | Start this scenario of the config before the command (repeatable or comma separated, at most 16). See [Scenarios elsewhere in the CLI](#scenarios-elsewhere-in-the-cli). |
 | `--inconclusive fail\|pass` | Policy for an INCONCLUSIVE verdict (overrides `expect.inconclusive`): `fail` exits 121, `pass` exits 0. Another value is a snag failure (125). |
 | `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
@@ -655,6 +658,186 @@ $ snag reset
 reset: every rule disabled, statistics cleared (version 7)
 ```
 
+## snag scenario
+
+```
+snag scenario ls [--json]                                # alias: list
+snag scenario get NAME [--json]
+snag scenario add -f FILE
+snag scenario replace NAME -f FILE
+snag scenario rm NAME...                                 # aliases: remove, delete
+snag scenario start NAME [--ttl D] [--detach] [--json]
+snag scenario stop NAME...
+snag scenario status [NAME] [--json]
+```
+
+A scenario is a timeline of phases that turn rules on and off, defined
+under [`scenarios:`](CONFIG.md#scenarios) in the config. Runs execute in
+the server: a client that goes away cannot leave a phase half applied,
+and the end of every run restores the rules as the config defines them.
+
+| Command | What it does |
+|---|---|
+| `ls` | One line per scenario in config order: `NAME PHASES LENGTH RULES STATE DESCRIPTION`. `--json` prints the scenario views of [API.md](API.md#scenarios). |
+| `get NAME` | The definition as YAML, as the config holds it, under `#` comment lines with the status of the current or last run and the rules it uses. A string with a control or format character (a tab, a zero-width joiner) is written double-quoted with that character escaped (`\t`, `\u200C`), so the output is safe on a terminal and reads back unchanged. The YAML can be edited and sent back with `replace`. `--json` prints the scenario view with that definition. |
+| `add -f FILE` | Add one scenario (`name`, `description`, `max_duration`, `phases`) from a YAML or JSON file; `-` reads stdin. |
+| `replace NAME -f FILE` | Replace the scenario NAME, keeping its place. The name in the file must be NAME or left out. |
+| `rm NAME...` | Remove scenarios. |
+| `start NAME` | Start a run and follow it (below). |
+| `stop NAME...` | Stop running scenarios and restore their rules; prints the end line of each. A name that fails (not running, unknown) is reported and the others are still stopped; the exit status is then 1. `rm` does the same. |
+| `status [NAME]` | `SCENARIO STATE PHASE ENDS-IN NEXT-IN RESULT`. ENDS-IN is the earlier of the natural end and the expiry; countdowns use the server's clock. |
+
+A running scenario cannot be replaced or removed (`409 scenario is
+running`): stop it first.
+
+```
+$ snag scenario ls
+NAME         PHASES  LENGTH                     RULES  STATE  DESCRIPTION
+db-brownout  4       3m30s, then until stopped  3      idle   Postgres slows down, then deadlocks while the web tier sheds load, then recovers
+$ snag scenario get db-brownout
+# idle
+# rules: pg-deadlock, pg-slow, web-503
+name: db-brownout
+description: Postgres slows down, then deadlocks while the web tier sheds load, then recovers
+max_duration: 30m0s
+phases:
+    - name: baseline
+      duration: 30s
+...
+$ snag scenario get db-brownout > s.yaml && $EDITOR s.yaml && snag scenario replace db-brownout -f s.yaml
+replaced scenario db-brownout (4 phases, 3 rules)
+$ snag scenario rm db-brownout
+removed scenario db-brownout
+$ snag scenario add -f s.yaml
+added scenario db-brownout (4 phases, 3 rules)
+$ snag scenario start db-brownout --ttl 15m --detach
+scenario db-brownout started (run 1; 4 phases: 3m30s, then until stopped; expires in 15m)
+$ snag scenario status
+SCENARIO     STATE    PHASE           ENDS-IN  NEXT-IN  RESULT
+db-brownout  running  baseline (1/4)  15m0s    30s      -
+$ snag scenario get db-brownout | head -1
+# running (run 1), phase baseline (1/4) since 2026-12-12T01:17:18.666Z, expires at 2026-12-12T01:32:18.666Z
+$ snag scenario stop db-brownout
+scenario db-brownout stopped after 8s; 3 rules restored
+```
+
+### snag scenario start
+
+By default `start` stays in the foreground and prints one line per phase
+until the run ends: the time since the start, the phase, its position,
+its duration and the rules it enables.
+
+```
+$ snag scenario start db-brownout --ttl 15m
+scenario db-brownout started (run 3; 4 phases: 3m30s, then until stopped; expires in 15m)
++00:00  baseline (1/4)  30s
++00:30  slow (2/4)  2m  enable pg-slow
++02:30  storm (3/4)  1m  enable pg-deadlock, web-503
++03:30  recovery (4/4)  until stopped
+^C
+scenario db-brownout stopped after 3m41s; 3 rules restored
+```
+
+| Flag | Meaning |
+|---|---|
+| `--ttl D` | End the run with result `expired` after D (`10ms`..`168h`), unless its `max_duration` ends it sooner. Not stored in the definition. |
+| `--detach` | Print the start line and exit 0 while the run goes on. Always give `--ttl` with `--detach`, or stop the run with `snag scenario stop`, so a forgotten run cannot outlive the test that needed it. |
+| `--json` | Print the scenario view instead of each line: one compact JSON object per line (at the start, at each phase, at the end), or one indented view with `--detach`. |
+
+SIGINT (Ctrl-C) or SIGTERM stops the run, waits up to 10 seconds for the
+rules to be restored, prints the end line and exits 128+N. A run that
+already ended is not stopped again, and a newer run that another client
+started is left alone. A signal that arrives while the start is still
+being sent stops the run once the start returns. A second signal ends
+the command 2 seconds later if it is still waiting; it prints how to
+stop a run that may have started. A hangup (SIGHUP, a
+closed terminal) ends the command without stopping the run: give `--ttl`
+when the terminal may go away.
+
+Exit status in the foreground: 0 when the run completed, expired, or was
+stopped by `snag scenario stop` or another client; 1 when it ended
+otherwise (`scenario db-brownout ended (panic) after 2s; 3 rules
+restored`, likewise for `reset`, `replaced` and `error`; `scenario
+db-brownout ended (removed)` when a config import dropped the
+definition), when a newer run of the scenario was started meanwhile, when
+snag shut down (`snag is shutting down; the run ends with it`), or when
+the connection to snag was lost otherwise (`lost the connection to snag;
+the scenario keeps running until it ends or expires`). The phase and end
+lines of a replaced run describe the definition it started with. Without
+an event stream (all 64 taken, say) the command reads the run once a
+second instead. A start that is
+refused exits 1 with the API's reason, such as `409 scenario is running`,
+`409 panic mode is on` or `scenario "db-brownout" manages rule "web-503",
+which running scenario "web-flap" manages`.
+
+### Scenarios elsewhere in the CLI
+
+`snag run --scenario NAME` (repeatable or comma separated, at most 16)
+starts scenarios of the config after the proxies and the API are up and
+before the command, so its first request already sees the first phase.
+A scenario that cannot start (unknown, already running, a rule conflict)
+or an empty `--scenario` value (an unset variable in `--scenario "$S"`)
+exits 125 before the command runs; a run that an earlier `--scenario`
+started is then ended with result `command_exited` as well, although no
+command ran. A scenario still running when the
+command exits ends with result `command_exited`, and a summary line goes
+to stderr; how a scenario ended never changes the exit status. The
+command itself can start and stop scenarios through `SNAG_API`.
+
+```
+$ snag run -c examples/scenario.yaml --scenario db-brownout -- go test ./...
+...
+snag: scenario db-brownout ended (command_exited) after 3s; 3 rules restored
+$ snag run -c examples/scenario.yaml --scenario nope -- true
+snag: --scenario nope: unknown scenario
+```
+
+With `--fail-unfired`, a rule counts as enabled when it was on in the
+rules in force, a phase included, at any time the command could send
+traffic: a rule that only a phase enables must fire once that phase has
+begun.
+
+`snag log --scenario NAME` prints only the events of that scenario: its
+start, phase changes and end (`config` events) and the decisions of the
+rules it holds, which carry `scenario=NAME/PHASE`. Against a snag server
+without scenarios it prints nothing (`--follow` says the server does not
+support them). In this sample the
+phases of db-brownout were shortened to 2s, 3s and 2s:
+
+```
+$ snag log --scenario db-brownout
+01:04:36.847 config      scenario db-brownout v5: run 2 started; 4 phases (7s, then until stopped); expires in 1m0s
+01:04:38.847 config      scenario db-brownout v6: phase slow (2/4) for 3s: enable pg-slow
+01:04:41.848 config      scenario db-brownout v7: phase storm (3/4) for 2s: enable pg-deadlock,web-503
+01:04:43.847 config      scenario db-brownout v8: phase recovery (4/4)
+01:04:45.869 config      scenario db-brownout v9: stopped after 9.022s; 3 rules restored
+$ snag log --scenario web-flap --kind fault
+01:05:29.837 fault      web conn=1 req=1 [web-503/abort] scenario=web-flap/down GET /health status=503 dur=0.0ms abort 503
+```
+
+`snag rule ls` shows a rule that a running scenario holds as `on*` or
+`off*` (its state in force) and adds a footnote; `snag rule get` prints
+the same note as a comment above the rule as written. `--json` of both
+prints the rules as written.
+
+```
+$ snag rule ls
+NAME         PROXY    STATE  TRIGGER     ACTIONS   FIRED  EXPIRES
+pg-slow      pg-main  on*    always      pg_delay  0      -
+pg-deadlock  pg-main  off*   percent=10  pg_error  0      -
+web-503      web      off*   always      abort     0      -
+* pg-slow: controlled by scenario db-brownout (phase slow) until it ends; overrides: actions
+* pg-deadlock: controlled by scenario db-brownout (phase slow) until it ends
+* web-503: controlled by scenario db-brownout (phase slow) until it ends
+$ snag rule get pg-slow
+# on now: controlled by scenario db-brownout (phase slow) until it ends; overrides: actions; the rule below is the one the config holds
+name: pg-slow
+...
+```
+
+`snag validate` counts scenarios in its ok line:
+`snag.yaml: ok (2 proxies, 3 rules, 1 scenario)`.
+
 ## snag log
 
 ```
@@ -672,6 +855,7 @@ keep printing new events until interrupted.
 | `--kind` | Only events of this kind: `fault`, `pass`, `conn_open`, `conn_close`, `error` or `config`. |
 | `--proxy` | Only events of this proxy. |
 | `--rule` | Only events of this rule. |
+| `--scenario` | Only events of this scenario: its phase changes and the decisions of its rules. |
 
 ```
 $ snag log --kind fault --limit 1

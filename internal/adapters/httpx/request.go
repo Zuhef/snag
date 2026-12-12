@@ -592,7 +592,8 @@ func (h *handler) emitTerminal(st *reqState) {
 		if !s.effective {
 			continue
 		}
-		ev.Applied = append(ev.Applied, events.Applied{Rule: s.rule, Action: string(s.kind)})
+		sc, ph := st.rs.Owner(s.rule)
+		ev.Applied = append(ev.Applied, events.Applied{Rule: s.rule, Action: string(s.kind), Scenario: sc, ScenarioPhase: ph})
 		n := s.note
 		if n == "" {
 			n = string(s.kind)
@@ -603,6 +604,7 @@ func (h *handler) emitTerminal(st *reqState) {
 		ev.Kind = events.KindFault
 		ev.Rule = ev.Applied[0].Rule
 		ev.Action = ev.Applied[0].Action
+		ev.Scenario, ev.ScenarioPhase = ev.Applied[0].Scenario, ev.Applied[0].ScenarioPhase
 	}
 	if st.raArmedMS > 0 {
 		st.retryInfo().ArmedMS = st.raArmedMS

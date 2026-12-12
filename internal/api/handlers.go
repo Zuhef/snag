@@ -17,6 +17,7 @@ import (
 	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/scenario"
 )
 
 // MaxLogLimit is the largest limit GET /v1/log honours.
@@ -93,6 +94,11 @@ type StateView struct {
 	PanicExpiresAt *rules.Timestamp `json:"panic_expires_at,omitempty"`
 	Proxies        []ProxyView      `json:"proxies"`
 	Rules          []rules.Rule     `json:"rules"`
+
+	// Scenarios summarizes every defined scenario; ScenarioRules says how
+	// running scenarios hold their managed rules, by rule name.
+	Scenarios     []scenario.Summary            `json:"scenarios,omitempty"`
+	ScenarioRules map[string]scenario.RuleState `json:"scenario_rules,omitempty"`
 }
 
 // VersionView is the body of responses to whole-config mutations.
@@ -160,6 +166,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		PanicExpiresAt: s.panicExpiresAt(),
 		Proxies:        s.proxyViews(cfg),
 		Rules:          ruleList,
+		Scenarios:      s.eng.Scenarios(),
+		ScenarioRules:  s.eng.ScenarioRules(),
 	})
 }
 
@@ -790,6 +798,9 @@ func decodeStrict(data []byte, v any) error {
 			if uerr != nil {
 				f = ""
 			}
+			if len(f) > 64 { // the name is echoed
+				f = f[:64] + "..."
+			}
 			return errStatus(http.StatusBadRequest, f, "unknown field")
 		default:
 			return errStatus(http.StatusBadRequest, "", "invalid JSON")
@@ -952,12 +963,15 @@ func topLevelKeys(data []byte, isYAML bool) (map[string]bool, bool) {
 }
 
 // validateKind decides what a /v1/validate document is: an object with a
-// top-level "actions" key is a rule, one with "protocol", "upstream" or
-// "listen" a proxy, anything else a whole config.
+// top-level "actions" key is a rule, one with "phases" a scenario, one
+// with "protocol", "upstream" or "listen" a proxy, anything else a whole
+// config.
 func validateKind(keys map[string]bool) string {
 	switch {
 	case keys["actions"]:
 		return ValidateKindRule
+	case keys["phases"]:
+		return ValidateKindScenario
 	case keys["protocol"], keys["upstream"], keys["listen"]:
 		return ValidateKindProxy
 	}
@@ -1024,6 +1038,14 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 				deadlineErr = []rules.FieldError{{Field: ae.field, Message: ae.msg}}
 			}
 		}
+	case ValidateKindScenario:
+		var sc rules.Scenario
+		if err := decode(&sc); err != nil {
+			fail(fieldErrors(err))
+			return
+		}
+		cfg = s.eng.Config()
+		prefix = placeScenario(cfg, sc)
 	case ValidateKindProxy:
 		var p rules.ProxySpec
 		if err := decode(&p); err != nil {
@@ -1147,9 +1169,11 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	for _, f := range []struct {
 		name string
 		dst  *string
-	}{{"proxy", &query.Proxy}, {"rule", &query.Rule}, {"kind", &query.Kind}} {
+		max  int
+	}{{"proxy", &query.Proxy, maxFilterLen}, {"rule", &query.Rule, maxFilterLen}, {"kind", &query.Kind, maxFilterLen},
+		{"scenario", &query.Scenario, events.MaxScenarioBytes}} {
 		v := q.Get(f.name)
-		if len(v) > maxFilterLen {
+		if len(v) > f.max {
 			writeError(w, http.StatusBadRequest, f.name, "too long")
 			return
 		}
@@ -1167,6 +1191,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err, "")
 		return
 	}
+	writeScenarioMetrics(&buf, s.eng.Scenarios())
 	writeProcessMetrics(&buf)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

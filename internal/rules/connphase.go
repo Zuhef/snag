@@ -18,6 +18,10 @@ type ConnRule struct {
 	// them: profiles expanded and defaults (directions, distributions)
 	// filled in. They are shared and must be treated as read-only.
 	Actions []Action
+
+	// Scenario and ScenarioPhase name the running scenario phase that
+	// set the rule's state ("" if none).
+	Scenario, ScenarioPhase string
 }
 
 // ConnRules returns, in rule order, every connection-phase rule that
@@ -35,7 +39,8 @@ func (rs *RuleSet) ConnRules(proxy string, protocol Protocol) []ConnRule {
 		if cr.phase != PhaseConn || (cr.proxy != "*" && cr.proxy != proxy) || !cr.protos.has(protocol) {
 			continue
 		}
-		out = append(out, ConnRule{Rule: cr.rule, Enabled: cr.enabled, Key: cr.dkey, Actions: cr.actions})
+		out = append(out, ConnRule{Rule: cr.rule, Enabled: cr.enabled, Key: cr.dkey, Actions: cr.actions,
+			Scenario: cr.owner.scenario, ScenarioPhase: cr.owner.phase})
 	}
 	return out
 }

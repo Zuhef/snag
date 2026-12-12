@@ -597,6 +597,7 @@ func (p *proxy) handle(c net.Conn, id uint64) {
 
 	if plan.delay > 0 {
 		p.emit(events.Event{Kind: events.KindFault, ConnID: id, Rule: plan.delayRules[0].Rule,
+			Scenario: plan.delayRules[0].Scenario, ScenarioPhase: plan.delayRules[0].ScenarioPhase,
 			Action: string(rules.KindAcceptDelay), Applied: plan.delayRules,
 			DurMS: durMS(plan.delay), Detail: fmt.Sprintf("accept delayed %s", plan.delay)})
 		t := time.NewTimer(plan.delay)
@@ -610,9 +611,11 @@ func (p *proxy) handle(c net.Conn, id uint64) {
 	}
 	if plan.refuse != "" {
 		c.Close()
+		sc, ph := rs.Owner(plan.refuse) // rs decided the refusal
 		p.emit(events.Event{Kind: events.KindFault, ConnID: id, Rule: plan.refuse,
+			Scenario: sc, ScenarioPhase: ph,
 			Action: string(rules.KindRefuse), Detail: "connection refused",
-			Applied: []events.Applied{{Rule: plan.refuse, Action: string(rules.KindRefuse)}}})
+			Applied: []events.Applied{{Rule: plan.refuse, Action: string(rules.KindRefuse), Scenario: sc, ScenarioPhase: ph}}})
 		return
 	}
 

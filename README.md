@@ -27,6 +27,7 @@ think they do.
 - [The three headline examples](#the-three-headline-examples)
 - [Pointing an application at snag](#pointing-an-application-at-snag)
 - [CI: snag run](#ci-snag-run)
+- [Scenarios](#scenarios)
 - [Go client in tests](#go-client-in-tests)
 - [Container](#container)
 - [Instruction file for automated clients](#instruction-file-for-automated-clients)
@@ -136,6 +137,11 @@ command's status. An `expect` block in the config (or `--fail-unfired`)
 turns a green run that did not exercise the faults into a failure: rules
 that must have fired, minimum request counts, error and fault rates and
 latency bounds per proxy, checked over the whole run.
+
+**Scenarios.** A named timeline of phases turns rules on and off and
+changes their parameters while it runs, for example a database that
+slows down, then deadlocks, then recovers. The server runs it and always
+restores the rules at its end. See [Scenarios](#scenarios).
 
 **Retry-After checks.** With a `retry_after` block, snag notes every 429
 or 503 (or other chosen status) whose `Retry-After` it sends or passes on,
@@ -748,6 +754,75 @@ jobs:
             snag-report.json
             snag-junit.xml
 ```
+
+## Scenarios
+
+A scenario chains rules over time: a named list of phases, each turning
+some rules on (the other rules the scenario uses are off) and optionally
+replacing fields of rules for that phase. The run executes in the
+server, so a client that goes away cannot leave a phase half applied,
+and every run ends by restoring the rules exactly as the config defines
+them. `examples/scenario.yaml` holds this one:
+
+```yaml
+rules:
+  - { name: pg-slow,     proxy: pg-main, enabled: false, actions: [ { pg_delay: { ms: 50 } } ] }
+  - { name: pg-deadlock, proxy: pg-main, enabled: false, trigger: { percent: 10 }, actions: [ { pg_error: { preset: deadlock_detected } } ] }
+  - { name: web-503,     proxy: web,     enabled: false, actions: [ { abort: { status: 503, retry_after_s: 2 } } ] }
+scenarios:
+  - name: db-brownout
+    max_duration: 30m
+    phases:
+      - { name: baseline, duration: 30s }
+      - { name: slow, duration: 2m, enable: [pg-slow], set: { pg-slow: { actions: [ { pg_delay: { ms: 2000 } } ] } } }
+      - { name: storm, duration: 1m, enable: [pg-deadlock, web-503], set: { web-503: { trigger: { percent: 20 } } } }
+      - { name: recovery }   # last phase without a duration: until stopped or max_duration
+```
+
+```
+$ snag scenario start db-brownout --ttl 15m
+scenario db-brownout started (run 3; 4 phases: 3m30s, then until stopped; expires in 15m)
++00:00  baseline (1/4)  30s
++00:30  slow (2/4)  2m  enable pg-slow
++02:30  storm (3/4)  1m  enable pg-deadlock, web-503
++03:30  recovery (4/4)  until stopped
+^C
+scenario db-brownout stopped after 3m41s; 3 rules restored
+```
+
+- CLI: `snag scenario ls|get|add|replace|rm|start|stop|status`; Ctrl-C of
+  a foreground `start` stops the run, `--detach` returns at once (give it
+  a `--ttl`). See [docs/CLI.md](docs/CLI.md#snag-scenario).
+- CI: `snag run -c ci.yaml --scenario db-brownout -- go test ./...` starts
+  the scenario before the command; a run still active when the command
+  exits ends there and its rules are restored.
+- Go tests: `client.MustScenario(t, c, "db-brownout")` starts a run and
+  stops it in `t.Cleanup`; without a `TTL` it gets 10 minutes, or the
+  time left to the test's deadline.
+- API: `/v1/scenarios`, `GET /v1/state` (`scenarios`, `scenario_rules`),
+  a `scenarios` frame on the event stream, `snag log --scenario NAME`
+  and the `snag_scenario_running` metric. See
+  [docs/API.md](docs/API.md#scenarios).
+
+Safety: a run is bounded by the scenario's `max_duration` and the start
+`ttl`; `snag panic on` ends every run and restores its rules; `rules:` is
+never written by a run, so `GET /v1/config` and `snag export` never show
+a phase's values in place of the rules as written (the `scenarios:`
+section, with any header values in `set`, is exported like rule actions);
+a rule a scenario uses cannot have a `ttl` or
+`expires_at`. Phase changes of all runs together are committed at most
+four times a second, each with one rule compile (as for any rule change),
+and every one bumps the version, so open connections pick up the new
+parameters. Phase boundaries are wall-clock times from the start of the
+run, so which request lands in which phase depends on timing: decisions
+are deterministic for a given seed within a phase only.
+
+Limits: up to 16 runs at once, and two running scenarios cannot use the
+same rule; a definition cannot change while it runs; phases change rules
+only, never proxies; runs are kept in memory and not resumed after a
+restart; there are no parallel branches inside a scenario (run several
+scenarios instead). The fields, checks and the rest of the semantics are
+in [docs/CONFIG.md](docs/CONFIG.md#scenarios).
 
 ## Go client in tests
 
@@ -1944,11 +2019,12 @@ is not supported.
 `TERM=xterm-256color` only.
 
 **Not implemented.** snag does not terminate client TLS (no local CA or
-HTTPS interception, no TLS from Redis clients), has no scenario
-timelines that chain rules over time (only the per-rule `window`
-trigger), no record and replay, no frame-level WebSocket faults, no
-per-message faults inside gRPC streams, no Redis Cluster or Sentinel
-support, no OpenTelemetry export and no kernel-level packet loss.
+HTTPS interception, no TLS from Redis clients), has no ramps that move a
+fault parameter step by step within a scenario phase, no scenario views in
+the terminal UI or the dashboard (use `snag scenario`), no record and
+replay, no frame-level WebSocket faults, no per-message faults inside gRPC
+streams, no Redis Cluster or Sentinel support, no OpenTelemetry export and
+no kernel-level packet loss.
 
 ## Project layout
 

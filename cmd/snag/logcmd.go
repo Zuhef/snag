@@ -21,6 +21,10 @@ type logOptions struct {
 	follow, asJSON    bool
 	proxy, rule, kind string
 	limit             int
+
+	// scenario filters on a scenario: its config events and the
+	// decisions of the rules it holds.
+	scenario string
 }
 
 // newLogCmd builds "snag log".
@@ -51,6 +55,7 @@ sense with --follow.`,
 	f.StringVar(&o.proxy, "proxy", "", "only events of this proxy")
 	f.StringVar(&o.rule, "rule", "", "only events of this rule")
 	f.StringVar(&o.kind, "kind", "", "only events of this kind: fault, pass, conn_open, conn_close, error or config")
+	f.StringVar(&o.scenario, "scenario", "", "only events of this scenario: its phase changes and the decisions of its rules")
 	f.IntVar(&o.limit, "limit", 50, "number of recent events to print first; 0 prints no backlog (with --follow only)")
 	addClientFlags(cmd, cf)
 	return cmd
@@ -66,6 +71,7 @@ sense with --follow.`,
 func runLog(ctx context.Context, cmd *cobra.Command, c *client.Client, o *logOptions) error {
 	out := cmd.OutOrStdout()
 	filter := client.Filter{Proxy: o.proxy, Rule: o.rule, Kind: o.kind}
+	filter.Scenario = o.scenario
 	var s *client.Stream
 	if o.follow {
 		var err error
@@ -76,7 +82,7 @@ func runLog(ctx context.Context, cmd *cobra.Command, c *client.Client, o *logOpt
 	}
 	var last uint64
 	if o.limit > 0 {
-		evs, err := c.Log(ctx, client.LogQuery{Limit: o.limit, Proxy: o.proxy, Rule: o.rule, Kind: o.kind})
+		evs, err := c.Log(ctx, client.LogQuery{Limit: o.limit, Proxy: o.proxy, Rule: o.rule, Kind: o.kind, Scenario: o.scenario})
 		if err != nil {
 			return err
 		}
@@ -151,6 +157,7 @@ func formatEvent(e *client.Event) string {
 	} else if e.Rule != "" || e.Action != "" {
 		b.WriteString(" [" + e.Rule + "/" + e.Action + "]")
 	}
+	b.WriteString(scenarioToken(e))
 	if e.Method != "" || e.Path != "" {
 		b.WriteString(" " + strings.TrimSpace(e.Method+" "+e.Path))
 	}

@@ -478,6 +478,7 @@ var (
 	durationType  = reflect.TypeFor[Duration]()
 	timestampType = reflect.TypeFor[Timestamp]()
 	actionType    = reflect.TypeFor[Action]()
+	overrideType  = reflect.TypeFor[RuleOverride]()
 	fieldCache    sync.Map // reflect.Type -> *structInfo
 )
 
@@ -610,6 +611,11 @@ func conform(path *fpath, v any, t reflect.Type, depth int, errs *decodeErrs) (o
 		}
 		res := make(map[string]any, len(o.keys))
 		for _, k := range o.keys {
+			// A null override would be dropped unseen, skipping its rule check.
+			if t.Elem() == overrideType && isNull(o.m[k]) {
+				errs.add(path.key(k), "must not be null")
+				continue
+			}
 			if cv, ok := conform(path.key(k), o.m[k], t.Elem(), depth+1, errs); ok {
 				res[k] = cv
 			} else if t.Elem().Kind() == reflect.Interface {

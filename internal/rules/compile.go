@@ -97,6 +97,9 @@ type compiledRule struct {
 	dkey uint64
 	// gen is the rule's generation, see RuleGen.
 	gen uint64
+
+	// owner is the scenario phase that set this rule's overlay, if any.
+	owner owner
 }
 
 // Compile validates cfg exactly as given and compiles a private copy; cfg
@@ -126,6 +129,12 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	return compileValidated(c, nil, version, p), nil
+}
+
+// compileValidated compiles c, which passed Validate and is not shared,
+// with ov applied to its rules (see CompileOverlay).
+func compileValidated(c *Config, ov Overlay, version uint64, p *RuleSet) *RuleSet {
 	rs := &RuleSet{
 		version:     version,
 		seed:        c.Seed,
@@ -149,15 +158,18 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 		}
 	}
 	now := time.Now()
-	stmts := map[string]*compiledRule{} // identical patterns share one program
+	stmts := prevStmts(p) // identical patterns share one program
 	globs := newGlobTab()
 	for i := range c.Rules {
 		r := &c.Rules[i]
+		ov.apply(r)
 		cr := compileRule(r, protoOf, stmts, globs)
-		if cr.stmt != nil && stmts[r.Match.Statement] == cr {
+		if first := stmts[r.Match.Statement]; cr.stmt != nil && (first == cr || first.stmtIdx < 0) {
 			cr.stmtIdx = rs.nStmt
 			rs.nStmt++
+			stmts[r.Match.Statement] = cr
 		}
+		cr.owner = ov.owner(r.Name)
 		cr.dkey = decisionKey(r)
 		key := stateKey(c.Seed, r)
 		if p != nil {
@@ -200,7 +212,7 @@ func Compile(cfg *Config, version uint64, prev ...*RuleSet) (*RuleSet, error) {
 	sort.Strings(rs.wildHdrs)
 	rs.nGlob, rs.nHdr = len(globs.pairs), len(globs.hdrs)
 	rs.compileRetryAfter(c, p)
-	return rs, nil
+	return rs
 }
 
 func appendUnique(s []string, v string) []string {

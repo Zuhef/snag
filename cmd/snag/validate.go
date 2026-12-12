@@ -63,7 +63,7 @@ and snag import.`,
 					fmt.Fprintf(cmd.ErrOrStderr(), "warning: rules[%d].expires_at: more than 168h ahead; snag up and snag import would refuse it\n", i)
 				}
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s: ok (%d proxies, %d rules)\n", displayPath(path), len(cfg.Proxies), len(cfg.Rules))
+			fmt.Fprintf(cmd.OutOrStdout(), "%s: ok (%d proxies, %d rules%s)\n", displayPath(path), len(cfg.Proxies), len(cfg.Rules), scenarioCount(len(cfg.Scenarios)))
 			return nil
 		},
 	}

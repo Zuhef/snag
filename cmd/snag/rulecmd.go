@@ -479,10 +479,13 @@ func newRuleLsCmd(cf *clientFlags) *cobra.Command {
 			}
 			t := newTable(cmd.OutOrStdout(), "NAME", "PROXY", "STATE", "TRIGGER", "ACTIONS", "FIRED", "EXPIRES")
 			for _, r := range rs {
-				t.row(r.Name, r.Proxy, onOff(r.Enabled), triggerSummary(r.Trigger), actionKinds(r.Actions),
+				t.row(r.Name, r.Proxy, ruleState(r, state.ScenarioRules), triggerSummary(r.Trigger), actionKinds(r.Actions),
 					strconv.FormatUint(st.Rules[r.Name].Fired, 10), expiresIn(r.ExpiresAt, state.Now))
 			}
-			return t.flush()
+			if err := t.flush(); err != nil {
+				return err
+			}
+			return writeRuleNotes(cmd.OutOrStdout(), rs, state.ScenarioRules)
 		}),
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
@@ -506,6 +509,9 @@ func newRuleGetCmd(cf *clientFlags) *cobra.Command {
 			}
 			b, err := yaml.Marshal(r)
 			if err != nil {
+				return err
+			}
+			if err := writeRuleGetNote(ctx, c, cmd.OutOrStdout(), r.Name); err != nil {
 				return err
 			}
 			_, err = cmd.OutOrStdout().Write(b)

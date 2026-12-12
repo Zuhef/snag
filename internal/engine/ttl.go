@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/scenario"
 )
 
 // ActionExpire is the action name of the Applied entries a config event
@@ -142,12 +144,15 @@ func untilDue(r rules.Rule, now time.Time, mono map[string]monoDeadline) (d time
 }
 
 // afterCommitLocked runs after every commit: it re-arms the expiry timer
-// and calls OnCommit with a copy of the committed config. The caller holds
-// e.mu.
+// and calls OnCommit with a copy of the committed config and OnEffective.
+// The caller holds e.mu.
 func (e *Engine) afterCommitLocked(now time.Time) {
 	e.rearmLocked(now, 0)
 	if e.onCommit != nil {
 		e.onCommit(e.cfg.Load().DeepCopy())
+	}
+	if e.onEffective != nil {
+		e.onEffective(e.EffectiveEnabled())
 	}
 }
 
@@ -167,10 +172,11 @@ func (e *Engine) expiryPauseLocked(now time.Time) time.Duration {
 	return d
 }
 
-// rearmLocked replaces the expiry timer with one for the earliest rule or
-// panic deadline. Rule deadlines are not armed sooner than floor, nor
-// within the pause after an expiry commit; panic deadlines are not
-// delayed. The caller holds e.mu.
+// rearmLocked replaces the expiry timer with one for the earliest rule,
+// panic or scenario deadline. Rule deadlines are not armed sooner than
+// floor, nor within the pause after an expiry commit; scenario deadlines
+// not within the pause after a scenario transition; panic deadlines are
+// not delayed. The caller holds e.mu.
 func (e *Engine) rearmLocked(now time.Time, floor time.Duration) {
 	e.stopTimerLocked()
 	if e.closed {
@@ -192,6 +198,11 @@ func (e *Engine) rearmLocked(now time.Time, floor time.Duration) {
 			next, have = d, true
 		}
 	}
+	if d, ok := e.runsUntilLocked(now); ok {
+		if d = max(d, e.scenarioPauseLocked(now)); !have || d < next {
+			next, have = d, true
+		}
+	}
 	if !have {
 		return
 	}
@@ -209,17 +220,20 @@ func (e *Engine) stopTimerLocked() {
 }
 
 // onTimer is the expiry timer's callback: it ends a timed panic whose
-// deadline passed and deletes the rules due now, through the same commit
-// path as Apply. A callback of a replaced timer does nothing.
+// deadline passed, deletes the rules due now through the same commit path
+// as Apply and moves the running scenarios on, in one commit. A callback
+// of a replaced timer does nothing, and so does one that finds a SetPanic
+// waiting: SetPanic re-arms when it is done.
 func (e *Engine) onTimer(gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || gen != e.timerGen {
+	if e.closed || gen != e.timerGen || e.panicPending.Load() > 0 {
 		return
 	}
 	now := e.clock.Now()
 	if pd := e.panicDeadline.Load(); pd != nil && !now.Before(*pd) {
 		e.panicDeadline.Store(nil)
+		// Fails closed: a failed recompile keeps panic on until panic is turned off again (SetPanic(false) or a later SetPanicTTL deadline).
 		e.setPanicLocked(false, "panic off (ttl reached)")
 	}
 	// Rules are not deleted within the pause after the last expiry
@@ -233,22 +247,59 @@ func (e *Engine) onTimer(gen uint64) {
 			}
 		}
 	}
+	// Scenarios move on only after the pause too; an expiry commit moves
+	// them on as well.
+	sdue := false
+	if d, ok := e.runsUntilLocked(now); ok && d <= 0 && e.scenarioPauseLocked(now) == 0 {
+		sdue = true
+		e.scenarioPauseUntil = now.Add(minScenarioCommit)
+	}
 	if !due {
-		e.rearmLocked(now, 0)
+		if sdue {
+			e.transitionLocked(now)
+		} else {
+			e.rearmLocked(now, 0)
+		}
 		return
 	}
 	if _, err := e.applyLocked(func(*rules.Config) error { return nil }, commitExpire, now); err != nil {
 		e.logger.Error("rule expiry failed; retrying", "err", err, "retry_in", expiryRetry)
+		// Retrying would hold the scenarios' faults: a timer recompile
+		// that fails ends every run.
+		if running(e.runTab()) {
+			tab, _ := planRuns(e.runTab(), now, nil)
+			e.failSafeLocked(tab, now, err)
+		}
 		e.rearmLocked(now, expiryRetry)
 	}
 }
 
 // setPanicLocked swaps in the rule set with panic mode set to on and emits
-// a config event with detail. The caller holds e.mu and manages the
-// deadline.
+// a config event with detail. Turning it on then ends every running
+// scenario with result panic: the data path is bypassed before that
+// commit's compile. Turning it off after a failed rollback first
+// recompiles the committed config without any scenario; if that fails,
+// panic mode stays on and an error event says so. The caller holds e.mu
+// and manages the deadline.
 func (e *Engine) setPanicLocked(on bool, detail string) {
-	e.rs.Store(e.rs.Load().WithPanic(on))
+	rs := e.rs.Load()
+	// Stays set after an Apply or Reset made under panic: one extra recompile here.
+	if !on && e.rollbackFailed {
+		next, err := e.compileLocked(e.cfg.Load(), nil, rs.Version()+1, rs, true)
+		if err != nil {
+			e.logger.Error("scenario rollback failed again; panic mode stays on", "err", err)
+			e.bus.Publish(events.Event{Kind: events.KindError, Detail: "scenario rollback failed again; panic mode stays on: " + err.Error()})
+			return
+		}
+		e.rollbackFailed = false
+		rs = next
+		defer e.afterCommitLocked(e.clock.Now()) // after the event, like every commit
+	}
+	e.rs.Store(rs.WithPanic(on))
 	e.emitConfig(detail, nil)
+	if on {
+		e.endRunsLocked(scenario.ResultPanic, e.clock.Now())
+	}
 }
 
 // SetPanicTTL turns panic mode on until ttl from now; then it turns off by
@@ -258,8 +309,10 @@ func (e *Engine) setPanicLocked(on bool, detail string) {
 // emergency stop.
 func (e *Engine) SetPanicTTL(ttl time.Duration) {
 	ttl = min(max(ttl, rules.MinPanicTTL), rules.MaxPanicTTL)
+	e.panicPending.Add(1)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.panicPending.Add(-1) // before the unlock, as in SetPanic
 	if e.closed {
 		return
 	}

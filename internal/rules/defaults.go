@@ -47,6 +47,7 @@ func (c *Config) ApplyDefaults() {
 		c.Rules[i].ApplyDefaults()
 	}
 	c.RetryAfter.ApplyDefaults()
+	canonicalScenarios(c)
 }
 
 // ApplyDefaults normalizes the listen address and sets pg.client_tls and

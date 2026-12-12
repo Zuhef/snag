@@ -2,6 +2,7 @@ package events
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,11 +89,13 @@ type Options struct {
 
 // Filter selects events for a Subscription. Empty fields match anything.
 // Rule matches Event.Rule or the rule of any Event.Applied entry (only
-// the first MaxApplied entries are kept, see Publish).
+// the first MaxApplied entries are kept, see Publish). Scenario matches
+// Event.Scenario or the scenario of any kept Event.Applied entry.
 type Filter struct {
-	Proxy string `json:"proxy,omitempty"`
-	Rule  string `json:"rule,omitempty"`
-	Kind  string `json:"kind,omitempty"`
+	Proxy    string `json:"proxy,omitempty"`
+	Rule     string `json:"rule,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Scenario string `json:"scenario,omitempty"`
 }
 
 func (f Filter) match(e *Event) bool {
@@ -103,6 +106,9 @@ func (f Filter) match(e *Event) bool {
 		return false
 	}
 	if f.Rule != "" && !hasRule(e, f.Rule) {
+		return false
+	}
+	if f.Scenario != "" && f.Scenario != e.Scenario && !slices.ContainsFunc(e.Applied, func(a Applied) bool { return a.Scenario == f.Scenario }) {
 		return false
 	}
 	return true
@@ -125,10 +131,11 @@ type Query struct {
 	// Limit is the maximum number of events returned. Zero or negative
 	// means DefaultRecentLimit; it is capped at the ring size.
 	Limit int
-	// Proxy, Rule and Kind filter like Filter.
-	Proxy string
-	Rule  string
-	Kind  string
+	// Proxy, Rule, Kind and Scenario filter like Filter.
+	Proxy    string
+	Rule     string
+	Kind     string
+	Scenario string
 	// SinceSeq, when non-zero, restricts the result to events with
 	// Seq > SinceSeq.
 	SinceSeq uint64
@@ -239,6 +246,7 @@ func (b *Bus) Publish(e Event) {
 	case e.DurMS > MaxDurMS: // includes +Inf
 		e.DurMS = MaxDurMS
 	}
+	capScenario(&e)
 	full := e.Applied // statistics count every entry
 	e.AppliedOmitted = 0
 	if len(e.Applied) > MaxApplied {
@@ -485,7 +493,7 @@ func (b *Bus) Recent(q Query) []Event {
 	if limit > b.ringCap {
 		limit = b.ringCap
 	}
-	f := Filter{Proxy: q.Proxy, Rule: q.Rule, Kind: q.Kind}
+	f := Filter{Proxy: q.Proxy, Rule: q.Rule, Kind: q.Kind, Scenario: q.Scenario}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()

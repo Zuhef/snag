@@ -1,0 +1,47 @@
+# Example scenario: a Postgres brownout.
+#
+#   snag up -c examples/scenario.yaml
+#   snag scenario start db-brownout --ttl 15m
+#
+# or in CI, started before the tests and ended when they exit:
+#
+#   snag run -c examples/scenario.yaml --scenario db-brownout -- go test ./...
+#
+# The rules a scenario uses are defined disabled and without ttl or
+# expires_at: each phase turns on the rules it enables and turns the others
+# off, set: replaces fields of a rule for that phase only, and the end of
+# the run restores the rules as written here.
+version: 1
+
+proxies:
+  - name: pg-main
+    protocol: pg
+    listen: 127.0.0.1:15432
+    upstream: 127.0.0.1:5432
+
+  - name: web
+    protocol: http
+    listen: 127.0.0.1:18080
+    upstream: 127.0.0.1:8080
+
+rules:
+  - { name: pg-slow,     proxy: pg-main, enabled: false, actions: [ { pg_delay: { ms: 50 } } ] }
+  - { name: pg-deadlock, proxy: pg-main, enabled: false, trigger: { percent: 10 }, actions: [ { pg_error: { preset: deadlock_detected } } ] }
+  - { name: web-503,     proxy: web,     enabled: false, actions: [ { abort: { status: 503, retry_after_s: 2 } } ] }
+
+scenarios:
+  - name: db-brownout
+    description: Postgres slows down, then deadlocks while the web tier sheds load, then recovers
+    max_duration: 30m
+    phases:
+      - name: baseline
+        duration: 30s                 # no enable: every rule the scenario uses is off
+      - name: slow
+        duration: 2m
+        enable: [pg-slow]
+        set: { pg-slow: { actions: [ { pg_delay: { ms: 2000 } } ] } }
+      - name: storm
+        duration: 1m
+        enable: [pg-deadlock, web-503]
+        set: { web-503: { trigger: { percent: 20 } } }
+      - name: recovery                # last phase, no duration: until stopped or max_duration

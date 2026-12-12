@@ -201,7 +201,7 @@ its container this way: its client connects to the mapped port and sends
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule]}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on |
+| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule]}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
 | GET | `/v1/proxies` | | `[ProxyView]` |
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
@@ -222,8 +222,9 @@ its container this way: its client connects to the mapped port and sends
 | POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
 | GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...], mysql: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none) |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
-| GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `since_seq` |
-| GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind` |
+| GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `scenario`, `since_seq` |
+| GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario` |
+| | `/v1/scenarios`... | | see [Scenarios](#scenarios) |
 | GET | `/metrics` | | Prometheus text format 0.0.4 |
 | GET | `/auth?t=<token>` | | 303 to `/#session_key=<key>` with the session cookie |
 | GET | `/`, `/assets/*` | | dashboard (not with `--no-ui` or under `snag run`); unknown non-API paths serve the dashboard's `index.html` |
@@ -236,7 +237,10 @@ its container this way: its client connects to the mapped port and sends
 ```
 
 Every successful change records one `config` event and increases the
-rule-set `version` (`/v1/panic` does not change the version). Changes are
+rule-set `version` (`/v1/panic` does not, unless it ends running
+scenarios or recompiles after a failed scenario rollback: see
+[Scenarios](#scenarios); a scenario run records one `config` event per run
+it changes). Changes are
 atomic: a change that fails validation or cannot bind a listener leaves
 everything as it was.
 
@@ -403,7 +407,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/reset
 
 Output, run after the examples above (`version` counts configuration
 changes, so the numbers depend on what came before; panic does not change
-it):
+it here, as no scenario runs):
 
 ```json
 {"name":"slow-4th","proxy":"web","enabled":false,"trigger":{"percent":25},"scope":"rule","actions":[{"delay":{"ms":1500}}]}
@@ -506,10 +510,10 @@ over the mutation cap, protocol violations) produce `error` events.
 
 ## WebSocket stream
 
-`GET /v1/events?proxy=&rule=&kind=` upgrades to a WebSocket. It needs the
+`GET /v1/events?proxy=&rule=&kind=&scenario=` upgrades to a WebSocket. It needs the
 same authentication as the rest of the API and a matching `Origin` if one
 is sent. The query parameters set the initial filter: each is optional,
-appears at most once and is at most 128 bytes, and an empty value matches
+appears at most once and is at most 128 bytes (`scenario` 64), and an empty value matches
 anything. Any other parameter, or an invalid value, is answered 400 before
 the upgrade. Without an upgrade the answer is 426. The server subscribes
 before completing the upgrade, so no matching event published after the
@@ -523,8 +527,9 @@ Server-to-client text frames:
 | `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot). |
 | `{"type":"state","version":N,"panic":B,"panic_expires_at":T}` | At connect, and when the rule-set version, panic mode or the end of timed panic mode changes. `panic_expires_at` only while timed panic mode is on. |
 | `{"type":"dropped","n":N}` | The client was too slow and N events were lost. |
+| `{"type":"scenarios","scenarios":[...]}` | See [Scenarios](#scenarios). |
 
-The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"..."}`
+The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"...","scenario":"..."}`
 at any time to replace the filter. The server subscribes with the new
 filter before it drops the old one, so around the switch events matching
 either filter can arrive, each exactly once and in `seq` order. Clients
@@ -594,3 +599,150 @@ snag_requests_total{proxy="web"} 5
 
 `/metrics` needs the token like every other endpoint. A Prometheus scrape
 job can send it with `authorization: { credentials_file: <token file> }`.
+
+## Scenarios
+
+A scenario is a timeline of phases that switch rules on and off (see
+[CONFIG.md](CONFIG.md#scenarios)). Its runs execute in the server: a client that
+goes away cannot leave a phase half applied.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/scenarios` | | `[ScenarioView]` in config order, without `effective_rules` and phase `stats` |
+| POST | `/v1/scenarios` | Scenario (JSON or YAML) | 201 ScenarioView (appended); 409 if the name exists; 422 |
+| GET | `/v1/scenarios/{name}` | | ScenarioView with phase `stats` and, while it runs, `effective_rules` |
+| PUT | `/v1/scenarios/{name}` | Scenario (JSON or YAML; `name` empty or equal) | ScenarioView, position kept; 422 when the body names another scenario (checked first), 404 unknown; 409 while it runs |
+| DELETE | `/v1/scenarios/{name}` | | 204; 404 unknown; 409 while it runs |
+| POST | `/v1/scenarios/{name}/start` | optional `{"ttl": "15m"}` | ScenarioView of the running run; 404; 409 when it runs already, panic mode is on, 16 runs are active or a running scenario manages one of its rules; 422 for a `ttl` that is not a duration in 10ms..168h (`"0s"` included); 400 for a malformed body, such as a `ttl` that is not a string |
+| POST | `/v1/scenarios/{name}/stop` | | ScenarioView with result `stopped`, once the rules are restored; 404; 409 when it is not running |
+
+A running scenario cannot be replaced or deleted through these endpoints;
+stop it first. `PUT /v1/config` can still change or drop its definition:
+the run then ends with result `replaced` or `removed` (a removed scenario
+disappears from every list). The start `ttl` is not stored: it only sets
+the run's `expires_at`. Start and stop do not check `Content-Type`, and
+stop ignores any body. Error bodies are those of the rest of the API; a
+refused start says why, for example `{"error":"scenario \"x\" manages rule
+\"m\", which running scenario \"s\" manages"}`.
+
+```jsonc
+{
+  "scenario": {"name": "db-brownout", "max_duration": "15m0s", "phases": [ ... ]},
+  "managed": ["pg-deadlock", "pg-slow", "web-503"],
+  "status": {
+    "state": "running",            // idle (never run), running, ended
+    "run": 3,                      // run number, counted per process over all scenarios
+    // "result": "stopped",         // only once ended: completed, stopped, expired, panic, reset, replaced,
+                                   // removed, shutdown, command_exited or error
+    "started_at": "2026-12-09T12:00:00.000Z",
+    "ends_at": "...",              // natural end of a bounded timeline
+    "expires_at": "...",           // the earlier of max_duration and the start ttl
+    "next_at": "...",              // next phase change or end, while running
+    "ended_at": "...",
+    "phase": {"name": "slow", "index": 1, "started_at": "...", "ends_at": "..."},
+    "late_ms": 0,                  // largest lateness of a phase change of this run
+    "phases": [{"name": "baseline", "index": 0, "started_at": "...", "ends_at": "...", "ended_at": "...",
+                "stats": {"requests": 120, "passes": 120, "faults": 0, "conn_faults": 0,
+                          "requests_with_errors": 0, "rules": {"pg-slow": 0}}}],
+    // "stats_truncated": true      // only when stats were dropped
+  },
+  "effective_rules": [ /* the managed rules as they are in force now */ ]
+}
+```
+
+Empty fields are left out, except `late_ms` and `managed` (`[]` for a
+scenario that uses no rule). The view describes the current or last run;
+`status.run` tells runs apart. Header values under the phases' `set` and in `effective_rules`
+(match `headers`, `abort` `headers`, `set_headers`) read `REDACTED`, as a
+phase may set credentials: a view is not a document to send back.
+`GET /v1/config` and exports return the definitions as written. A
+`description` holds no control or format characters (validation refuses
+them), so views are plain text. Times are RFC 3339 UTC with milliseconds;
+compute countdowns from `/v1/state` `now`.
+
+`status.phases` lists the phases the run has entered, each with its
+planned `ends_at` and, once over, `ended_at` and `stats` (the requests,
+passes, faults, connection faults and requests with errors of the
+proxies its rules name, and the fires of each rule, during that phase).
+Phase stats of all scenarios together are capped at 8 MiB; past it the
+oldest ended run loses them and says `"stats_truncated": true`. A view
+is kept for the running or last run of each defined scenario.
+
+```
+$ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/yaml' \
+    --data-binary @brownout.yaml $API/v1/scenarios               # 201, Location: /v1/scenarios/db-brownout
+$ curl -s -H "Authorization: Bearer $TOKEN" -d '{"ttl":"15m"}' $API/v1/scenarios/db-brownout/start
+$ curl -s -H "Authorization: Bearer $TOKEN" -X POST $API/v1/scenarios/db-brownout/stop
+$ curl -s -H "Authorization: Bearer $TOKEN" -X DELETE $API/v1/scenarios/db-brownout   # 204
+```
+
+**`/v1/state`** adds `scenarios`, one summary per defined scenario
+(`{name, state, run, result, phase, phase_index, phases, ends_at,
+expires_at, next_at}`, empty fields left out, so a missing `phase_index`
+means the first phase), and `scenario_rules`, the
+managed rules of running scenarios by rule name:
+`{"pg-slow": {"scenario": "db-brownout", "scenario_phase": "slow",
+"enabled": true, "overrides": ["actions"]}}`. Both are absent when empty.
+
+**Versions and events.** Every start, phase change and end is a commit:
+it increases the version and records one `config` event per run it
+changed, with `scenario`, `scenario_phase` (the phase the run is in, or
+ended in) and `transition` (`start`, `phase` or `end`). The `detail` names
+rules and numbers only, never values, for example `scenario db-brownout
+v12: phase slow (2/4) for 2m0s: enable pg-slow` or `scenario db-brownout
+v15: stopped after 3m41s; 3 rules restored`. An end requested by a call
+(stop, panic, reset, a config change) wins over a natural end that is
+already due, and the run ends at the time of that commit. Fault events
+of a rule a scenario holds carry `scenario` and `scenario_phase` on the
+event and on its `applied` entries (the phase that decided the
+request). The `scenario` filter of `/v1/log` and the stream matches the
+event's `scenario` or that of any `applied` entry; it is at most 64 bytes.
+
+| Event field | On | Value |
+|---|---|---|
+| `scenario` | `config` events of a run; decision events of a rule a scenario holds; their `applied` entries | the scenario's name (at most 64 bytes) |
+| `scenario_phase` | the same | the phase's name (at most 64 bytes) |
+| `transition` | `config` events of a run | `start`, `phase` or `end` |
+
+**Panic.** Turning panic mode on ends every running scenario with result
+`panic`, in one commit that increases the version once (and not at all
+when nothing ran). Turning it off resumes nothing, and a start is
+refused (409) while panic mode is on. If restoring the rules
+fails, panic mode is turned on instead and an `error` event says so; a
+later `{"on": false}` first recompiles the rules without any scenario,
+which increases the version. When that fails again, panic mode stays on
+and the answer is still 200, with `"panic": true`. These two are the
+only cases where `/v1/panic` changes the version.
+
+**Shutdown.** When the server stops, runs end with result `shutdown`
+without an event or a new version. `snag` closes the API first, so
+streams see the server close rather than that change.
+
+**Stream.** Right after the first `state` frame, the stream sends
+`{"type":"scenarios","scenarios":[...]}` with the `/v1/state` summaries,
+and again whenever a run starts, changes phase or ends or a definition
+changes (checked with the state frame, at most four times a second). The
+filter frame and the upgrade query take `scenario` next to `proxy`,
+`rule` and `kind`. Clients ignore frame types they do not know.
+
+**Validation.** `POST /v1/validate` reports kind `scenario` for an object
+with a top-level `phases` key and no `actions`. It is checked inside a
+copy of the current config (replacing the scenario of the same name, else
+appended), with paths relative to the scenario.
+
+**Metric.** `snag_scenario_running{scenario="..."}` is 1 while the
+scenario runs and 0 otherwise, one series per defined scenario:
+
+```
+# HELP snag_scenario_running Whether the scenario is running (1) or not (0).
+# TYPE snag_scenario_running gauge
+snag_scenario_running{scenario="db-brownout"} 1
+snag_scenario_running{scenario="web-flap"} 0
+```
+
+From Go, `client.StartScenario`, `WaitScenario` (waits for the end of the
+run active when called, following the stream with a one-second poll as
+well; it returns `ErrScenarioRunLost` rather than a newer run's view) and
+`MustScenario` (stops the run in `t.Cleanup`; without a `TTL` the run gets
+10 minutes, or the time to the test's deadline, so a killed test binary
+cannot leave it running).

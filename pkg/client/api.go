@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -511,9 +512,16 @@ func (c *Client) Log(ctx context.Context, q LogQuery) ([]Event, error) {
 	if q.SinceSeq > 0 {
 		v.Set("since_seq", strconv.FormatUint(q.SinceSeq, 10))
 	}
+	if q.Scenario != "" {
+		v.Set("scenario", q.Scenario)
+	}
 	var out logView
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/log", v, nil, &out); err != nil {
 		return nil, err
+	}
+	// A server without scenarios ignores the scenario query.
+	if q.Scenario != "" {
+		out.Events = slices.DeleteFunc(out.Events, func(e Event) bool { return !matchFilter(Filter{Scenario: q.Scenario}, &e) })
 	}
 	if out.Events == nil {
 		out.Events = []Event{}

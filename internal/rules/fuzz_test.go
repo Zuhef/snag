@@ -62,11 +62,18 @@ func FuzzLoad(f *testing.F) {
 		"log: {mysql_statements: true}\nproxies: [{name: m, protocol: mysql, listen: ':1', upstream: 'a:1', mysql: {client_tls: passthrough}}]\nrules: [{name: r, proxy: m, actions: [{latency: {ms: 1}}]}]",
 		`{"rules": [{"name": "r", "proxy": "*", "actions": [{"mysql_error": {"errno": 2013, "rollback": null, "close": true}}, {"mysql_delay": {"ms": 2}}, {"mysql_error": null}]}]}`,
 		"expect: {rules: [{name: m, action: mysql_error, min_fired: 1}]}",
+		evalProxies + scnRules + "scenarios:\n" + scnGood,
+		evalProxies + scnRules + "scenarios: [{name: s, max_duration: 1h, phases: [{name: a, duration: 1s, enable: [], set: {}}, {name: b, enable: [slow, any], set: {any: {match: {}, trigger: {}, scope: '', actions: []}}}]}]\n",
+		evalProxies + scnRules + "scenarios: [{name: s, phases: [{name: a, set: {shed: {match: {path: '" + scnLongGlob + "'}}}}]}]\n",
+		evalProxies + scnRules + "  - {name: b, proxy: web, match: {host: '" + scnLongGlob + "'}, actions: [drop]}\nscenarios: [{name: s, phases: [{name: a, set: {b: {match: {host: x}}}}]}]\n",
+		evalProxies + scnRules + "  - {name: b, proxy: db, match: {statement: '[a'}, actions: [{pg_delay: {ms: 1}}]}\nscenarios: [{name: s, phases: [{name: a, set: {b: {scope: connection}, slow: {match: {statement: '(?P<'}}}}]}]\n",
+		`{"scenarios": [{"name": "s", "description": "\u202e", "phases": [{"name": "a", "duration": "25h", "set": {"x": {"ramp": 1}}}]}]}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		diffScenarioChecks(t, data)
 		c, err := Load(data)
 		if err != nil {
 			if _, ok := err.(ValidationErrors); !ok {
@@ -149,7 +156,7 @@ func FuzzTopLevelKey(f *testing.F) {
 		f.Add([]byte(s), false)
 	}
 	f.Fuzz(func(t *testing.T, data []byte, isYAML bool) {
-		for _, key := range []string{"ttl", "expires_at"} {
+		for _, key := range []string{"ttl", "expires_at", "scenarios"} {
 			present, null, err := TopLevelKey(data, isYAML, key)
 			if err != nil && (present || null) {
 				t.Fatalf("error with present=%v null=%v: %v", present, null, err)
