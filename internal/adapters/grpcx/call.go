@@ -503,7 +503,8 @@ func (h *handler) emitTerminal(c *call) {
 	}
 	var notes []string
 	for _, s := range c.steps {
-		ev.Applied = append(ev.Applied, events.Applied{Rule: s.rule, Action: string(s.kind)})
+		sc, ph := c.rs.Owner(s.rule)
+		ev.Applied = append(ev.Applied, events.Applied{Rule: s.rule, Action: string(s.kind), Scenario: sc, ScenarioPhase: ph})
 		n := s.note
 		if n == "" {
 			n = string(s.kind)
@@ -520,6 +521,7 @@ func (h *handler) emitTerminal(c *call) {
 		ev.Kind = events.KindFault
 		ev.Rule = ev.Applied[0].Rule
 		ev.Action = ev.Applied[0].Action
+		ev.Scenario, ev.ScenarioPhase = ev.Applied[0].Scenario, ev.Applied[0].ScenarioPhase
 	}
 	ev.Detail = events.TruncateDetail(strings.Join(notes, "; "))
 	h.env.Emit(ev)

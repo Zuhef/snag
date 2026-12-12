@@ -133,7 +133,7 @@ func (s *shaper) compute(rs *rules.RuleSet, plan *acceptPlan) *shapeSnap {
 			d = decision{key: cr.Key, applied: fired}
 			s.decided[name] = d
 			if fired && plan != nil {
-				plan.collect(name, fd.Actions)
+				plan.collect(fd)
 			}
 		}
 		if !d.applied || !cr.Enabled || panicked {
@@ -155,17 +155,17 @@ func (s *shaper) compute(rs *rules.RuleSet, plan *acceptPlan) *shapeSnap {
 	return next
 }
 
-func (p *acceptPlan) collect(rule string, acts []rules.Action) {
-	for _, a := range acts {
+func (p *acceptPlan) collect(fd rules.Fired) {
+	for _, a := range fd.Actions {
 		switch {
 		case a.AcceptDelay != nil:
 			if a.AcceptDelay.MS > 0 {
 				p.delay += time.Duration(a.AcceptDelay.MS) * time.Millisecond
-				p.delayRules = append(p.delayRules, events.Applied{Rule: rule, Action: string(rules.KindAcceptDelay)})
+				p.delayRules = append(p.delayRules, events.AppliedFrom(fd, rules.KindAcceptDelay))
 			}
 		case a.Refuse != nil:
 			if p.refuse == "" {
-				p.refuse = rule
+				p.refuse = fd.Rule.Name
 			}
 		}
 	}
@@ -314,7 +314,9 @@ func (s *shaper) onFault(ev l4.FaultEvent) {
 	var applied []events.Applied
 	if snap := s.cur.Load(); snap != nil {
 		for _, r := range snap.attr[attrKey{ev.Kind, dir}] {
-			applied = append(applied, events.Applied{Rule: r, Action: action})
+			// The owner at fault time: the parameters come from snap.rs.
+			sc, ph := snap.rs.Owner(r)
+			applied = append(applied, events.Applied{Rule: r, Action: action, Scenario: sc, ScenarioPhase: ph})
 		}
 	}
 	e := events.Event{
@@ -327,6 +329,7 @@ func (s *shaper) onFault(ev l4.FaultEvent) {
 	}
 	if len(applied) > 0 {
 		e.Rule = applied[0].Rule
+		e.Scenario, e.ScenarioPhase = applied[0].Scenario, applied[0].ScenarioPhase
 	}
 	s.emit(e)
 }

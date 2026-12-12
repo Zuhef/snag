@@ -68,29 +68,33 @@ type (
 )
 
 // FilterMessage is the only client-to-server message of /v1/events:
-// {"type":"filter","proxy":"","rule":"","kind":""}. Empty fields match
-// anything; the new filter replaces the previous one. The initial filter
-// is better given as query parameters of the upgrade request (see
-// ParseFilterQuery), so that it is in effect from the first event.
+// {"type":"filter","proxy":"","rule":"","kind":"","scenario":""}. Empty
+// fields match anything; the new filter replaces the previous one. The
+// initial filter is better given as query parameters of the upgrade
+// request (see ParseFilterQuery), so that it is in effect from the first
+// event.
 type FilterMessage struct {
-	Type  string `json:"type"`
-	Proxy string `json:"proxy,omitempty"`
-	Rule  string `json:"rule,omitempty"`
-	Kind  string `json:"kind,omitempty"`
+	Type     string `json:"type"`
+	Proxy    string `json:"proxy,omitempty"`
+	Rule     string `json:"rule,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Scenario string `json:"scenario,omitempty"`
 }
 
 // Query parameters of GET /v1/events that set the initial filter.
 const (
-	FilterParamProxy = "proxy"
-	FilterParamRule  = "rule"
-	FilterParamKind  = "kind"
+	FilterParamProxy    = "proxy"
+	FilterParamRule     = "rule"
+	FilterParamKind     = "kind"
+	FilterParamScenario = "scenario"
 )
 
 // ParseFilterQuery parses the initial event filter from the raw query
-// string of a /v1/events upgrade request: proxy, rule and kind, each at
-// most once and at most 128 bytes; empty or absent values match
-// anything. Any other parameter, a repeated one or a malformed query is
-// an error. field names the offending parameter when there is one.
+// string of a /v1/events upgrade request: proxy, rule, kind and scenario,
+// each at most once and at most 128 bytes (scenario at most
+// events.MaxScenarioBytes); empty or absent values match anything. Any
+// other parameter, a repeated one or a malformed query is an error. field
+// names the offending parameter when there is one.
 func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error) {
 	q, err := url.ParseQuery(rawQuery)
 	if err != nil {
@@ -105,8 +109,10 @@ func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error
 			dst = &f.Rule
 		case FilterParamKind:
 			dst = &f.Kind
+		case FilterParamScenario:
+			dst = &f.Scenario
 		default:
-			return events.Filter{}, "", errors.New("unknown query parameter (known: proxy, rule, kind)")
+			return events.Filter{}, "", errors.New("unknown query parameter (known: proxy, rule, kind, scenario)")
 		}
 		if len(vs) != 1 {
 			return events.Filter{}, k, errors.New("must be given at most once")
@@ -119,12 +125,16 @@ func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error
 	return f, "", nil
 }
 
-// checkFilter enforces the length limit on filter values.
+// checkFilter enforces the length limits on filter values.
 func checkFilter(f events.Filter) (field string, err error) {
-	for _, v := range []struct{ name, val string }{
-		{FilterParamProxy, f.Proxy}, {FilterParamRule, f.Rule}, {FilterParamKind, f.Kind},
+	for _, v := range []struct {
+		name, val string
+		max       int
+	}{
+		{FilterParamProxy, f.Proxy, maxFilterLen}, {FilterParamRule, f.Rule, maxFilterLen}, {FilterParamKind, f.Kind, maxFilterLen},
+		{FilterParamScenario, f.Scenario, events.MaxScenarioBytes},
 	} {
-		if len(v.val) > maxFilterLen {
+		if len(v.val) > v.max {
 			return v.name, errors.New("filter value too long")
 		}
 	}
@@ -261,7 +271,8 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 	}
 
 	cur := s.stateFrame()
-	if !write(cur) ||
+	scenGen := s.eng.ScenarioGen()
+	if !write(cur) || !write(s.scenariosFrame()) ||
 		!write(StatsFrame{Type: "stats", Stats: bus.Stats()}) {
 		return
 	}
@@ -341,6 +352,12 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 					return
 				}
 			}
+			if g := s.eng.ScenarioGen(); g != scenGen {
+				scenGen = g
+				if !write(s.scenariosFrame()) {
+					return
+				}
+			}
 		case <-pingT.C:
 			pctx, pcancel := context.WithTimeout(sessCtx, wsPingTimeout)
 			err := c.Ping(pctx)
@@ -386,7 +403,7 @@ func parseFilterMessage(typ websocket.MessageType, data []byte) (events.Filter, 
 	if m.Type != "filter" {
 		return events.Filter{}, errors.New("unknown message type")
 	}
-	f := events.Filter{Proxy: m.Proxy, Rule: m.Rule, Kind: m.Kind}
+	f := events.Filter{Proxy: m.Proxy, Rule: m.Rule, Kind: m.Kind, Scenario: m.Scenario}
 	if _, err := checkFilter(f); err != nil {
 		return events.Filter{}, err
 	}

@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/zuhef/snag/internal/events"
 )
 
 // Frame types of the event stream.
@@ -32,7 +35,8 @@ const (
 // MaxFrameBytes bounds one frame received on an event stream.
 const MaxFrameBytes = 32 << 20
 
-// MaxFilterValueBytes is the longest Filter field the server accepts.
+// MaxFilterValueBytes is the longest Filter field the server accepts,
+// except Scenario, which is at most 64 bytes (events.MaxScenarioBytes).
 const MaxFilterValueBytes = 128
 
 // streamBuffer is how many frames a Stream buffers for its consumer.
@@ -49,7 +53,8 @@ var ErrServerClosed = errors.New("snag client: event stream closed by the server
 // Frame is one message of the event stream. Type says which other fields
 // are set.
 type Frame struct {
-	// Type is FrameState, FrameStats, FrameEvent or FrameDropped.
+	// Type is FrameState, FrameStats, FrameEvent, FrameDropped or
+	// FrameScenarios.
 	Type string `json:"type"`
 	// Event is set for FrameEvent.
 	Event *Event `json:"event,omitempty"`
@@ -64,6 +69,9 @@ type Frame struct {
 	PanicExpiresAt *time.Time `json:"panic_expires_at,omitempty"`
 	// N is the number of dropped events (FrameDropped).
 	N uint64 `json:"n,omitempty"`
+
+	// Scenarios summarizes every defined scenario (FrameScenarios).
+	Scenarios []ScenarioSummary `json:"scenarios,omitempty"`
 }
 
 // filterMessage is the client-to-server message of the event stream.
@@ -72,6 +80,8 @@ type filterMessage struct {
 	Proxy string `json:"proxy,omitempty"`
 	Rule  string `json:"rule,omitempty"`
 	Kind  string `json:"kind,omitempty"`
+
+	Scenario string `json:"scenario,omitempty"`
 }
 
 // Stream is a live connection to the server's event stream
@@ -110,7 +120,7 @@ type Stream struct {
 // delivered.
 //
 // The filter travels as query parameters of the upgrade request
-// (/v1/events?proxy=&rule=&kind=), so the server applies it from the
+// (/v1/events?proxy=&rule=&kind=&scenario=), so the server applies it from the
 // start: every matching event published after Events returns is
 // delivered (unless the stream falls behind, which a FrameDropped frame
 // reports).
@@ -153,7 +163,7 @@ func (c *Client) Events(ctx context.Context, filter Filter) (*Stream, error) {
 			if resp.Body != nil {
 				defer resp.Body.Close()
 			}
-			return nil, newAPIError(resp)
+			return nil, scenarioSupport(newAPIError(resp))
 		}
 		return nil, fmt.Errorf("snag client: event stream: %w", redactURLError(err))
 	}
@@ -263,6 +273,9 @@ func filterQuery(f Filter) string {
 	if f.Kind != "" {
 		q.Set("kind", f.Kind)
 	}
+	if f.Scenario != "" {
+		q.Set("scenario", f.Scenario)
+	}
 	return q.Encode()
 }
 
@@ -272,12 +285,15 @@ func checkFilter(f Filter) error {
 	if len(f.Proxy) > MaxFilterValueBytes || len(f.Rule) > MaxFilterValueBytes || len(f.Kind) > MaxFilterValueBytes {
 		return fmt.Errorf("snag client: filter values must be at most %d bytes", MaxFilterValueBytes)
 	}
+	if len(f.Scenario) > events.MaxScenarioBytes {
+		return fmt.Errorf("snag client: the scenario filter must be at most %d bytes", events.MaxScenarioBytes)
+	}
 	return nil
 }
 
 // sendFilter writes a filter message.
 func (s *Stream) sendFilter(ctx context.Context, f Filter) error {
-	data, err := json.Marshal(filterMessage{Type: "filter", Proxy: f.Proxy, Rule: f.Rule, Kind: f.Kind})
+	data, err := json.Marshal(filterMessage{Type: "filter", Proxy: f.Proxy, Rule: f.Rule, Kind: f.Kind, Scenario: f.Scenario})
 	if err != nil {
 		return fmt.Errorf("snag client: encoding filter: %w", err)
 	}
@@ -358,6 +374,7 @@ func (s *Stream) readLoop() {
 				continue
 			}
 		case FrameState, FrameDropped:
+		case FrameScenarios:
 		default:
 			// Frame types added by newer servers are ignored.
 			continue
@@ -398,6 +415,9 @@ func matchFilter(f Filter, e *Event) bool {
 		return false
 	}
 	if f.Kind != "" && f.Kind != e.Kind {
+		return false
+	}
+	if f.Scenario != "" && f.Scenario != e.Scenario && !slices.ContainsFunc(e.Applied, func(a events.Applied) bool { return a.Scenario == f.Scenario }) {
 		return false
 	}
 	if f.Rule == "" || e.Rule == f.Rule {

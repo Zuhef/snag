@@ -211,7 +211,7 @@ func (h *pgHandler) decide(pc *pgConn, fired []rules.Fired, phase rules.Phase) (
 			default:
 				continue
 			}
-			applied = append(applied, events.Applied{Rule: fd.Rule.Name, Action: string(a.Kind())})
+			applied = append(applied, events.AppliedFrom(fd, a.Kind()))
 		}
 	}
 	if len(applied) == 0 {
@@ -238,14 +238,16 @@ func (h *pgHandler) Startup(connID uint64, user, database string) *pg.Fault {
 		pc.markEnded()
 	}
 	h.env.Emit(events.Event{
-		Kind:     events.KindFault,
-		ConnID:   connID,
-		Rule:     applied[0].Rule,
-		Action:   applied[0].Action,
-		Applied:  applied,
-		SQLState: sqlstate,
-		DurMS:    durMS(f.Delay),
-		Detail:   fmt.Sprintf("startup user=%q database=%q", user, database),
+		Kind:          events.KindFault,
+		ConnID:        connID,
+		Rule:          applied[0].Rule,
+		Action:        applied[0].Action,
+		Scenario:      applied[0].Scenario,
+		ScenarioPhase: applied[0].ScenarioPhase,
+		Applied:       applied,
+		SQLState:      sqlstate,
+		DurMS:         durMS(f.Delay),
+		Detail:        fmt.Sprintf("startup user=%q database=%q", user, database),
 	})
 	return f
 }
@@ -273,6 +275,7 @@ func (h *pgHandler) Statement(connID uint64, sql string, _ bool) *pg.Fault {
 			ev.Kind = events.KindFault
 			ev.Applied = applied
 			ev.Rule, ev.Action = applied[0].Rule, applied[0].Action
+			ev.Scenario, ev.ScenarioPhase = applied[0].Scenario, applied[0].ScenarioPhase
 			ev.DurMS = durMS(f.Delay)
 		}
 	}

@@ -113,6 +113,23 @@ the user asked for it; if `Run` asks for one, stop and tell the user. Do
 not use `snagtc.WithToken` (`docker inspect` shows the token), and never
 print the token or the file `TokenEnv` writes.
 
+### Scenarios
+
+A scenario (`scenarios:` in the config file) turns rules on and off in
+timed phases. The rules it uses go in the same file, `enabled: false`
+and without `ttl` (a scenario refuses a rule with an expiry, so never
+add them with `snag rule add`); check the file with `snag validate -c FILE`. Always
+start a run with `--ttl`, and stop it when done; in Go tests use
+`client.MustScenario`, which stops it in `t.Cleanup`. `snag run
+--scenario NAME` ends the run when the command exits. Never leave a run
+going, and never edit a definition while it runs. `snag panic on` ends
+every run.
+
+```sh
+snag scenario start db-brownout --ttl 10m --detach
+snag scenario stop db-brownout
+```
+
 ## Recipes
 
 Latency on every 4th request; 503 on 5% of requests:

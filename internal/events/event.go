@@ -45,14 +45,22 @@ type Event struct {
 	ReqID    uint64    `json:"req_id,omitempty"`
 	Rule     string    `json:"rule,omitempty"`
 	Action   string    `json:"action,omitempty"`
-	Detail   string    `json:"detail,omitempty"`
-	Method   string    `json:"method,omitempty"`
-	Path     string    `json:"path,omitempty"`
-	Status   int       `json:"status,omitempty"`
-	SQLState string    `json:"sqlstate,omitempty"`
-	DurMS    float64   `json:"dur_ms,omitempty"`
-	Bytes    int64     `json:"bytes,omitempty"`
-	Body     *BodyDiff `json:"body,omitempty"`
+	// Scenario and ScenarioPhase name the running scenario phase of a
+	// scenario's config event, or repeat those of the first Applied entry
+	// of a decision (at most MaxScenarioBytes each).
+	Scenario      string `json:"scenario,omitempty"`
+	ScenarioPhase string `json:"scenario_phase,omitempty"`
+	// Transition is what a scenario's config event records: start, phase
+	// or end (at most 16 bytes).
+	Transition string    `json:"transition,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	Method     string    `json:"method,omitempty"`
+	Path       string    `json:"path,omitempty"`
+	Status     int       `json:"status,omitempty"`
+	SQLState   string    `json:"sqlstate,omitempty"`
+	DurMS      float64   `json:"dur_ms,omitempty"`
+	Bytes      int64     `json:"bytes,omitempty"`
+	Body       *BodyDiff `json:"body,omitempty"`
 	// Applied lists the (rule, action) pairs that took effect for this
 	// request/statement/connection, in order. Rule and Action above
 	// repeat the first entry for convenience. Publish keeps at most
@@ -156,6 +164,11 @@ const MaxApplied = 64
 type Applied struct {
 	Rule   string `json:"rule"`
 	Action string `json:"action"`
+
+	// Scenario and ScenarioPhase name the running scenario phase that
+	// set the rule in the rule set that decided ("" if none).
+	Scenario      string `json:"scenario,omitempty"`
+	ScenarioPhase string `json:"scenario_phase,omitempty"`
 }
 
 // BodyDiff is a captured, size-capped view of a body before and after a

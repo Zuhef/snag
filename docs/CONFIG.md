@@ -38,6 +38,7 @@ snag: bad.yaml: 5 problem(s)
 - [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions)
 - [Presets](#presets)
 - [expect](#expect) (checks of `snag run`)
+- [scenarios](#scenarios) (timelines of rule phases)
 - [Limits](#limits)
 
 ## Decoding rules
@@ -1014,6 +1015,167 @@ The stream presets fire on every response through their `set_headers`
 action; an `sse_*` action counts only when it changed a stream. To
 require that streams were actually cut, name the action:
 `{name: anthropic-stream-cut, action: sse_truncate, min_fired: 1}`.
+
+## scenarios
+
+A scenario is a named timeline of phases. While a phase is active, the
+rules it enables are on, every other rule the scenario uses is off, and
+its `set` entries replace fields of rules for that phase only. When the
+run ends, the rules are back exactly as `rules:` defines them. A config
+never starts a scenario by itself: a run is started with
+`snag scenario start`, `snag run --scenario` or
+`POST /v1/scenarios/{name}/start` (see [CLI.md](CLI.md#snag-scenario) and
+[API.md](API.md#scenarios)).
+
+This is `examples/scenario.yaml` (proxies left out):
+
+```yaml
+rules:
+  - { name: pg-slow,     proxy: pg-main, enabled: false, actions: [ { pg_delay: { ms: 50 } } ] }
+  - { name: pg-deadlock, proxy: pg-main, enabled: false, trigger: { percent: 10 }, actions: [ { pg_error: { preset: deadlock_detected } } ] }
+  - { name: web-503,     proxy: web,     enabled: false, actions: [ { abort: { status: 503, retry_after_s: 2 } } ] }
+
+scenarios:
+  - name: db-brownout
+    description: Postgres slows down, then deadlocks while the web tier sheds load, then recovers
+    max_duration: 30m
+    phases:
+      - name: baseline
+        duration: 30s                 # no enable: every rule the scenario uses is off
+      - name: slow
+        duration: 2m
+        enable: [pg-slow]
+        set: { pg-slow: { actions: [ { pg_delay: { ms: 2000 } } ] } }
+      - name: storm
+        duration: 1m
+        enable: [pg-deadlock, web-503]
+        set: { web-503: { trigger: { percent: 20 } } }
+      - name: recovery                # last phase, no duration: until stopped or max_duration
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among scenarios. A scenario may have the name of a rule. |
+| `description` | string | `""` | At most 512 bytes of valid UTF-8, without control or format characters. |
+| `max_duration` | duration | none | `1s`..`168h`. A run that lasts this long ends with result `expired`. |
+| `phases` | list | required | 1 to 64 phases with unique names, entered in list order. |
+| `phases[].name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`. |
+| `phases[].duration` | duration | none | `1s`..`24h`. Required on every phase but the last. A last phase without one lasts until the run is stopped or expires; with one, the run ends with result `completed` when it is over. The durations of a scenario total at most 168h. |
+| `phases[].enable` | list | none | Rules that are on during the phase, at most 256, no duplicates. |
+| `phases[].set` | map | none | Rule name to override, at most 64 per phase and 1024 in the whole config. |
+
+An override has the fields `match`, `trigger`, `scope` and `actions`, at
+least one of them. Each one set replaces that whole field of the rule
+for the phase (a `match` override replaces the whole match, not single
+keys); the others keep the rule's value. `name`, `proxy`, `enabled`,
+`ttl` and `expires_at` cannot be overridden. A rule that is in `set` but
+not in the phase's `enable` is off during that phase.
+
+A config holds at most 64 scenarios. The rules a scenario uses are the
+names in every phase's `enable` and `set`, at most 256. `snag validate` counts scenarios in its ok line:
+`snag.yaml: ok (2 proxies, 3 rules, 1 scenario)`.
+
+Validation, besides the limits above:
+
+- Every name in `enable` and `set` is a rule of `rules:`. Deleting a rule
+  that a scenario uses is refused. `snag rule rm pg-slow` prints
+
+  ```
+  snag: validation failed
+    scenarios[0].phases[1].enable[0]: unknown rule "pg-slow"
+    scenarios[0].phases[1].set.pg-slow: unknown rule "pg-slow"
+  ```
+
+- A rule that a scenario uses has no `ttl` and no `expires_at`, as its
+  expiry would delete it. Both sides are reported. Bound the run with
+  `max_duration` or the start `ttl` instead.
+- A rule with an override applied must pass every check a rule passes,
+  in the context of the config's proxies, and keep the rule's phase and
+  protocols (an override cannot turn a statement rule into a connection
+  rule). The patterns of override `match` fields count towards the
+  config-wide glob and statement budgets of [Limits](#limits).
+
+```
+$ snag validate -c bad.yaml
+scenarios[0].phases[0].duration: required on every phase but the last
+scenarios[0].phases[0].enable[0]: rule "web-503" has an expiry
+rules[0].ttl: rule is used by scenario "flap"; bound the run with max_duration or the start ttl instead
+scenarios[0].phases[0].enable[1]: unknown rule "web-502"
+scenarios[0].phases[1].set.pg-slow.actions: must keep the rule's phase (statement)
+snag: bad.yaml: 5 problem(s)
+```
+
+**The rules as written stay the rules.** A run never writes `rules:`.
+`GET /v1/config`, `GET /v1/rules`, `snag export` and `snag rule get`
+return the rules as written while a run is active, so an export taken
+mid-run holds no phase values. What is in force is each rule as written,
+with its on/off state decided by the phase and the phase's `set` fields
+applied on top. `snag rule ls` marks such rules `on*` or `off*` and names
+the scenario and phase; `GET /v1/state` lists them under
+`scenario_rules`.
+
+**Editing during a run.** Editing a rule that a running scenario uses
+changes the rule as written, and the phase still applies on top; the
+edit must keep every phase of every scenario valid. Turning such a rule
+on or off (`snag rule on|off`) changes its written state, which takes
+effect when the run ends. A definition cannot change while it runs:
+`snag scenario replace` and `snag scenario rm` (and their API calls)
+answer `409 scenario is running`. Replacing the whole config
+(`PUT /v1/config`, `snag import`) is accepted: when the running
+scenario's definition is unchanged (an export imported back) the run goes
+on with the new rules; when the definition changed or is gone, the run
+ends with result `replaced` or `removed`.
+
+**Counters and in-flight faults.** Turning a rule on or off from one
+phase to the next keeps its trigger counters, random generator and
+rate-limit bucket; a rule that is off is not evaluated, so its counters
+do not move. A phase that overrides `trigger` or `scope` starts that
+state afresh when it begins, and again when the rule goes back to its
+own trigger. Turning a rule off, and any phase change that alters a
+rule's `match`, `trigger`, `scope` or `actions`, counts as a change of
+the rule: its actions stop applying to open event streams
+([SSE](#event-stream-sse-actions)) and its [refaults](#retry_after) end,
+as for any other edit. Connection-level parameters reach open
+connections within the poll interval, as for any edit.
+
+**End of a run.** Every run ends once, with one of these results, and
+its rules are back as written in the same step:
+
+| Result | When |
+|---|---|
+| `completed` | The last phase had a `duration` and it is over. |
+| `stopped` | `snag scenario stop`, `POST /v1/scenarios/{name}/stop`, or Ctrl-C of a foreground `snag scenario start`. |
+| `expired` | `max_duration` or the start `ttl` was reached. |
+| `panic` | Panic mode was turned on. Turning it off resumes nothing, and no scenario starts while it is on. |
+| `reset` | `snag reset`. |
+| `replaced`, `removed` | The whole config was replaced with a changed definition, or without it. |
+| `command_exited` | The command of `snag run` exited while the run was active. |
+| `shutdown` | snag stopped. |
+| `error` | The rules of a phase could not be put in force (an internal fault); snag then restores the rules as written, or turns panic mode on if even that fails. |
+
+An end that is asked for (stop, panic, reset, a config change) wins over
+a natural end that is due at the same moment. Runs are kept in memory
+only: they are not resumed after a restart.
+
+**Several runs.** Up to 16 scenarios can run at once, and two running
+scenarios cannot use the same rule: the second start is refused and
+names the rule and the other scenario.
+
+**Timing.** Phase boundaries are counted from the start of the run. Phase
+changes of all scenarios together are committed at most four times a
+second, so a change can be up to 250 ms late (the pacing never makes one
+early); a late change goes straight to the phase that is due then (`late_ms` in the
+scenario's status). A backward step of the system clock does not delay a
+phase; a forward step makes the next phase change early, as it does for
+a rule's `ttl`. Which request lands in which phase depends on timing, so
+decisions are deterministic for a given seed within a phase only.
+
+**`expect` and `snag run`.** For `fail_unfired` (`--fail-unfired`),
+`snag run` counts a rule as enabled when it was on in the rules in force,
+a phase included, at any time the command could send traffic. A rule
+that only a phase enables counts once that phase has begun. A rule that
+`rules:` enables but every phase of a `--scenario` run turns off counts
+only if it is on again (the run ended) before the command exits.
 
 ## Limits
 

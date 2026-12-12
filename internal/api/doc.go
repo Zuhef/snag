@@ -137,8 +137,9 @@
 // when the connection was too slow and lost events.
 //
 // The initial filter is given as query parameters of the upgrade request,
-// GET /v1/events?proxy=&rule=&kind= (each optional, at most once and at
-// most 128 bytes; empty matches anything; any other parameter is refused).
+// GET /v1/events?proxy=&rule=&kind=&scenario= (each optional, at most
+// once and at most 128 bytes, scenario 64; empty matches anything; any
+// other parameter is refused).
 // An invalid query is answered 400 before the upgrade. The server
 // subscribes with that filter before it completes the upgrade, so every
 // matching event published after the handshake reaches the stream.
@@ -154,4 +155,21 @@
 // with 1001 "going away" on shutdown.
 //
 // Every state-changing call is recorded as one config event by the engine.
+//
+// # Scenarios
+//
+//	GET    /v1/scenarios               []scenario.View (config order; no effective rules or phase stats)
+//	POST   /v1/scenarios               Scenario (JSON or YAML) -> 201 scenario.View (409 duplicate)
+//	GET    /v1/scenarios/{name}        scenario.View with phase stats and, while running, effective_rules
+//	PUT    /v1/scenarios/{name}        Scenario (name empty or equal) -> scenario.View (409 while running)
+//	DELETE /v1/scenarios/{name}        204 (409 while running)
+//	POST   /v1/scenarios/{name}/start  optional {"ttl":"15m"} -> scenario.View (409 running, panic, 16 running, rule conflict)
+//	POST   /v1/scenarios/{name}/stop   -> scenario.View once the rules are restored (409 not running)
+//
+// A view's header values (match headers, abort headers, set_headers) read
+// REDACTED: a phase may set credentials, which only GET /v1/config and
+// exports carry. /v1/state adds scenarios (the summaries) and
+// scenario_rules; the event stream sends a ScenariosFrame after the first
+// state frame and whenever ScenarioGen changes. A document with a
+// top-level "phases" key (and no "actions") validates as a scenario.
 package api

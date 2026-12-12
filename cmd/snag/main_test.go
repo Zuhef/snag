@@ -155,6 +155,7 @@ func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyVie
 	if d, err := time.ParseDuration(os.Getenv(envChildSleep)); err == nil {
 		time.Sleep(d)
 	}
+	childScenarioSteps(ctx, c, b)
 }
 
 // echoOnce sends a few bytes to an echo server at addr and reads them back.

@@ -155,12 +155,12 @@ func seqs(es []Event) []uint64 {
 
 func TestRecentFilters(t *testing.T) {
 	b := newTestBus(t, Options{RingSize: 100})
-	b.Publish(Event{Kind: KindPass, Proxy: "a"})                                                                    // 1
-	b.Publish(Event{Kind: KindFault, Proxy: "a", Rule: "r1", Action: "abort"})                                      // 2
-	b.Publish(Event{Kind: KindFault, Proxy: "b", Rule: "r2", Applied: []Applied{{"r2", "delay"}, {"r3", "abort"}}}) // 3
-	b.Publish(Event{Kind: KindError, Proxy: "b"})                                                                   // 4
-	b.Publish(Event{Kind: KindConfig, Rule: "r1"})                                                                  // 5
-	b.Publish(Event{Kind: KindPass, Proxy: "a"})                                                                    // 6
+	b.Publish(Event{Kind: KindPass, Proxy: "a"})                                                                                                // 1
+	b.Publish(Event{Kind: KindFault, Proxy: "a", Rule: "r1", Action: "abort"})                                                                  // 2
+	b.Publish(Event{Kind: KindFault, Proxy: "b", Rule: "r2", Applied: []Applied{{Rule: "r2", Action: "delay"}, {Rule: "r3", Action: "abort"}}}) // 3
+	b.Publish(Event{Kind: KindError, Proxy: "b"})                                                                                               // 4
+	b.Publish(Event{Kind: KindConfig, Rule: "r1"})                                                                                              // 5
+	b.Publish(Event{Kind: KindPass, Proxy: "a"})                                                                                                // 6
 
 	check := func(q Query, want ...uint64) {
 		t.Helper()

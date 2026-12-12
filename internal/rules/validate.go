@@ -152,10 +152,10 @@ func (c *Config) Validate() error {
 			seen[r.Name] = true
 		}
 	}
-	validateStatements(c.Rules, &errs)
-	validateGlobs(c.Rules, &errs)
+	validateBudgets(c, &errs)
 	validateExpect(c.Expect, &errs)
 	validateRetryAfter(c.RetryAfter, proxies, &errs)
+	validateScenarios(c, proxies, &errs)
 	if len(errs) == 0 {
 		return nil
 	}

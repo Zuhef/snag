@@ -42,6 +42,10 @@ type enabledSet struct {
 	mu       sync.Mutex
 	names    map[string]struct{}
 	overflow bool
+
+	// armed gates addNames: snag run arms the set once the command can
+	// send traffic and disarms it when the command has exited.
+	armed bool
 }
 
 func newEnabledSet() *enabledSet { return &enabledSet{names: make(map[string]struct{})} }
@@ -68,6 +72,34 @@ func (s *enabledSet) add(cfg *rules.Config) {
 		}
 		s.names[r.Name] = struct{}{}
 	}
+}
+
+// addNames records names, rules enabled in the rule set in force
+// (engine.Options.OnEffective), while the set is armed. Names starting
+// with "_" are snag's own and never recorded.
+func (s *enabledSet) addNames(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.armed {
+		return
+	}
+	for _, n := range names {
+		if _, ok := s.names[n]; ok || strings.HasPrefix(n, "_") {
+			continue
+		}
+		if len(s.names) >= maxEverEnabled {
+			s.overflow = true
+			continue
+		}
+		s.names[n] = struct{}{}
+	}
+}
+
+// arm starts (on) or stops recording addNames calls.
+func (s *enabledSet) arm(on bool) {
+	s.mu.Lock()
+	s.armed = on
+	s.mu.Unlock()
 }
 
 // list returns the recorded names, sorted, and whether some were lost

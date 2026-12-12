@@ -3,6 +3,8 @@ package api
 import (
 	"strings"
 	"testing"
+
+	"github.com/zuhef/snag/internal/events"
 )
 
 // FuzzTopLevelKeys feeds arbitrary documents to the /v1/validate shape
@@ -10,7 +12,7 @@ import (
 func FuzzTopLevelKeys(f *testing.F) {
 	for _, s := range []string{
 		"version: 1\n", `{"actions":[]}`, "a: &a [*a]", "? [a]\n: b", "- 1\n- 2", "x: [[[[", "\x00\xff",
-		"a: &a [x,x]\nb: &b [*a,*a]\nc: [*b,*b]\n", "!!binary aGk=", "%YAML 1.1\n---\na: b",
+		"a: &a [x,x]\nb: &b [*a,*a]\nc: [*b,*b]\n", "!!binary aGk=", "%YAML 1.1\n---\na: b", `{"phases":[]}`,
 	} {
 		f.Add([]byte(s), true)
 		f.Add([]byte(s), false)
@@ -21,7 +23,7 @@ func FuzzTopLevelKeys(f *testing.F) {
 			t.Fatal("keys without ok")
 		}
 		switch validateKind(keys) {
-		case ValidateKindConfig, ValidateKindRule, ValidateKindProxy:
+		case ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario:
 		default:
 			t.Fatal("unknown kind")
 		}
@@ -31,7 +33,7 @@ func FuzzTopLevelKeys(f *testing.F) {
 // FuzzParseFilterQuery checks that query filters are either refused or
 // within the limits, without panicking.
 func FuzzParseFilterQuery(f *testing.F) {
-	for _, s := range []string{"", "proxy=a", "proxy=a&proxy=b", "kind=%zz", "rule=" + strings.Repeat("x", 200), "a;b", "proxy=&rule=&kind="} {
+	for _, s := range []string{"", "proxy=a", "proxy=a&proxy=b", "kind=%zz", "rule=" + strings.Repeat("x", 200), "a;b", "proxy=&rule=&kind=", "scenario=", "scenario=db-brownout&kind=config"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, q string) {
@@ -39,7 +41,8 @@ func FuzzParseFilterQuery(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if len(flt.Proxy) > maxFilterLen || len(flt.Rule) > maxFilterLen || len(flt.Kind) > maxFilterLen {
+		if len(flt.Proxy) > maxFilterLen || len(flt.Rule) > maxFilterLen || len(flt.Kind) > maxFilterLen ||
+			len(flt.Scenario) > events.MaxScenarioBytes {
 			t.Fatalf("accepted %q -> %+v", q, flt)
 		}
 	})

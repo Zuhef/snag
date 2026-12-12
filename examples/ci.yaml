@@ -11,6 +11,11 @@
 #
 # The expect block makes a green run fail (exit 122) when the faults were
 # not exercised, for example because the tests bypassed the proxies.
+#
+# --scenario api-flap also runs the timeline at the end of this file while
+# the command runs:
+#
+#   snag run -c examples/ci.yaml --scenario api-flap -- go test ./...
 version: 1
 seed: 1234
 
@@ -61,6 +66,23 @@ rules:
     proxy: db
     actions:
       - latency: { ms: 5, jitter_ms: 2 }
+
+  # Off until the api-flap scenario turns it on (no ttl: a scenario uses it).
+  - name: api-outage
+    proxy: api
+    enabled: false
+    actions:
+      - abort: { status: 503, body: "simulated outage" }
+
+# A timeline for --scenario api-flap: after a minute of normal traffic the
+# API is down for 10s, then recovers. When the run ends, api-outage is off
+# again as written above.
+scenarios:
+  - name: api-flap
+    phases:
+      - { name: normal, duration: 1m }
+      - { name: outage, duration: 10s, enable: [api-outage] }
+      - { name: recovered }
 
 # To check that clients wait as long as Retry-After asks, uncomment this
 # block, give api-503 a "retry_after_s: 1" and add

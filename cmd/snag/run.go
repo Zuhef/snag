@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/scenario"
 	"github.com/zuhef/snag/pkg/client"
 )
 
@@ -26,13 +28,16 @@ type runOptions struct {
 	seed                       uint64
 	failUnfired, noExpect      bool
 	inconclusive               string
+
+	// scenarios are started before the command.
+	scenarios []string
 }
 
 // newRunCmd builds "snag run".
 func newRunCmd(g *globalFlags) *cobra.Command {
 	o := &runOptions{}
 	cmd := &cobra.Command{
-		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] -- COMMAND [ARGS...]",
+		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... -- COMMAND [ARGS...]",
 		Short: "Run a command against snag and report which faults fired (CI mode)",
 		Long: `Start the proxies of the config and the control API in-process, run
 COMMAND with SNAG_API and SNAG_TOKEN set (so tests can add faults with the Go
@@ -49,10 +54,20 @@ checks it after the command exits, against statistics of the whole run
 checks that did not pass on stderr. The block is taken from the config
 file when the run starts; the command cannot change it.
 
+--scenario NAME (repeatable or comma separated, at most 16) starts a
+scenario of the config after the proxies and the API are up and before the
+command, so its first request already sees the first phase. A scenario
+still running when the command exits ends with result command_exited, its
+rules are restored, and a summary line is printed on stderr. How a
+scenario ended never changes the exit status. For --fail-unfired, a rule
+counts as enabled when it was on in the rules in force (a scenario phase
+included) at any time the command could send traffic.
+
 Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
       proxy cannot measure, conflicting flags, a port in use, command not
-      found, a report that could not be written);
+      found, a --scenario that could not start, a report that could not be
+      written);
   the command's own status when it is not 0 (128+N when it was killed by
       signal N);
   122 when the command exited 0 and at least one expectation FAILED;
@@ -62,7 +77,8 @@ Exit status, first match wins:
   0 otherwise.
 A command can itself exit 121 or 122: the report's command_exit_code and
 expectations.verdict tell the cases apart.`,
-		Example: `  snag run -c ci.yaml --junit snag-junit.xml -- go test ./...`,
+		Example: `  snag run -c ci.yaml --junit snag-junit.xml -- go test ./...
+  snag run -c ci.yaml --scenario db-brownout -- go test ./...`,
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return withCode(codeRunFailure, errors.New("snag run needs a command: snag run [flags] -- COMMAND [ARGS...]"))
@@ -88,6 +104,7 @@ expectations.verdict tell the cases apart.`,
 	f.BoolVar(&o.failUnfired, "fail-unfired", false, "require every rule enabled during the run to fire (sets expect.fail_unfired)")
 	f.StringVar(&o.inconclusive, "inconclusive", "", "policy for INCONCLUSIVE expectations: fail (exit 121) or pass (overrides expect.inconclusive)")
 	f.BoolVar(&o.noExpect, "no-expect", false, "do not evaluate the expect block")
+	f.StringSliceVar(&o.scenarios, "scenario", nil, "start this scenario of the config before the command (repeatable)")
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return withCode(codeRunFailure, err) })
 	return cmd
 }
@@ -103,6 +120,12 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	}
 	if inconclusiveSet && o.inconclusive != rules.ExpectInconclusiveFail && o.inconclusive != rules.ExpectInconclusivePass {
 		return fail(fmt.Errorf("--inconclusive must be fail or pass, not %q", clean(o.inconclusive)))
+	}
+	if cmd.Flags().Changed("scenario") && (len(o.scenarios) == 0 || slices.ContainsFunc(o.scenarios, func(n string) bool { return n == "" || strings.TrimSpace(n) != n })) {
+		return fail(errors.New("--scenario: empty or padded scenario name"))
+	}
+	if len(o.scenarios) > maxRunScenarios {
+		return fail(fmt.Errorf("--scenario: at most %d scenarios, got %d", maxRunScenarios, len(o.scenarios)))
 	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {
@@ -154,14 +177,16 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	stopSignals := notifySignals(sigs)
 	defer stopSignals()
 
-	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onCommit: enabled.add})
+	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames})
 	if err != nil {
 		return fail(err)
 	}
 	closed := false
 	defer func() {
 		if !closed {
-			_ = in.close()
+			_ = in.stopAPI()
+			in.eng.EndScenarios(scenario.ResultCommandExited)
+			_ = in.eng.Close()
 		}
 	}()
 
@@ -175,8 +200,14 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 
 	code := codeRunFailure
 	var commandExit *int
-	var runErr error
-	if err := child.Start(); err != nil {
+	runErr := startScenarios(in.eng, o.scenarios)
+	// The command has not started, so nothing sent traffic yet: from here
+	// on every rule in force counts as enabled.
+	enabled.arm(true)
+	enabled.addNames(in.eng.EffectiveEnabled())
+	if runErr != nil {
+		// A --scenario that could not start: the command never runs.
+	} else if err := child.Start(); err != nil {
 		runErr = fmt.Errorf("start %s: %w", args[0], err)
 	} else {
 		waited := make(chan struct{})
@@ -210,10 +241,14 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		}
 	}
 	finished := time.Now()
+	// The command sends no more traffic: a phase that begins while snag
+	// shuts down, and the rollback below, do not count as enabling.
+	enabled.arm(false)
 
 	// Stop the API first so the child cannot change anything any more,
 	// then read the statistics before the engine closes the bus.
 	apiErr := in.stopAPI()
+	writeScenarioSummary(cmd.ErrOrStderr(), in.eng.EndScenarios(scenario.ResultCommandExited))
 	snap := in.eng.Bus().Stats()
 	life := in.eng.Bus().Lifetime()
 	final := in.eng.Config()
