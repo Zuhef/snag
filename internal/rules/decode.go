@@ -1043,15 +1043,4 @@ func (a *APIConfig) UnmarshalJSON(b []byte) error {
 // MarshalYAML encodes the config as YAML (2-space indent). The output
 // round-trips through Load. Because the signature differs from
 // yaml.Marshaler, yaml.Marshal(cfg) also works and uses the struct tags.
-func (c *Config) MarshalYAML() ([]byte, error) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(c); err != nil {
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
+func (c *Config) MarshalYAML() ([]byte, error) { return encodeYAML(c) }
