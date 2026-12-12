@@ -30,6 +30,10 @@ const maxRunScenarios = 16
 // "snag scenario start".
 const scenarioStopTimeout = 10 * time.Second
 
+// streamEndWait bounds how long a foreground start waits, after a read
+// failed, for the event stream to say whether snag shut down.
+const streamEndWait = 2 * time.Second
+
 // newScenarioCmd builds "snag scenario" and its subcommands.
 func newScenarioCmd(cf *clientFlags) *cobra.Command {
 	cmd := &cobra.Command{
@@ -619,9 +623,35 @@ func followScenario(ctx context.Context, out io.Writer, c *client.Client, name s
 			return withCode(codeFailure, nil)
 		case errors.As(err, &ae):
 			return err
-		case serverEnded:
-			return errors.New("snag is shutting down; the run ends with it")
 		default:
+			// The read can fail before the stream says why it ended:
+			// give the stream a moment to tell a shutdown from a lost
+			// connection.
+			wait := time.NewTimer(streamEndWait)
+			defer wait.Stop()
+			for frames != nil {
+				select {
+				case sig := <-first:
+					return withCode(128+signalNumber(sig), stop())
+				case <-ctx.Done():
+					return ctx.Err()
+				case _, ok := <-frames:
+					if !ok {
+						frames = nil
+						serverEnded = errors.Is(s.Err(), client.ErrServerClosed)
+					}
+				case <-wait.C:
+					frames = nil
+				}
+			}
+			select { // a signal that came with the end still stops the run
+			case sig := <-first:
+				return withCode(128+signalNumber(sig), stop())
+			default:
+			}
+			if serverEnded {
+				return errors.New("snag is shutting down; the run ends with it")
+			}
 			return errors.New("lost the connection to snag; the scenario keeps running until it ends or expires")
 		}
 		ours(v)

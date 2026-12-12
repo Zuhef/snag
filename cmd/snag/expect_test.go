@@ -41,6 +41,8 @@ type junitFull struct {
 type junitTestCase struct {
 	Name      string `xml:"name,attr"`
 	Classname string `xml:"classname,attr"`
+	Time      string `xml:"time,attr"`
+	SystemOut string `xml:"system-out"`
 	Failure   *struct {
 		Message string `xml:"message,attr"`
 		Type    string `xml:"type,attr"`

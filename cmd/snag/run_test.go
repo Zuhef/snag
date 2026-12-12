@@ -128,6 +128,8 @@ type expectRun struct {
 	report map[string]any
 	junit  junitFull
 	child  string
+	// raw is the report file followed by the JUnit file, as written.
+	raw string
 }
 
 // runWithExpect writes cfg (with %s replaced by the upstream address)
@@ -166,11 +168,13 @@ func runWithExpect(t *testing.T, upstream, cfg string, flags []string, env map[s
 		}
 	}
 	if b, err := os.ReadFile(report); err == nil {
+		out.raw += string(b)
 		if err := json.Unmarshal(b, &out.report); err != nil {
 			t.Fatalf("report: %v\n%s", err, b)
 		}
 	}
 	if b, err := os.ReadFile(junit); err == nil {
+		out.raw += string(b)
 		if err := xml.Unmarshal(b, &out.junit); err != nil {
 			t.Fatalf("junit: %v\n%s", err, b)
 		}

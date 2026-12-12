@@ -52,6 +52,10 @@ type runReport struct {
 	// Expectations is the evaluation of the expect block; omitted when
 	// there was nothing to check.
 	Expectations *expectResult `json:"expectations,omitempty"`
+
+	// Scenarios lists the last run of every scenario of the final config
+	// that ran, in config order; empty when none ran.
+	Scenarios []scenarioReport `json:"scenarios"`
 }
 
 // lifetimeReport summarizes the whole run.
@@ -93,6 +97,8 @@ type reportInput struct {
 	enabled      []string
 	config       *rules.Config
 	expectations *expectResult
+
+	scenarios []scenarioReport
 }
 
 // buildReport assembles the run report.
@@ -110,6 +116,10 @@ func buildReport(in reportInput) *runReport {
 		EventsDropped: in.snapshot.SinkDropped,
 		Lifetime:      lifetimeOf(in.lifetime, in.enabled),
 		Expectations:  in.expectations,
+		Scenarios:     in.scenarios,
+	}
+	if rep.Scenarios == nil {
+		rep.Scenarios = []scenarioReport{}
 	}
 	if in.commandExit != nil {
 		c := *in.commandExit
@@ -223,7 +233,8 @@ type (
 // marshalJUnit renders the report as a JUnit XML testsuite: one testcase
 // for the command (failed when it exited non-zero or never ran), one per
 // rule of the whole run (skipped when it never fired, failed instead when
-// fail_unfired required it to fire) and one per other expectation check.
+// fail_unfired required it to fire), one per scenario run (never failed
+// or skipped) and one per other expectation check.
 func (r *runReport) marshalJUnit() ([]byte, error) {
 	secs := func(d time.Duration) string { return strconv.FormatFloat(d.Seconds(), 'f', 3, 64) }
 	dur := time.Duration(r.DurationMS) * time.Millisecond
@@ -300,6 +311,9 @@ func (r *runReport) marshalJUnit() ([]byte, error) {
 			c.SystemOut = fmt.Sprintf("fired %d time(s): %s", rule.Fired, strings.Join(parts, ", "))
 		}
 		s.Cases = append(s.Cases, c)
+	}
+	for i := range r.Scenarios {
+		s.Cases = append(s.Cases, r.Scenarios[i].junitCase(secs))
 	}
 	if r.Expectations != nil {
 		for i := range r.Expectations.Checks {

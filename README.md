@@ -855,11 +855,14 @@ command, `snag run`'s own exit status (`exit_code`) and the command's
 (`command_exit_code`), per-proxy statistics (requests, passes, faults,
 errors, connections, latency histogram, faults by action) and, for every
 rule, how often it fired by action. Its `lifetime` field counts rule fires
-over the whole run, also across resets, and `expectations` holds the
-verdict and every check. The JUnit report is one `testsuite` named `snag`
+over the whole run, also across resets, `expectations` holds the
+verdict and every check, and `scenarios` the last run of every scenario
+that ran (result, timing and per-phase statistics, no header values). The
+JUnit report is one `testsuite` named `snag`
 with a `command` test case (failed when the command exited non-zero), one
 test case per rule (skipped when the rule never fired, failed when an
-expectation required it to fire) and one test case per other expectation.
+expectation required it to fire), one test case per scenario that ran
+(never failed or skipped) and one test case per other expectation.
 To replay a failing run, pass the reported seed with `--seed`.
 
 [examples/ci.yaml](examples/ci.yaml) is a starting point. A GitHub Actions
@@ -939,7 +942,9 @@ scenario db-brownout stopped after 3m41s; 3 rules restored
   a `--ttl`). See [docs/CLI.md](docs/CLI.md#snag-scenario).
 - CI: `snag run -c ci.yaml --scenario db-brownout -- go test ./...` starts
   the scenario before the command; a run still active when the command
-  exits ends there and its rules are restored.
+  exits ends there and its rules are restored. `--report` and `--junit`
+  list how each scenario run ended, phase by phase; that never changes
+  the exit status.
 - Go tests: `client.MustScenario(t, c, "db-brownout")` starts a run and
   stops it in `t.Cleanup`; without a `TTL` it gets 10 minutes, or the
   time left to the test's deadline.

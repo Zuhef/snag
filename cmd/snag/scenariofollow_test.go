@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/scenario"
@@ -188,6 +191,111 @@ func TestScenarioFollowSignals(t *testing.T) {
 			defer f.mu.Unlock()
 			if f.stops != 0 {
 				t.Fatalf("stopped a run it did not start")
+			}
+		})
+	}
+}
+
+// TestScenarioFollowStreamEnd: a view read that fails before the event
+// stream ends waits for the stream (draining frames that still arrive) to
+// tell a snag shutdown from a lost connection, and a signal during that
+// wait still stops the run.
+func TestScenarioFollowStreamEnd(t *testing.T) {
+	isolateHome(t)
+	const lost = "lost the connection to snag; the scenario keeps running until it ends or expires"
+	for _, tc := range []struct {
+		name   string
+		end    func(c *websocket.Conn) // nil leaves the stream open
+		signal bool                    // send SIGINT during the wait
+		code   int
+		err    string
+	}{
+		{"shutdown", func(c *websocket.Conn) { _ = c.Close(websocket.StatusGoingAway, "server shutting down") }, false, 1, "snag is shutting down; the run ends with it"},
+		{"lost", func(c *websocket.Conn) { _ = c.CloseNow() }, false, 1, lost},
+		{"silent stream", nil, false, 1, lost},
+		{"signal", nil, true, 130, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var send func(os.Signal)
+			if tc.signal {
+				send = fakeSignals(t)
+			}
+			started, readFailed, signaled, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			var mu sync.Mutex
+			stops := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/events":
+					c, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					frame := func(b string) { _ = c.Write(r.Context(), websocket.MessageText, []byte(b)) }
+					frame(`{"type":"state"}`)
+					<-started
+					frame(`{"type":"scenarios","scenarios":[]}`)
+					<-readFailed
+					// A frame arrives during the wait, before the end.
+					frame(`{"type":"stats","stats":{}}`)
+					time.Sleep(200 * time.Millisecond)
+					if tc.end != nil {
+						tc.end(c)
+						return
+					}
+					cctx := c.CloseRead(r.Context())
+					select {
+					case <-done:
+					case <-cctx.Done():
+					}
+				case "/v1/scenarios/s/start":
+					close(started)
+					_ = json.NewEncoder(w).Encode(followView(followDef, []string{"x"}, 5, scenario.StateRunning, ""))
+				case "/v1/scenarios/s/stop":
+					mu.Lock()
+					stops++
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(followView(followDef, []string{"x"}, 5, scenario.StateEnded, scenario.ResultStopped))
+				case "/v1/scenarios/s":
+					select {
+					case <-signaled:
+						_ = json.NewEncoder(w).Encode(followView(followDef, []string{"x"}, 5, scenario.StateRunning, ""))
+						return
+					default:
+					}
+					// The read fails first, as when snag stops its API.
+					if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+						_ = c.Close()
+					}
+					once.Do(func() { close(readFailed) })
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(done) })
+			t.Setenv(client.EnvAPI, srv.URL)
+			t.Setenv(client.EnvToken, strings.Repeat("t", 43))
+			out, errb, exited := startForeground(t, "s")
+			var sent time.Time
+			if tc.signal {
+				<-readFailed
+				time.Sleep(300 * time.Millisecond) // inside the wait
+				close(signaled)
+				sent = time.Now()
+				send(syscall.SIGINT)
+			}
+			if code := exitCode(t, exited, errb); code != tc.code || !strings.Contains(errb.String(), tc.err) {
+				t.Fatalf("exit %d\nstdout %q\nstderr %q", code, out, errb)
+			}
+			if d := time.Since(sent); tc.signal && d > time.Second {
+				t.Fatalf("exited %v after the signal; the wait must not delay it", d)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if want := map[bool]int{true: 1}[tc.signal]; stops != want {
+				t.Fatalf("%d stops, want %d", stops, want)
 			}
 		})
 	}

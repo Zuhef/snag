@@ -58,10 +58,11 @@ file when the run starts; the command cannot change it.
 scenario of the config after the proxies and the API are up and before the
 command, so its first request already sees the first phase. A scenario
 still running when the command exits ends with result command_exited, its
-rules are restored, and a summary line is printed on stderr. How a
-scenario ended never changes the exit status. For --fail-unfired, a rule
-counts as enabled when it was on in the rules in force (a scenario phase
-included) at any time the command could send traffic.
+rules are restored, and a summary line is printed on stderr. The reports
+list the last run of every scenario that ran. How a scenario ended never
+changes the exit status. For --fail-unfired, a rule counts as enabled
+when it was on in the rules in force (a scenario phase included) at any
+time the command could send traffic.
 
 Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
@@ -249,6 +250,7 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	// then read the statistics before the engine closes the bus.
 	apiErr := in.stopAPI()
 	writeScenarioSummary(cmd.ErrOrStderr(), in.eng.EndScenarios(scenario.ResultCommandExited))
+	scenarios := scenarioReports(in.eng)
 	snap := in.eng.Bus().Stats()
 	life := in.eng.Bus().Lifetime()
 	final := in.eng.Config()
@@ -290,6 +292,7 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		enabled:      everEnabled,
 		config:       final,
 		expectations: res,
+		scenarios:    scenarios,
 	})
 	// Nothing forwards signals any more. Writing the reports takes
 	// moments, but a report path can be a pipe or FIFO whose reader never
