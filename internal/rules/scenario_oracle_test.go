@@ -164,6 +164,7 @@ func FuzzScenarioChecks(f *testing.F) {
 	for _, s := range append([]string{
 		scnDoc("", scnGood),
 		evalProxies + scnRules + scnCross,
+		evalProxies + scnCrossRedisMySQL,
 		`{"proxies": [{"name": "w", "protocol": "http", "listen": ":1", "upstream": "a:1"}], "rules": [{"name": "r", "proxy": "w", "actions": ["drop"]}]}`,
 	}, scnLoopDocs...) {
 		f.Add([]byte(s))
@@ -188,13 +189,34 @@ const scnCross = `  - {name: hdr, proxy: '*', trigger: {header: x-f}, actions: [
   - {name: mixed, proxy: web, actions: [{delay: {ms: 1}}, {latency: {ms: 1}}]}
 `
 
+// scnCrossRedisMySQL has Redis and MySQL rules for cross-bred overrides to mix
+// with each other and with rules of the other protocols; it is a separate
+// document as cross-breeding stops past 16 rules.
+const scnCrossRedisMySQL = `  - {name: rget, proxy: cache, match: {redis_command: get, redis_key: 'user:*'}, scope: route, actions: [{redis_miss: {}}]}
+  - {name: rexec, proxy: cache, match: {redis_command: exec}, actions: [{redis_watch_abort: {}}]}
+  - {name: rcat, proxy: cache, match: {redis_category: write}, trigger: {every_nth: 2}, actions: [{redis_error: {code: READONLY}}, {redis_delay: {ms: 1}}]}
+  - {name: rany, proxy: '*', match: {redis_key: 'a*'}, actions: [{redis_delay: {ms: 1}}]}
+  - {name: mstmt, proxy: sql, match: {statement: '^select'}, scope: route, actions: [{mysql_error: {errno: 1213, sqlstate: '40001'}}]}
+  - {name: mstart, proxy: sql, actions: [{mysql_error: {preset: mysql_deadlock, phase: startup}}]}
+  - {name: mkill, proxy: sql, actions: [{mysql_delay: {ms: 1}}, mysql_terminate]}
+  - {name: many, proxy: '*', match: {statement: '^update'}, actions: [{mysql_delay: {ms: 1}}]}
+  - {name: stmt, proxy: db, match: {statement: '^select'}, scope: route, actions: [{pg_error: {sqlstate: '40P01'}}]}
+  - {name: route, proxy: web, scope: route, match: {path: /a/*, method: GET}, actions: [{abort: {status: 503}}]}
+  - {name: conn, proxy: raw, match: {direction: up}, scope: connection, actions: [{latency: {ms: 5}}]}
+  - {name: mixed, proxy: sql, actions: [{mysql_delay: {ms: 1}}, {latency: {ms: 1}}]}
+`
+
 func TestScenarioChecksMatchOracle(t *testing.T) {
 	want := []string{"must keep the rule's phase", "must keep the rule's protocols", "needs phase", "route scope needs",
-		"not supported for protocol", "pg.client_tls: passthrough", "no protocol supports", "all actions of a rule must share one phase",
+		"not supported for protocol", "pg.client_tls: passthrough", "mysql.client_tls: passthrough", "is not a read-only command", "applies only to exec", "no protocol supports", "all actions of a rule must share one phase",
 		"at most one rate_limit action per rule", fmt.Sprintf("must have 1..%d actions", MaxActionsPerRule)}
 	seen := map[string]bool{}
 	for _, d := range append([]string{
 		evalProxies + scnRules + scnCross,
+		evalProxies + scnCrossRedisMySQL,
+		"proxies:\n  - {name: mtls, protocol: mysql, listen: ':7', upstream: 'a:1', mysql: {client_tls: passthrough}}\n" +
+			"rules:\n  - {name: mpt, proxy: mtls, actions: [{latency: {ms: 1}}]}\n" +
+			"scenarios: [{name: s, phases: [{name: a, set: {mpt: {actions: [{mysql_delay: {ms: 1}}]}}}]}]\n",
 		"proxies:\n  - {name: tls, protocol: pg, listen: ':5', upstream: 'a:1', pg: {client_tls: passthrough}}\n" +
 			"  - {name: db, protocol: pg, listen: ':6', upstream: 'a:1'}\n" +
 			"rules:\n  - {name: pt, proxy: tls, actions: [{latency: {ms: 1}}]}\n  - {name: q, proxy: db, actions: [{pg_delay: {ms: 1}}]}\n",
@@ -222,7 +244,7 @@ const overrideMirrorHint = "if validateRule changed: mirror the change into the 
 // the differential tests reach a new check only once a seed does, so any
 // edit of validateRule fails here first.
 func TestValidateRuleSourceHash(t *testing.T) {
-	const want = "27e4d9a893c9847470e32ad84670128ac8b9ad1a7ff7b58da037f64e0dc8f659"
+	const want = "22962f5ad7ada11f83c5b84d51a664ce1e24d9b5dc6a0d00d776773f930e4cbf"
 	src, err := os.ReadFile("validate.go")
 	if err != nil {
 		t.Fatal(err)

@@ -226,7 +226,7 @@ func overrideChecker(c *Config, proxies map[string]*ProxySpec) overrideCheck {
 			var tmp ValidationErrors
 			validateRule("", r, proxies, &tmp)
 			if len(tmp) == 0 {
-				b = &ruleParts{scope: r.Scope}
+				b = &ruleParts{scope: r.Scope, redisCommand: r.Match.RedisCommand}
 				b.match = validateMatch(".match", &r.Match, &tmp)
 				b.trigger = validateTrigger(".trigger", &r.Trigger, &tmp)
 				b.setActions("", r.Actions, target, wildcard, &tmp)
@@ -249,6 +249,7 @@ func overrideChecker(c *Config, proxies map[string]*ProxySpec) overrideCheck {
 		if o.Match != nil {
 			// shortcut: re-compiles the globs of every override match (about 0.3s at the limits); cache per glob once validateMatch may change.
 			p.match = validateMatch(".match", o.Match, &tmp)
+			p.redisCommand = o.Match.RedisCommand
 		}
 		if o.Trigger != nil {
 			p.trigger = validateTrigger(".trigger", o.Trigger, &tmp)
@@ -288,6 +289,10 @@ type ruleParts struct {
 	match, trigger, actions []phaseNeed
 	phase                   Phase  // the actions' phase
 	phaseFrom               string // the action that set phase
+	// The rule's match.redis_command and actions, for the checks that
+	// pair them.
+	redisCommand string
+	raw          []Action
 }
 
 // setActions is validateRule's action loop. root prefixes the path the
@@ -300,7 +305,7 @@ func (p *ruleParts) setActions(root string, actions []Action, target *ProxySpec,
 	if target != nil {
 		targetProto = target.Protocol
 	}
-	p.actions, p.phase, p.phaseFrom = nil, "", ""
+	p.actions, p.phase, p.phaseFrom, p.raw = nil, "", "", actions
 	rateLimits := 0
 	for j := range actions {
 		a := &actions[j]
@@ -340,10 +345,11 @@ func (p *ruleParts) check(target *ProxySpec, wildcard bool, errs *ValidationErro
 				errs.addf(n.path, "needs phase %s, but the rule's actions run in phase %s", n.phase, p.phase)
 			}
 		}
-		if p.scope == ScopeRoute && p.phase != PhaseRequest && p.phase != PhaseStatement {
-			errs.addf(".scope", "route scope needs request or statement phase actions (rule runs in phase %s)", p.phase)
+		if p.scope == ScopeRoute && p.phase != PhaseRequest && p.phase != PhaseStatement && p.phase != PhaseCommand {
+			errs.addf(".scope", "route scope needs request, statement or command phase actions (rule runs in phase %s)", p.phase)
 		}
 	}
+	validateRedisCommandActions("", &Rule{Match: Match{RedisCommand: p.redisCommand}, Actions: p.raw}, errs)
 	if target != nil && protoBit(target.Protocol) != 0 {
 		for _, n := range needs {
 			if n.protos != 0 && !n.protos.has(target.Protocol) {
@@ -353,6 +359,10 @@ func (p *ruleParts) check(target *ProxySpec, wildcard bool, errs *ValidationErro
 		if target.Protocol == ProtocolPG && target.PG != nil && target.PG.ClientTLS == ClientTLSPassthrough &&
 			p.phase != "" && p.phase != PhaseConn {
 			errs.addf(".actions", "proxy %q uses pg.client_tls: passthrough; only connection-phase actions are allowed", target.Name)
+		}
+		if target.Protocol == ProtocolMySQL && target.MySQL != nil && target.MySQL.ClientTLS == ClientTLSPassthrough &&
+			p.phase != "" && p.phase != PhaseConn {
+			errs.addf(".actions", "proxy %q uses mysql.client_tls: passthrough; only connection-phase actions are allowed", target.Name)
 		}
 	} else if wildcard && p.protos(allProtocols) == 0 {
 		errs.add("", "no protocol supports this combination of match, trigger and actions")

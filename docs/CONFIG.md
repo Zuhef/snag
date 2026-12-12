@@ -749,7 +749,7 @@ from it or the upstream is dialed). Protocol `redis` only.
 | Action | Parameters | Effect |
 |---|---|---|
 | `redis_error` | `code` (an upper-case error prefix: `A-Z`, `0-9`, `_`, at most 32 characters, starting with a letter; not `MOVED` or `ASK`), `message` (at most 512 bytes of UTF-8 text without control characters), `phase` (`command` or `startup`), `preset` (a Redis preset name) | The client gets `-<code> <message>` in the command's place, and the command does not run. Inside MULTI the transaction is flagged, so the client's EXEC gets the server's own `-EXECABORT`. On EXEC or DISCARD the server discards the transaction. At phase `startup` the line is written as soon as the connection is accepted and the connection closes, as Redis does with `-ERR max number of clients reached`. |
-| `redis_delay` | `ms`, `jitter_ms` (default 0) | Holds the command, and every command pipelined after it on the connection, before forwarding it. The wait ends early when panic mode turns on or the rule is disabled, deleted or expires. |
+| `redis_delay` | `ms`, `jitter_ms` (default 0) | Holds the command, and every command pipelined after it on the connection, before forwarding it. The wait ends early when panic mode turns on or the rule is changed, disabled, deleted or expires. |
 | `redis_miss` | none | The command runs against keys that cannot exist, so the client gets the server's own answer for missing keys: nil, an empty collection, `0`, `-2` for TTL, `none` for TYPE. Only for read-only commands with keys that are not scripts. XREAD only without `BLOCK` or with a `BLOCK` of at least 1 ms, after which the client gets the server's timeout reply. With client-side caching (`CLIENT TRACKING`, outside `BCAST` mode) the server tracks the renamed key, not the real one, so the client can keep the cached miss until something else invalidates it. |
 | `redis_watch_abort` | none | Only on EXEC: the server discards the transaction and the client gets the null EXEC returns after a WATCHed key changed (`*-1` in RESP2, `_` in RESP3). |
 | `redis_drop` | none | The command is forwarded and runs. Its reply, and every reply after it, never reaches the client, and both connections close once the reply has arrived (or after 30 s). Commands the client sends after it are not forwarded and get no event; only commands forwarded before it run. This is the lost reply: the client cannot tell whether the command ran. |
@@ -1317,9 +1317,10 @@ state afresh when it begins, and again when the rule goes back to its
 own trigger. Turning a rule off, and any phase change that alters a
 rule's `match`, `trigger`, `scope` or `actions`, counts as a change of
 the rule: its actions stop applying to open event streams
-([SSE](#event-stream-sse-actions)) and its [refaults](#retry_after) end,
-as for any other edit. Connection-level parameters reach open
-connections within the poll interval, as for any edit.
+([SSE](#event-stream-sse-actions)), its [refaults](#retry_after) end and
+a `redis_delay` holding a command ends early, as for any other edit.
+Connection-level parameters reach open connections within the poll
+interval, as for any edit.
 
 **End of a run.** Every run ends once, with one of these results, and
 its rules are back as written in the same step:

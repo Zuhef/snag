@@ -1623,3 +1623,114 @@ func TestMySQLEquivalentSpec(t *testing.T) {
 		t.Fatal("client_tls change not seen")
 	}
 }
+
+// TestScenarioAttributionMySQL: statement and startup faults carry the
+// owner from the rule set that decided them, even once the next phase's
+// rule set is in place by Done; an action dropped at Done takes its owner
+// with it, and a statement left with none is a pass without an owner.
+func TestScenarioAttributionMySQL(t *testing.T) {
+	r := newMySQLRig(t, "")
+	cfg := r.load(`
+  - {name: e, proxy: db, actions: [{mysql_error: {preset: mysql_deadlock}}]}
+  - {name: d, proxy: db, match: {statement: '^update'}, actions: [{mysql_delay: {ms: 1}}]}
+  - {name: boot, proxy: db, actions: [{mysql_error: {preset: mysql_too_many_connections, phase: startup}}]}
+`)
+	phase := func(p string) *rules.RuleSet {
+		o := rules.OverlayRule{Enabled: true, Scenario: "s", ScenarioPhase: p}
+		rs, err := rules.CompileOverlay(cfg, rules.Overlay{"e": o, "boot": o}, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+	a, b := phase("a"), phase("b")
+	r.rs.Store(a)
+	if f := r.h.Startup(5); f == nil {
+		t.Fatal("no startup fault")
+	}
+	ev := r.only(t)
+	if fmt.Sprint(ev.Applied) != fmt.Sprint([]events.Applied{{Rule: "boot", Action: "mysql_error", Scenario: "s", ScenarioPhase: "a"}}) ||
+		ev.Scenario != "s" || ev.ScenarioPhase != "a" {
+		t.Fatalf("startup event %+v", ev)
+	}
+
+	r.addConn(6)
+	for _, c := range []struct {
+		name, sql string
+		out       mysql.Outcome
+		want      []events.Applied
+		sc        string
+	}{
+		{"applied", "UPDATE t SET a = 1", mysql.Outcome{Kind: mysql.OutcomeErrored, Errno: 1213, SQLState: "40001"},
+			[]events.Applied{{Rule: "e", Action: "mysql_error", Scenario: "s", ScenarioPhase: "a"}, {Rule: "d", Action: "mysql_delay"}}, "s"},
+		{"error not applied", "UPDATE t SET a = 1", mysql.Outcome{Kind: mysql.OutcomeReplied, NotApplied: true},
+			[]events.Applied{{Rule: "d", Action: "mysql_delay"}}, ""},
+		{"nothing left", "SELECT 1", mysql.Outcome{Kind: mysql.OutcomeReplied, NotApplied: true}, nil, ""},
+	} {
+		r.rs.Store(a)
+		f, tok := r.h.Statement(6, stmt(c.sql))
+		if f == nil || f.Error == nil {
+			t.Fatalf("%s: fault %+v", c.name, f)
+		}
+		r.rs.Store(b) // the next phase lands before the outcome is known
+		r.h.Done(tok, c.out)
+		ev := r.only(t)
+		rule := ""
+		if len(c.want) > 0 {
+			rule = c.want[0].Rule
+		}
+		if fmt.Sprint(ev.Applied) != fmt.Sprint(c.want) || ev.Rule != rule || ev.Scenario != c.sc ||
+			ev.ScenarioPhase != map[string]string{"s": "a"}[c.sc] {
+			t.Fatalf("%s: event %+v", c.name, ev)
+		}
+	}
+}
+
+// TestScenarioDelayMySQL: a delay decided in one phase stays in force when
+// the next phase keeps its rule as it is, and is cut when a phase changes
+// the rule's actions or turns it off.
+func TestScenarioDelayMySQL(t *testing.T) {
+	r := newMySQLRig(t, "")
+	cfg := r.load(`
+  - {name: d, proxy: db, enabled: false, actions: [{mysql_delay: {ms: 100}}]}
+`)
+	var prev *rules.RuleSet
+	phase := func(name string, on bool, ms int) *rules.RuleSet {
+		o := rules.OverlayRule{Enabled: on, Scenario: "s", ScenarioPhase: name}
+		if ms != 0 {
+			o.Override = &rules.RuleOverride{Actions: []rules.Action{{MySQLDelay: &rules.MySQLDelayAction{MS: ms}}}}
+		}
+		rs, err := rules.CompileOverlay(cfg, rules.Overlay{"d": o}, 1, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = rs
+		return rs
+	}
+	r.addConn(4)
+	for _, c := range []struct {
+		next string
+		on   bool
+		ms   int
+		want time.Duration
+	}{
+		{"same", true, 0, 100 * time.Millisecond},
+		{"changed", true, 50, 0},
+		{"off", false, 0, 0},
+	} {
+		prev = nil
+		r.rs.Store(phase("a", true, 0))
+		f, tok := r.h.Statement(4, stmt("SELECT 1"))
+		if f == nil || f.Delay != 100*time.Millisecond {
+			t.Fatalf("%s: fault %+v", c.next, f)
+		}
+		r.rs.Store(phase(c.next, c.on, c.ms))
+		if got := r.h.DelayActive(tok); got != c.want {
+			t.Fatalf("%s: DelayActive %v, want %v", c.next, got, c.want)
+		}
+		r.h.Done(tok, mysql.Outcome{Kind: mysql.OutcomeReplied})
+		if ev := r.only(t); ev.Scenario != "s" || ev.ScenarioPhase != "a" {
+			t.Fatalf("%s: event %+v", c.next, ev)
+		}
+	}
+}

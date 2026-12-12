@@ -1540,3 +1540,124 @@ func TestRedisEngineLive(t *testing.T) {
 		t.Fatalf("error events %+v", errs)
 	}
 }
+
+// TestScenarioAttributionRedis: command and startup faults carry the owner
+// from the rule set that decided them, even once the next phase's rule set
+// is in place by Done; an action dropped at Done takes its owner with it,
+// and a command left with none is a pass without an owner.
+func TestScenarioAttributionRedis(t *testing.T) {
+	r := newRedisRig(t, "", false)
+	cfg, err := rules.Load([]byte(fmt.Sprintf("seed: 11\n"+redisRigProxy, r.up.addr) + `rules:
+  - {name: e, proxy: cache, actions: [{redis_error: {code: READONLY}}]}
+  - {name: d, proxy: cache, match: {redis_command: set}, actions: [{redis_delay: {ms: 1}}]}
+  - {name: boot, proxy: cache, actions: [{redis_error: {code: LOADING, phase: startup}}]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase := func(p string) *rules.RuleSet {
+		o := rules.OverlayRule{Enabled: true, Scenario: "s", ScenarioPhase: p}
+		rs, err := rules.CompileOverlay(cfg, rules.Overlay{"e": o, "boot": o}, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rs
+	}
+	a, b := phase("a"), phase("b")
+	r.addConn(5)
+	r.rs.Store(a)
+	if f := r.h.Startup(5); f == nil {
+		t.Fatal("no startup fault")
+	}
+	ev := r.only(t)
+	if fmt.Sprint(ev.Applied) != fmt.Sprint([]events.Applied{{Rule: "boot", Action: "redis_error", Scenario: "s", ScenarioPhase: "a"}}) ||
+		ev.Scenario != "s" || ev.ScenarioPhase != "a" {
+		t.Fatalf("startup event %+v", ev)
+	}
+
+	r.addConn(6)
+	for _, c := range []struct {
+		name string
+		cmd  []string
+		out  redis.Outcome
+		want []events.Applied
+		sc   string
+	}{
+		{"applied", []string{"SET", "k", "v"}, redis.Outcome{Kind: redis.OutcomeSwapped},
+			[]events.Applied{{Rule: "e", Action: "redis_error", Scenario: "s", ScenarioPhase: "a"}, {Rule: "d", Action: "redis_delay"}}, "s"},
+		{"error not applied", []string{"SET", "k", "v"}, redis.Outcome{Kind: redis.OutcomeClosed, NotApplied: true},
+			[]events.Applied{{Rule: "d", Action: "redis_delay"}}, ""},
+		{"nothing left", []string{"GET", "k"}, redis.Outcome{Kind: redis.OutcomeClosed, NotApplied: true}, nil, ""},
+	} {
+		r.rs.Store(a)
+		info, keys := redisInfo(t, c.cmd...)
+		f, tok := r.h.Command(6, info, keys)
+		if f == nil || f.Error == nil {
+			t.Fatalf("%s: fault %+v", c.name, f)
+		}
+		r.rs.Store(b) // the next phase lands before the outcome is known
+		r.h.Done(tok, c.out)
+		ev := r.only(t)
+		rule, kind := "", events.KindPass
+		if len(c.want) > 0 {
+			rule, kind = c.want[0].Rule, events.KindFault
+		}
+		if fmt.Sprint(ev.Applied) != fmt.Sprint(c.want) || ev.Kind != kind || ev.Rule != rule || ev.Scenario != c.sc ||
+			ev.ScenarioPhase != map[string]string{"s": "a"}[c.sc] {
+			t.Fatalf("%s: event %+v", c.name, ev)
+		}
+	}
+}
+
+// TestScenarioDelayRedis: a delay decided in one phase stays in force when
+// the next phase keeps its rule as it is, and is cut when a phase changes
+// the rule's actions or turns it off.
+func TestScenarioDelayRedis(t *testing.T) {
+	r := newRedisRig(t, "", false)
+	cfg, err := rules.Load([]byte(fmt.Sprintf("seed: 11\n"+redisRigProxy, r.up.addr) + `rules:
+  - {name: d, proxy: cache, enabled: false, actions: [{redis_delay: {ms: 100}}]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prev *rules.RuleSet
+	phase := func(name string, on bool, ms int) *rules.RuleSet {
+		o := rules.OverlayRule{Enabled: on, Scenario: "s", ScenarioPhase: name}
+		if ms != 0 {
+			o.Override = &rules.RuleOverride{Actions: []rules.Action{{RedisDelay: &rules.RedisDelayAction{MS: ms}}}}
+		}
+		rs, err := rules.CompileOverlay(cfg, rules.Overlay{"d": o}, 1, prev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = rs
+		return rs
+	}
+	r.addConn(4)
+	info, keys := redisInfo(t, "GET", "k")
+	for _, c := range []struct {
+		next string
+		on   bool
+		ms   int
+		want time.Duration
+	}{
+		{"same", true, 0, 100 * time.Millisecond},
+		{"changed", true, 50, 0},
+		{"off", false, 0, 0},
+	} {
+		prev = nil
+		r.rs.Store(phase("a", true, 0))
+		f, tok := r.h.Command(4, info, keys)
+		if f == nil || f.Delay != 100*time.Millisecond {
+			t.Fatalf("%s: fault %+v", c.next, f)
+		}
+		r.rs.Store(phase(c.next, c.on, c.ms))
+		if got := r.h.DelayActive(tok); got != c.want {
+			t.Fatalf("%s: DelayActive %v, want %v", c.next, got, c.want)
+		}
+		r.h.Done(tok, redis.Outcome{Kind: redis.OutcomeReplied})
+		if ev := r.only(t); ev.Scenario != "s" || ev.ScenarioPhase != "a" {
+			t.Fatalf("%s: event %+v", c.next, ev)
+		}
+	}
+}

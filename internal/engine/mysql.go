@@ -239,14 +239,15 @@ func (h *mysqlHandler) decide(rs *rules.RuleSet, fired []rules.Fired, phase rule
 			default:
 				continue
 			}
-			tok.ev.Applied = append(tok.ev.Applied, events.Applied{Rule: fd.Rule.Name, Action: string(a.Kind())})
+			tok.ev.Applied = append(tok.ev.Applied, events.AppliedFrom(fd, a.Kind()))
 		}
 	}
 	if len(tok.ev.Applied) == 0 {
 		return nil
 	}
 	tok.ev.Kind = events.KindFault
-	tok.ev.Rule, tok.ev.Action = tok.ev.Applied[0].Rule, tok.ev.Applied[0].Action
+	a0 := tok.ev.Applied[0]
+	tok.ev.Rule, tok.ev.Action, tok.ev.Scenario, tok.ev.ScenarioPhase = a0.Rule, a0.Action, a0.Scenario, a0.ScenarioPhase
 	return &f
 }
 
@@ -321,9 +322,10 @@ func (h *mysqlHandler) Done(t mysql.Token, out mysql.Outcome) {
 	if out.NotApplied && tok.term >= 0 {
 		ev.Applied = append(ev.Applied[:tok.term:tok.term], ev.Applied[tok.term+1:]...)
 		if len(ev.Applied) == 0 {
-			ev.Kind, ev.Rule, ev.Action = events.KindPass, "", ""
+			ev.Kind, ev.Rule, ev.Action, ev.Scenario, ev.ScenarioPhase = events.KindPass, "", "", "", ""
 		} else {
-			ev.Rule, ev.Action = ev.Applied[0].Rule, ev.Applied[0].Action
+			a0 := ev.Applied[0]
+			ev.Rule, ev.Action, ev.Scenario, ev.ScenarioPhase = a0.Rule, a0.Action, a0.Scenario, a0.ScenarioPhase
 		}
 	}
 	// A refused ROLLBACK that the error asked for still answers with the

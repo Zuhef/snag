@@ -252,7 +252,7 @@ func (h *redisHandler) decide(rs *rules.RuleSet, fired []rules.Fired, phase rule
 			default:
 				continue
 			}
-			tok.ev.Applied = append(tok.ev.Applied, events.Applied{Rule: fd.Rule.Name, Action: string(k)})
+			tok.ev.Applied = append(tok.ev.Applied, events.AppliedFrom(fd, k))
 		}
 	}
 	if len(tok.ev.Applied) == 0 {
@@ -260,7 +260,8 @@ func (h *redisHandler) decide(rs *rules.RuleSet, fired []rules.Fired, phase rule
 	}
 	tok.kind = f.Kind
 	tok.ev.Kind = events.KindFault
-	tok.ev.Rule, tok.ev.Action = tok.ev.Applied[0].Rule, tok.ev.Applied[0].Action
+	a0 := tok.ev.Applied[0]
+	tok.ev.Rule, tok.ev.Action, tok.ev.Scenario, tok.ev.ScenarioPhase = a0.Rule, a0.Action, a0.Scenario, a0.ScenarioPhase
 	return &f
 }
 
@@ -347,9 +348,10 @@ func (h *redisHandler) Done(t redis.Token, out redis.Outcome) {
 		ev.Applied = append(ev.Applied[:tok.term:tok.term], ev.Applied[tok.term+1:]...)
 		ri.Error = ""
 		if len(ev.Applied) == 0 {
-			ev.Kind, ev.Rule, ev.Action = events.KindPass, "", ""
+			ev.Kind, ev.Rule, ev.Action, ev.Scenario, ev.ScenarioPhase = events.KindPass, "", "", "", ""
 		} else {
-			ev.Rule, ev.Action = ev.Applied[0].Rule, ev.Applied[0].Action
+			a0 := ev.Applied[0]
+			ev.Rule, ev.Action, ev.Scenario, ev.ScenarioPhase = a0.Rule, a0.Action, a0.Scenario, a0.ScenarioPhase
 		}
 	}
 	applied := tok.term >= 0 && !out.NotApplied
