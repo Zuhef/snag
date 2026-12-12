@@ -527,6 +527,32 @@ func TestTrackerChangeUser(t *testing.T) {
 	quit(t, cl, up, res)
 }
 
+// TestTrackerChangeUserSwitchPipelined: a query pipelined behind a
+// COM_CHANGE_USER that the server answers with an authentication switch
+// holds the client's answer to the switch behind it, so the exchange waits
+// until the server gives up.
+func TestTrackerChangeUserSwitchPipelined(t *testing.T) {
+	cl, up, res := cmdPhase(t, Options{}, deCaps)
+	cu := []byte("\x11bob\x00\x14" + strings.Repeat("s", 20) + "\x00\x2d\x00mysql_native_password\x00")
+	cl.Write(append(mysqltest.Packets(0, cu), mysqltest.Packets(0, []byte("\x03SELECT 1"))...))
+	if _, p := readPkt(t, up); !bytes.Equal(p, cu) {
+		t.Fatalf("server got % x", p)
+	}
+	writePkt(t, up, 1, append([]byte("\xfemysql_native_password\x00"), strings.Repeat("n", 20)+"\x00"...))
+	if seq, _ := readPkt(t, cl); seq != 1 {
+		t.Fatalf("switch at %d", seq)
+	}
+	writePkt(t, cl, 2, bytes.Repeat([]byte{'a'}, 20))
+	_ = up.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if b, err := up.Read(make([]byte, 64)); err == nil {
+		t.Fatalf("server got %d bytes during the switch", b)
+	}
+	up.Close()
+	expectEOF(t, cl, "client")
+	cl.Close()
+	result(t, res)
+}
+
 // TestTrackerChangeUserTLS runs COM_CHANGE_USER over a TLS upstream, where
 // the connection phase was renumbered: the command phase is not.
 func TestTrackerChangeUserTLS(t *testing.T) {

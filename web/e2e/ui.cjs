@@ -194,6 +194,22 @@ function redisCmd(port, args, re = /^(.*?)\r\n/s) {
   });
 }
 
+// Connects, sends nothing and resolves with every byte read until the
+// peer closes.
+function readUntilClose(port) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1');
+    const chunks = [];
+    s.setTimeout(5000, () => {
+      s.destroy();
+      reject(new Error(`port ${port} did not close`));
+    });
+    s.on('error', reject);
+    s.on('data', (d) => chunks.push(d));
+    s.on('close', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
 function apiClient(base, token) {
   return async function api(method, p, body) {
     const res = await fetch(base + p, {
@@ -958,6 +974,7 @@ async function main() {
   await page.getByRole('button', { name: 'Edit rule e2e-mysql' }).click();
   const myDlg = page.getByRole('dialog', { name: 'Edit rule e2e-mysql' });
   await myDlg.getByText('✓ Valid').waitFor();
+  assert((await myDlg.locator('optgroup[label="Postgres / MySQL"] option[value="mysql_error"]').count()) === 1, 'SQL actions grouped for "*"');
   const rollbacks = myDlg.getByLabel('Roll back the transaction (optional)');
   const closes = myDlg.getByLabel('Close the connection (optional)');
   assert((await rollbacks.nth(0).inputValue()) === 'false', 'explicit rollback: false shown as no');
@@ -983,23 +1000,116 @@ async function main() {
   await myCard.waitFor({ state: 'detached' });
   log('mysql rollback/close: false, true and unset saved from the form as given');
 
-  // A mysql proxy's client_tls survives an edit in the proxy dialog.
-  await api('POST', '/v1/proxies', {
-    name: 'e2e-db', protocol: 'mysql', listen: `127.0.0.1:${await freePort()}`, upstream: '127.0.0.1:1',
-    enabled: false, mysql: { client_tls: 'passthrough' },
-  });
-  await nav.getByText('e2e-db', { exact: true }).click();
+  // A mysql proxy from the dialog: client_tls passthrough round-trips
+  // through create and edit, and switching back to deny is saved.
+  const cfgProxy = async (n) => (await api('GET', '/v1/config')).proxies.find((p) => p.name === n);
+  const cfgRule = async (n) => (await api('GET', '/v1/config')).rules.find((r) => r.name === n);
+  const dbPort = await freePort();
+  await nav.getByRole('button', { name: '+ Add' }).click();
+  const mpDlg = page.getByRole('dialog', { name: 'Add proxy' });
+  await mpDlg.getByLabel('Name', { exact: true }).fill('mydb');
+  await mpDlg.getByLabel('Protocol').selectOption('mysql');
+  assert((await mpDlg.getByLabel('Listen', { exact: true }).getAttribute('placeholder')) === '127.0.0.1:13306', 'mysql listen hint');
+  await mpDlg.getByLabel('Listen', { exact: true }).fill(`127.0.0.1:${dbPort}`);
+  await mpDlg.getByLabel('Upstream', { exact: true }).fill('127.0.0.1:1');
+  await mpDlg.getByLabel('Client TLS (MySQL)').selectOption('passthrough');
+  await mpDlg.getByRole('button', { name: 'Create proxy' }).click();
+  await mpDlg.waitFor({ state: 'hidden' });
+  let mp = await cfgProxy('mydb');
+  assert(mp.protocol === 'mysql' && mp.mysql?.client_tls === 'passthrough' && !mp.pg, `mysql proxy as created: ${JSON.stringify(mp)}`);
+  await nav.getByText('mydb', { exact: true }).click();
   await page.getByRole('button', { name: 'Edit proxy' }).click();
-  const dbDlg = page.getByRole('dialog', { name: 'Edit proxy e2e-db' });
-  assert((await dbDlg.getByLabel('Client TLS (MySQL)').inputValue()) === 'passthrough', 'mysql client_tls shown');
-  await dbDlg.getByRole('button', { name: 'Save proxy' }).click();
-  await dbDlg.waitFor({ state: 'hidden' });
-  const db = await api('GET', '/v1/proxies/e2e-db');
-  assert(db.mysql?.client_tls === 'passthrough' && !db.pg, `mysql client_tls after a dialog save: ${JSON.stringify(db)}`);
-  await api('DELETE', '/v1/proxies/e2e-db');
-  await nav.getByText('e2e-db', { exact: true }).waitFor({ state: 'hidden' });
+  const mpEdit = page.getByRole('dialog', { name: 'Edit proxy mydb' });
+  assert((await mpEdit.getByLabel('Client TLS (MySQL)').inputValue()) === 'passthrough', 'mysql client_tls shown');
+  await mpEdit.getByRole('button', { name: 'Save proxy' }).click();
+  await mpEdit.waitFor({ state: 'hidden' });
+  mp = await cfgProxy('mydb');
+  assert(mp.mysql?.client_tls === 'passthrough' && !mp.pg, `mysql client_tls after a dialog save: ${JSON.stringify(mp)}`);
+  await page.getByRole('button', { name: 'Edit proxy' }).click();
+  await mpEdit.getByLabel('Client TLS (MySQL)').selectOption('deny');
+  await mpEdit.getByRole('button', { name: 'Save proxy' }).click();
+  await mpEdit.waitFor({ state: 'hidden' });
+  mp = await cfgProxy('mydb');
+  assert(mp.mysql?.client_tls === 'deny' && !mp.pg, `mysql deny after a dialog save: ${JSON.stringify(mp)}`);
+  log('mysql proxy client_tls round-trips through the proxy dialog');
+
+  // A MySQL preset opens on its own tab for a mysql proxy and keeps
+  // rollback and close unset, so the preset's values apply.
+  await page.getByRole('button', { name: 'From preset…' }).click();
+  await presetDlg.getByRole('tab', { name: 'MySQL', selected: true }).waitFor();
+  await presetDlg.getByRole('button', { name: /mysql_deadlock \(1213\)/ }).click();
+  const myPresetProxy = presetDlg.getByLabel('Apply to proxy');
+  const myProxyOpts = (await myPresetProxy.locator('option').allTextContents()).map((t) => t.trim());
+  assert(myProxyOpts.includes('mydb (mysql)') && myProxyOpts.includes('cache (redis, not compatible)'), `mysql preset proxies: ${myProxyOpts}`);
+  assert((await myPresetProxy.inputValue()) === 'mydb', 'mysql proxy chosen for a MySQL preset');
+  await presetDlg.getByRole('button', { name: 'Create rule' }).click();
+  await presetDlg.waitFor({ state: 'hidden' });
+  let md = await cfgRule('mysql-deadlock');
+  assert(md.proxy === 'mydb' && !md.match && require('node:util').isDeepStrictEqual(md.actions, [{ mysql_error: { preset: 'mysql_deadlock' } }]), `mysql preset rule: ${JSON.stringify(md)}`);
+  const mdCard = page.locator('article[data-rule="mysql-deadlock"]');
+  await mdCard.getByText('mysql error mysql_deadlock').waitFor();
+  log('mysql preset applied');
+
+  // Editing the message leaves rollback and close out of the saved rule.
+  await page.getByRole('button', { name: 'Edit rule mysql-deadlock' }).click();
+  const mdDlg = page.getByRole('dialog', { name: 'Edit rule mysql-deadlock' });
+  await mdDlg.getByText('✓ Valid').waitFor();
+  await mdDlg.getByLabel('Preset').locator('option', { hasText: 'mysql_deadlock (1213)' }).waitFor({ state: 'attached' });
+  assert((await mdDlg.locator('optgroup[label="MySQL"] option[value="mysql_error"]').count()) === 1, 'MySQL actions offered');
+  assert((await mdDlg.locator('optgroup[label="Postgres"], optgroup[label="Redis"]').count()) === 0, 'other protocols offered on a mysql proxy');
+  assert((await mdDlg.getByLabel('SQL statement regexp').count()) === 1, 'statement match offered on a mysql proxy');
+  assert((await mdDlg.getByLabel('Path glob').count()) === 0, 'HTTP match fields hidden on a mysql proxy');
+  await mdDlg.getByLabel('Message (optional)').fill('e2e deadlock');
+  await mdDlg.getByText('✓ Valid').waitFor();
+  await shot('rule-form-mysql');
+  await mdDlg.getByRole('button', { name: 'Save rule' }).click();
+  await mdDlg.waitFor({ state: 'hidden' });
+  md = await cfgRule('mysql-deadlock');
+  assert(require('node:util').isDeepStrictEqual(md.actions, [{ mysql_error: { preset: 'mysql_deadlock', message: 'e2e deadlock' } }]), `mysql message edit: ${JSON.stringify(md.actions)}`);
+  // An explicit rollback: false survives a later edit of another field.
+  await page.getByRole('button', { name: 'Edit rule mysql-deadlock' }).click();
+  await mdDlg.getByText('✓ Valid').waitFor();
+  await mdDlg.getByLabel('Roll back the transaction (optional)').selectOption('false');
+  await mdDlg.getByRole('button', { name: 'Save rule' }).click();
+  await mdDlg.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Edit rule mysql-deadlock' }).click();
+  await mdDlg.getByText('✓ Valid').waitFor();
+  assert((await mdDlg.getByLabel('Roll back the transaction (optional)').inputValue()) === 'false', 'rollback: false shown as no');
+  await mdDlg.getByLabel('Message (optional)').fill('e2e deadlock 2');
+  await mdDlg.getByRole('button', { name: 'Save rule' }).click();
+  await mdDlg.waitFor({ state: 'hidden' });
+  md = await cfgRule('mysql-deadlock');
+  assert(
+    require('node:util').isDeepStrictEqual(md.actions, [{ mysql_error: { preset: 'mysql_deadlock', message: 'e2e deadlock 2', rollback: false } }]),
+    `mysql rollback: false after an edit: ${JSON.stringify(md.actions)}`,
+  );
+  await api('DELETE', '/v1/rules/mysql-deadlock');
+  await mdCard.waitFor({ state: 'detached' });
+  log('mysql preset rule edited: rollback absent, then an explicit false kept');
+
+  // A startup-phase mysql_error answers before the greeting, with no
+  // upstream; its event shows the errno in the log and the drawer.
+  await api('POST', '/v1/rules', { name: 'mydb-full', proxy: 'mydb', actions: [{ mysql_error: { preset: 'mysql_too_many_connections' } }] });
+  const fullPkt = await readUntilClose(dbPort);
+  assert(fullPkt.length > 6 && fullPkt[4] === 0xff && fullPkt.readUInt16LE(5) === 1040, `startup error packet: ${fullPkt.toString('hex')}`);
+  await page.getByRole('tab', { name: 'Request log' }).click();
+  const mRow = page.locator('button.row', { hasText: 'mydb-full' }).first();
+  await mRow.waitFor();
+  assert((await mRow.locator('.st.err').textContent()).trim() === '1040', 'mysql startup errno shown as an error');
+  await mRow.click();
+  const mEv = page.getByRole('dialog', { name: /^Event #\d+$/ });
+  await mEv.getByText('mysql command').waitFor();
+  const mFields = await mEv.locator('.fields').textContent();
+  assert(/mysql command\s*startup/.test(mFields) && /mysql errno\s*1040(?!\d)/.test(mFields), `mysql detail: ${mFields}`);
+  await shot('event-mysql');
+  await mEv.getByRole('button', { name: 'Close dialog' }).click();
+  await mEv.waitFor({ state: 'hidden' });
+  await page.getByRole('tab', { name: 'Rules' }).click();
+  await api('DELETE', '/v1/rules/mydb-full');
+  await api('DELETE', '/v1/proxies/mydb');
+  await nav.getByText('mydb', { exact: true }).waitFor({ state: 'hidden' });
   await nav.getByText('web', { exact: true }).click();
-  log('mysql proxy client_tls kept by the proxy dialog');
+  log('mysql startup error event shown in the log and the drawer');
 
   // 9. Traffic: events in the log, charts update.
   await page.getByRole('tab', { name: 'Request log' }).click();

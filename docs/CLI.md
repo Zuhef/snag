@@ -392,6 +392,7 @@ snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis|mysql --listen ADDR
 | `--tls-ca-file` | PEM file of CA certificates for the upstream. |
 | `--tls-insecure-skip-verify` | Do not verify the upstream certificate (dangerous). |
 | `--pg-client-tls` | pg only: `deny` (default) or `passthrough`. |
+| `--mysql-client-tls` | mysql only: `deny` (default) or `passthrough`. |
 
 ```
 $ snag proxy add --name db --protocol pg --listen :15432 --upstream 127.0.0.1:5432
@@ -399,7 +400,13 @@ added proxy db (pg) 127.0.0.1:15432 -> 127.0.0.1:5432 [listening]
 $ snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream
 $ snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379
 added proxy cache (redis) 127.0.0.1:16379 -> 127.0.0.1:6379 [listening]
+$ snag proxy add --name mydb --protocol mysql --listen :13306 --upstream 127.0.0.1:3306
+added proxy mydb (mysql) 127.0.0.1:13306 -> 127.0.0.1:3306 [listening]
 ```
+
+The client TLS mode of a pg or mysql proxy shows only in `snag proxy ls
+--json`, as `client_tls` in its `pg` or `mysql` object. `--mysql-client-tls` on another
+protocol fails with `mysql: only valid for protocol mysql`.
 
 ### snag proxy ls
 
@@ -490,6 +497,9 @@ $ snag rule add --name ro --proxy cache --match redis_category=write --action re
 $ snag rule add --name cold --proxy cache --match redis_command=get --match 'redis_key=session:*' --action redis_miss
 added rule cold on cache: on, trigger always, actions redis_miss
 $ snag rule add --name lost --proxy cache --match 'redis_command=incr*' --action redis_drop
+$ snag rule add --name dl --proxy mydb --match 'statement=^\s*update' --action mysql_error.preset=mysql_deadlock
+added rule dl on mydb: on, trigger always, actions mysql_error
+$ snag rule add --name slow-sql --proxy mydb --action mysql_delay.ms=500
 $ snag rule add -f rule.yaml
 ```
 
@@ -538,6 +548,10 @@ $ snag rule set slow-4th trigger.percent=10
 updated rule slow-4th: on, trigger percent=10, actions delay
 $ snag rule set flaky trigger.percent=20 'match.path=/v2/*'
 $ snag rule set pgfail 'actions[0].pg_error.sqlstate=40001'
+$ snag rule set mysql-deadlock 'actions[0].mysql_error.message=Deadlock found'
+updated rule mysql-deadlock: on, trigger always, actions mysql_error
+$ snag rule set mysql-deadlock 'actions[0].mysql_error.rollback=false'
+$ snag rule set mysql-deadlock 'actions[0].mysql_error.rollback=null'
 $ snag rule set flaky enabled=false
 $ snag rule set flaky ttl=30m
 updated rule flaky: off, trigger percent=20, actions abort, expires 2026-12-09T18:00:00.000Z
@@ -563,10 +577,11 @@ snag rule off NAME...    # alias: disable
 snag preset ls [--json]
 ```
 
-Alias `list`. Prints four tables: network profiles (RTT and down/up
+Alias `list`. Prints five tables: network profiles (RTT and down/up
 Kbps), HTTP presets (trigger, actions, description), Postgres presets
-(SQLSTATE, phase, severity, description) and Redis presets (error code,
-phase, suggested match, description). The values are listed in
+(SQLSTATE, phase, severity, description), Redis presets (error code,
+phase, suggested match, description) and MySQL presets (errno, SQLSTATE,
+phase, rollback, close, description; `-` for an empty or false value). The values are listed in
 [CONFIG.md](CONFIG.md#presets).
 
 ```
@@ -581,6 +596,19 @@ redis_noreplicas   NOREPLICAS  command  redis_category=write    min-replicas-to-
 redis_noscript     NOSCRIPT    command  redis_command=evalsha*  Script cache flushed or server restarted
 redis_noauth       NOAUTH      command  -                       Password set or rotated on the server
 redis_max_clients  ERR         startup  -                       maxclients reached; connection refused
+
+MYSQL                        ERRNO  SQLSTATE  PHASE      ROLLBACK  CLOSE  DESCRIPTION
+mysql_deadlock               1213   40001     statement  true      -      Tests retry logic; the transaction is rolled back
+mysql_lock_wait_timeout      1205   HY000     statement  -         -      Only the statement fails, as with the default innodb_rollback_on_timeout=OFF; set rollback: true to model ON
+mysql_duplicate_entry        1062   23000     statement  -         -      App-level conflict handling
+mysql_table_full             1114   HY000     statement  -         -      Disk or table size limit reached
+mysql_read_only              1290   HY000     statement  -         -      Writes hitting a replica after failover
+mysql_read_only_transaction  1792   25006     statement  -         -      Writes inside START TRANSACTION READ ONLY
+mysql_query_interrupted      1317   70100     statement  -         -      KILL QUERY from an operator or tool
+mysql_max_execution_time     3024   HY000     statement  -         -      max_execution_time reached by a SELECT
+mysql_server_shutdown        1053   08S01     statement  -         true   Failover / restart mid-session; the connection is closed
+mysql_too_many_connections   1040   -         startup    -         -      max_connections reached; connection refused
+mysql_host_not_allowed       1130   -         startup    -         -      Account host mismatch; connection refused
 ```
 
 ### snag preset apply
@@ -612,7 +640,22 @@ scope: rule
 actions:
     - redis_error:
         preset: redis_readonly
+$ snag preset apply mysql_deadlock --proxy mydb
+added rule mysql-deadlock on mydb: on, trigger always, actions mysql_error
+$ snag rule get mysql-deadlock
+name: mysql-deadlock
+proxy: mydb
+enabled: true
+scope: rule
+actions:
+    - mysql_error:
+        preset: mysql_deadlock
 ```
+
+A MySQL preset rule stores only the preset name: `rollback` and `close`
+stay absent, so the preset's values apply, until you set them (`snag rule
+set mysql-deadlock 'actions[0].mysql_error.rollback=false'`); `null`
+removes the key again.
 
 ## snag panic
 
@@ -910,6 +953,27 @@ $ snag log --proxy cache --kind fault --limit 3
 $ snag log --proxy cache --kind pass --limit 2
 17:43:19.086 pass       cache conn=4 req=3 get dur=0.2ms redis=keys:1,key:user\x207
 17:43:19.089 pass       cache conn=5 req=4 unknown dur=0.2ms redis=passthrough:inline
+```
+
+A MySQL statement has no method or path, and `mysql=` lists the parts of
+the event's `mysql` object that are set, in this order: `command`
+(`query`, `execute` or `startup`), `errno` (the error the client got in
+place of a faulted statement), `rollback:true` (snag decided to
+roll the transaction back before the error) and `skipped` (why a `mysql_error` was
+not applied: `long_data`, `bind_budget` or `unclassified`). The SQLSTATE
+is the `sqlstate=` part before it. With `log.mysql_statements` the
+normalized statement follows; without it the line ends at the `mysql=`
+part. A startup fault has no request ID and ends with `startup`.
+`--json` carries the `mysql` object.
+
+```
+$ snag log --proxy mydb --kind fault
+08:23:02.378 fault      mydb conn=1 [tmc/mysql_error] mysql=command:startup,errno:1040 startup
+08:23:02.394 fault      mydb conn=4 req=4 [dl/mysql_error] sqlstate=40001 dur=0.2ms mysql=command:query,errno:1213,rollback:true UPDATE orders SET qty = ? WHERE id = ?
+$ snag log --proxy mydb --kind pass --limit 3
+08:23:02.394 pass       mydb conn=4 req=3 dur=0.3ms mysql=command:query select @@version_comment limit ?
+08:23:02.402 pass       mydb conn=6 req=5 dur=0.3ms mysql=command:query select @@version_comment limit ?
+08:23:02.402 pass       mydb conn=6 req=6 dur=0.3ms mysql=command:query,skipped:unclassified CACHE INDEX orders IN DEFAULT
 ```
 
 ## snag export

@@ -148,7 +148,7 @@
       </div>
       <div class="field">
         <label for={ids.listen}>Listen</label>
-        <input id={ids.listen} type="text" bind:value={listen} placeholder={protocol === 'redis' ? '127.0.0.1:16379' : '127.0.0.1:18080'} required spellcheck="false" aria-invalid={!!fe('listen')} />
+        <input id={ids.listen} type="text" bind:value={listen} placeholder={protocol === 'redis' ? '127.0.0.1:16379' : protocol === 'mysql' ? '127.0.0.1:13306' : '127.0.0.1:18080'} required spellcheck="false" aria-invalid={!!fe('listen')} />
         {#if fe('listen')}<span class="field-error">{fe('listen')}</span>{:else if listenHint}<span class="hint">{listenHint}</span>{:else}<span class="hint">A bare :port binds 127.0.0.1.</span>{/if}
       </div>
       <div class="field">

@@ -83,6 +83,11 @@
     if (rd?.error) r.push(['redis error', rd.error]);
     if (rd?.reply) r.push(['redis reply', rd.reply]);
     if (rd?.passthrough) r.push(['redis passthrough', rd.passthrough]);
+    const my = e.mysql;
+    if (my?.command) r.push(['mysql command', my.command]);
+    if (my?.errno) r.push(['mysql errno', String(my.errno)]);
+    if (my?.rollback) r.push(['mysql rollback', 'yes']);
+    if (my?.skipped) r.push(['mysql skipped', my.skipped]);
     return r;
   });
 

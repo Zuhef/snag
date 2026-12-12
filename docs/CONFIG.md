@@ -35,7 +35,7 @@ snag: bad.yaml: 5 problem(s)
 - [match](#match)
 - [trigger](#trigger)
 - [scope](#scope)
-- [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions), [Redis](#redis-actions)
+- [actions](#actions): [connection](#connection-actions-l4), [HTTP and gRPC](#http-and-grpc-actions), [Postgres](#postgres-actions), [Redis](#redis-actions), [MySQL](#mysql-actions)
 - [Presets](#presets)
 - [expect](#expect) (checks of `snag run`)
 - [scenarios](#scenarios) (timelines of rule phases)
@@ -74,7 +74,7 @@ snag: bad.yaml: 5 problem(s)
   1048576 bytes)`.
 - `snag export` and `GET /v1/config` write the config back with defaults
   filled in (`version`, `seed`, `api.listen`, `log.max_body_bytes`, `scope`,
-  `enabled`, `pg.client_tls`, and `retry_after.statuses`, `source` and
+  `enabled`, `pg.client_tls`, `mysql.client_tls`, and `retry_after.statuses`, `source` and
   `max_keys` when the `retry_after` block is present). The output loads
   again unchanged.
 
@@ -84,7 +84,7 @@ snag: bad.yaml: 5 problem(s)
 version: 1
 seed: 42
 api: { listen: 127.0.0.1:8475 }
-log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, redis_keys: false, file: "" }
+log: { capture_bodies: false, max_body_bytes: 4096, pg_statements: false, redis_keys: false, mysql_statements: false, file: "" }
 proxies: []     # see proxies below
 rules: []       # see rules below
 retry_after: {} # optional; see retry_after below (checks clients honour Retry-After)
@@ -105,7 +105,7 @@ expect: {}      # optional; see expect below (only snag run evaluates it)
 How the seed is used: every rule has its own random generator seeded with
 `fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
 jitter and body corruption use a generator seeded from the seed and the
-request ID, and connection shaping and `redis_delay` jitter use one
+request ID, and connection shaping and `redis_delay` and `mysql_delay` jitter use one
 seeded from the seed and the connection ID. With the same seed, the same traffic in the same order gets
 the same decisions.
 
@@ -123,10 +123,11 @@ the same decisions.
 | `max_body_bytes` | int | `4096` | Cap for each captured side, in bytes. `0..67108864` (64 MiB). `0` means the default. Retained bodies are also bounded in total (see README, Limitations): with a raised cap, older events may carry `body: {"truncated": true}` with no `before`/`after`. `GET /v1/log` answers (dashboard, TUI, `snag log`) are also limited to 32 MiB of JSON, in which bodies can take up to six times their size, so there too older events may show the placeholder. |
 | `pg_statements` | bool | `false` | Record Postgres statement text in the event `detail`, normalized: string and numeric literals become `?`, comments are dropped, whitespace is collapsed, at most 200 characters. |
 | `redis_keys` | bool | `false` | Record the first examined key of each Redis command in the event (`redis.key`), escaped (bytes outside printable ASCII, and the backslash, become `\xNN`) and cut to at most 200 bytes. Keys are your application's data. Without it, a Redis event records only the command name (`unknown` for a command snag's table does not know) and the number of keys, never an argument or a reply. |
+| `mysql_statements` | bool | `false` | Record MySQL statement text in the event `detail`, normalized: literals (LOCAL INFILE file names included) become `?`, comments (executable `/*!...*/` ones included) are dropped, whitespace is collapsed, at most 200 characters. From a quoted literal holding a backslash, or from any token holding a non-ASCII byte, the rest of the statement is one `?`. Without it, a MySQL event records no statement text. Nothing from the login (user, database, connection attributes, authentication data) and no statement parameter value is ever recorded. |
 | `file` | path | `""` | Append every event as one JSON object per line to this file (created with mode 0600; an existing file is narrowed to 0600). `""` disables. On Unix snag refuses to start if the path is a symbolic link, a FIFO, socket or device (other than `/dev/null`), a file owned by another user, or a file with more than one hard link. The file must be one you trust: a config that names any of your files (for example a shell startup file) makes snag append event text to it. Read once at start: changing it at runtime has no effect until snag restarts. If the writer falls behind, events are dropped from the file only (counted in `snag_sink_dropped_total`). |
 
-`capture_bodies`, `max_body_bytes`, `pg_statements` and `redis_keys` can
-be changed at runtime.
+`capture_bodies`, `max_body_bytes`, `pg_statements`, `redis_keys` and
+`mysql_statements` can be changed at runtime.
 
 ## proxies
 
@@ -156,11 +157,12 @@ proxies:
 | `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
 | `max_conns` | int | `0` | Maximum concurrent client connections, `0..1000000`. `0` means unlimited. A connection over the limit is closed at once and produces an `error` event. |
 | `enabled` | bool | `true` | `false` means no listener: connections are refused by the OS ("down"). |
-| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` passthrough, where it relays it); a `redis` proxy closes a connection whose first byte starts a TLS handshake, with an `error` event. |
+| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` and `mysql` passthrough, where it relays it); a `redis` proxy closes a connection whose first byte starts a TLS handshake, with an `error` event. |
 | `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
 | `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
 | `pg.client_tls` | string | `deny` | `pg` proxies only. `deny`: answer the client's SSLRequest and GSSENCRequest with "no", so the session is plaintext between client and snag and statements can be inspected. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
+| `mysql.client_tls` | string | `deny` | `mysql` proxies only. `deny`: the server's greeting is passed on without the TLS capability, so the session is plaintext between client and snag and statements can be inspected; a client that asks for TLS anyway is refused. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
 
 Validation:
 
@@ -168,12 +170,24 @@ Validation:
   `tls.upstream: true`.
 - `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
   be combined with `tls.upstream: true`.
+- `mysql` is only valid on `protocol: mysql`. `mysql.client_tls:
+  passthrough` cannot be combined with `tls.upstream: true`.
 - On `grpc` proxies, upstream TLS negotiates HTTP/2 (ALPN `h2`). On `pg`
   proxies, snag sends SSLRequest upstream, requires the server to accept and
   never falls back to plaintext. On `redis` proxies, snag dials the
   upstream (and runs the TLS handshake) only once the client has sent its
   first byte, so an unreachable upstream shows as an `error` event on the
-  first command, and a port probe never opens a server connection.
+  first command, and a port probe never opens a server connection. On
+  `mysql` proxies, snag sends the server an SSLRequest after the client's
+  login response, requires the server to accept and never falls back to
+  plaintext; a server without TLS, or a failed handshake, refuses the
+  client with `ERROR 1043` naming the reason. The certificate must name
+  the host in its Subject Alternative Names: the certificates mysqld and
+  MariaDB generate for themselves name none, so give the server one that
+  does (or set `insecure_skip_verify: true`). `caching_sha2_password`
+  full authentication cannot pass a TLS upstream from a plaintext client
+  (see [Pointing an application at
+  snag](../README.md#pointing-an-application-at-snag)).
 
 Changing a proxy at runtime restarts only that proxy's listener. Its
 in-flight connections get 2 seconds to finish. Changing rules never
@@ -215,10 +229,11 @@ rules:
 
 Phases. Every action runs in one phase: `conn` (once per client connection:
 the connection-level actions), `request` (once per HTTP request or gRPC
-call), `statement` (once per Postgres statement execution), `command`
+call), `statement` (once per Postgres statement execution and once per
+inspected MySQL statement execution), `command`
 (once per inspected Redis command) or `startup` (once per Postgres
 connection startup, before authentication completes, and once per
-accepted Redis connection, before anything is read from it).
+accepted Redis or MySQL connection, before anything is read from it).
 All actions of a rule must run in the same phase. Split a rule in two to
 combine, say, `latency` and `abort`. Match fields and triggers that need
 another phase are errors.
@@ -309,7 +324,7 @@ All fields are optional. All set fields must match (AND).
 | `redis_command` | redis | Case-insensitive glob on the command name as Redis names it: lower-case, with `\|` between a command and its subcommand (`get`, `config\|set`, `client\|kill`). A command snag's table does not know is matched by its own lower-cased name. Printable ASCII without spaces only. |
 | `redis_key` | redis | Case-sensitive glob; matches when any examined key of the command matches (at most 64 keys, all within the first 64 KiB of the command). A command without keys never matches. Each byte that is not valid UTF-8 counts as one character for `?`, and a literal U+FFFD in the pattern matches any such byte. |
 | `redis_category` | redis | One Redis ACL category, without `@` (`write`, `read`, `string`, ...): the command must belong to it. A command snag's table does not know belongs to none. The categories are those of Redis 7.0: `admin`, `bitmap`, `blocking`, `connection`, `dangerous`, `fast`, `geo`, `hash`, `hyperloglog`, `keyspace`, `list`, `pubsub`, `read`, `scripting`, `set`, `slow`, `sortedset`, `stream`, `string`, `transaction`, `write`. |
-| `statement` | pg | Go RE2 regular expression, matched case-insensitively against the statement text (a simple-protocol Query, or the Parse of the prepared statement being executed). Unanchored: use `^` to anchor. At most 4096 bytes. Only the first 16 KiB of a statement are matched (cut back to a UTF-8 character boundary); on longer statements `$`, `\z` and `\b` see the cut point as the end of the text, and text after it never matches. The distinct statement patterns of a config share limits on length, wide character ranges and compiled size (see [Limits](#limits)). |
+| `statement` | pg, mysql | Go RE2 regular expression, matched case-insensitively against the statement text (Postgres: a simple-protocol Query, or the Parse of the prepared statement being executed; MySQL: a COM_QUERY's whole text, multi-statements included, or the text the executed statement was prepared from). Unanchored: use `^` to anchor. At most 4096 bytes. Only the first 16 KiB of a statement are matched (cut back to a UTF-8 character boundary); on longer statements `$`, `\z` and `\b` see the cut point as the end of the text, and text after it never matches. The distinct statement patterns of a config share limits on length, wide character ranges and compiled size (see [Limits](#limits)). |
 | `direction` | any (conn phase only) | `up` (client to upstream), `down` or `both`. Not a filter: it sets the default direction of `latency`, `bandwidth`, `limit_data` and `corrupt_bytes` actions that do not set their own, and the direction of `slicer` and `stall`. Default `both`. |
 
 Globs: `*` matches any run of characters (including none and including
@@ -378,6 +393,16 @@ await their replies on one connection (it depends on how fast replies
 arrive), when a `redis_delay` ends early because panic mode turned on or
 its rule went away, and decisions abandoned when the server sends a reply
 snag did not expect.
+On MySQL connections: startup-phase rules are decided when a connection
+is accepted, so port probes and pool warm-up connections consume their
+counts; whether an execute of a prepared statement is inspected at all
+depends on the connection's history (statements forgotten when its table
+is full, saved parameter types, long data), and a command that switches
+the connection to a plain relay stops its events, so later counters
+shift; whether the client sees the injected error or an error of the
+server's own depends on the server; and a `mysql_delay` ends early when
+panic mode turns on or its rule changes or goes away (a scenario phase
+change included), at a moment that depends on timing.
 
 Counting triggers (`every_nth`, `first_n`, `after_n`) count only events
 that pass the rule's proxy, protocol, phase and match checks, in the
@@ -409,7 +434,7 @@ bucket used by `rate_limit`.
 | Scope | Counter |
 |---|---|
 | `rule` | one counter for everything the rule sees (default) |
-| `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres, the command name for Redis (`get`, `config\|set`; every command snag's table does not know shares the route `unknown`). Only for request-, statement- and command-phase rules. |
+| `route` | one counter per route: `METHOD /path` for HTTP, `/pkg.Service/Method` for gRPC, the statement fingerprint for Postgres and MySQL, the command name for Redis (`get`, `config\|set`; every command snag's table does not know shares the route `unknown`). Only for request-, statement- and command-phase rules. |
 | `connection` | one counter per client connection |
 
 Route and connection counters (and `rate_limit` buckets) are bounded: a
@@ -446,8 +471,8 @@ fresh delay under the new values, counted from when it was read, and is
 released at the earlier of the old and the new time; a `slicer` pause or a
 `slow_close` in progress ends early when its value is lowered or removed.
 Changes are noticed within the poll interval. Raising a value never
-extends a delay already under way. With `pg` `client_tls: passthrough`
-these are the only actions allowed.
+extends a delay already under way. With `pg` or `mysql` `client_tls:
+passthrough` these are the only actions allowed.
 
 | Action | Parameters | Effect |
 |---|---|---|
@@ -851,6 +876,103 @@ How errors are injected without desynchronizing the client, and what the
 server records of it, is described under
 [Limitations](../README.md#limitations).
 
+### MySQL actions
+
+Phase `statement` (once per inspected statement execution: each COM_QUERY
+that arrives in one packet of less than 16 MiB, and each execute of a
+prepared statement whose text snag holds) or, for `mysql_error`, `startup`
+(once per accepted connection, before the upstream is dialed). Protocol
+`mysql` only.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `mysql_error` | `errno` (1..65534, except the client library errors 2000..2999), `sqlstate` (5 characters `[0-9A-Z]`, not class `00` or `01`; statement phase only), `message` (at most 512 bytes of UTF-8 text without control characters), `phase` (`statement` or `startup`), `rollback` and `close` (`true` or `false`; statement phase only), `preset` (a MySQL preset name) | Statement phase: the client gets an error with this errno, SQLSTATE and message in the statement's place, and the statement does not run. snag sends the server a `SIGNAL` instead of the statement, so the server itself fails at that point and its diagnostics area holds the error. `rollback: true` ends the open transaction first, as a deadlock does; `close: true` answers the statement itself, without sending anything to the server, and then closes both connections (the server then rolls back an open transaction). Startup phase: the error is sent in place of the server's greeting as soon as the connection is accepted and the connection closes; the upstream is never dialed. |
+| `mysql_delay` | `ms`, `jitter_ms` (default 0) | Holds the statement, and every statement pipelined after it on the connection, before forwarding it. The wait ends early when panic mode turns on or the rule is changed, disabled, deleted or expires. |
+| `mysql_terminate` | none | Both connections close at once. The statement is not sent, so the server rolls back an open transaction, and the client reports a lost connection (`ERROR 2013` from the mysql client, `2006` from PHP's mysqlnd). |
+
+`mysql_error` needs `errno` or `preset`. A preset fills `errno`,
+`sqlstate`, `message`, `phase`, `rollback` and `close`. Fields you set
+yourself win, so `rollback: false` turns off the rollback of
+`mysql_deadlock`. Leave `rollback` and `close` out to take the preset's
+value: they are written back (`GET /v1/config`, `snag export`) only when
+set. Without a preset: phase `statement`, SQLSTATE `HY000`, message
+`simulated error injected by snag`, no rollback and no close. An error at
+phase `startup` carries no SQLSTATE, and `rollback` and `close` are
+refused there, even as `false`. `mysql_delay` and `mysql_terminate` run in
+phase `statement` only, so a startup rule holds only `mysql_error`
+actions and no `statement` match. Validation refuses, for example:
+
+```
+rules[0].actions[0].mysql_error.errno: 2000-2999 are client library errors that a server never sends; use mysql_terminate for a lost connection (2013)
+rules[1].actions[0].mysql_error.sqlstate: an ERR sent before the handshake carries no SQLSTATE
+rules[2].match.statement: needs phase statement, but the rule's actions run in phase startup
+rules[3].actions[0].mysql_error.sqlstate: class 00 is success and class 01 a warning; neither is an error
+```
+
+Before the `SIGNAL`, snag sends `ROLLBACK` for a COMMIT or when
+`rollback: true` is set, and `COMMIT` for a statement that commits
+implicitly (DDL and the like), so the transaction ends as it would have.
+A `mysql_error` is not applied, and the event's `mysql.skipped` says why,
+to a statement whose effect on the transaction snag cannot tell from its
+text unless `rollback: true` is set (`unclassified`), to an execute that
+sent long data (`long_data`), and to one whose parameter types snag would
+have to keep beyond 1 MiB per connection (`bind_budget`). The server keeps
+at most 128 characters of the message in its diagnostics area; the client
+gets the whole message.
+
+```yaml
+rules:
+  - name: mysql-deadlock
+    proxy: mysql-main
+    match: { statement: '^\s*update\b' }
+    trigger: { every_nth: 3 }
+    scope: route
+    actions:
+      - mysql_error: { preset: mysql_deadlock }
+
+  - name: mysql-lock-wait
+    proxy: mysql-main
+    match: { statement: '^\s*(insert|update|delete)\b' }
+    trigger: { percent: 5 }
+    actions:
+      - mysql_error: { preset: mysql_lock_wait_timeout, rollback: true }    # as with innodb_rollback_on_timeout=ON
+
+  - name: mysql-failover
+    proxy: mysql-main
+    trigger: { first_n: 1 }
+    scope: connection
+    actions:
+      - mysql_error: { preset: mysql_server_shutdown }    # closes the connection
+
+  - name: mysql-slow-select
+    proxy: mysql-main
+    match: { statement: '^\s*select\b' }
+    actions:
+      - mysql_delay: { ms: 250, jitter_ms: 50 }
+
+  - name: mysql-gone
+    proxy: mysql-main
+    trigger: { percent: 1 }
+    actions:
+      - mysql_terminate
+
+  - name: mysql-pool-exhausted
+    proxy: mysql-main
+    trigger: { first_n: 2 }
+    actions:
+      - mysql_error: { preset: mysql_too_many_connections }    # startup phase
+
+  - name: mysql-custom
+    proxy: mysql-main
+    match: { statement: '^\s*insert into audit' }
+    actions:
+      - mysql_error: { errno: 3819, sqlstate: "HY000", message: "Check constraint 'audit_chk' is violated. (simulated)" }
+```
+
+How errors are injected without desynchronizing the driver, and what the
+server records of it, is described under
+[Limitations](../README.md#limitations).
+
 ## Presets
 
 `snag preset ls` and `GET /v1/presets` list them. `snag preset apply NAME
@@ -861,7 +983,8 @@ Names: network profiles keep their usual names (`3g`, `slow-4g`), HTTP
 and stream presets are hyphenated (`http-503-burst`), Postgres presets
 are PostgreSQL's condition names (`deadlock_detected`), and Redis presets
 are `redis_` and the lower-cased error prefix (`redis_readonly`), except
-`redis_max_clients`, whose prefix is the generic `ERR`.
+`redis_max_clients`, whose prefix is the generic `ERR`. MySQL presets are
+`mysql_` and a short name for the error (`mysql_deadlock`).
 
 Network profiles, for `profile: { name: ... }`. RTT is split in half per
 direction:
@@ -949,6 +1072,34 @@ PING.
 | `redis_noauth` | NOAUTH | command | | Authentication required. |
 | `redis_max_clients` | ERR | startup | | max number of clients reached |
 
+MySQL presets, for `mysql_error: { preset: ... }`. The errno, SQLSTATE
+and message format are those of mysqld 8.0, with `snag` in place of the
+names the server would put in the message (`mysql_duplicate_entry` names
+the key `'PRIMARY'` as MariaDB does; mysqld writes `'table.PRIMARY'`). MariaDB sends the same errors, except
+that it answers a statement timeout with 1969 (SQLSTATE 70100) and has no
+3024, and words some messages differently. No MySQL preset suggests a
+match. Startup presets refuse the connection at accept, with no SQLSTATE.
+A rollback preset ends the open transaction before the error (snag sends
+a ROLLBACK first); a close preset closes the connection after it:
+
+| Name | Errno | SQLSTATE | Phase | Rollback | Close | Message |
+|---|---|---|---|---|---|---|
+| `mysql_deadlock` | 1213 | 40001 | statement | yes | | Deadlock found when trying to get lock; try restarting transaction |
+| `mysql_lock_wait_timeout` | 1205 | HY000 | statement | | | Lock wait timeout exceeded; try restarting transaction |
+| `mysql_duplicate_entry` | 1062 | 23000 | statement | | | Duplicate entry 'snag' for key 'PRIMARY' |
+| `mysql_table_full` | 1114 | HY000 | statement | | | The table 'snag' is full |
+| `mysql_read_only` | 1290 | HY000 | statement | | | The MySQL server is running with the --read-only option so it cannot execute this statement |
+| `mysql_read_only_transaction` | 1792 | 25006 | statement | | | Cannot execute statement in a READ ONLY transaction. |
+| `mysql_query_interrupted` | 1317 | 70100 | statement | | | Query execution was interrupted |
+| `mysql_max_execution_time` | 3024 | HY000 | statement | | | Query execution was interrupted, maximum statement execution time exceeded |
+| `mysql_server_shutdown` | 1053 | 08S01 | statement | | yes | Server shutdown in progress |
+| `mysql_too_many_connections` | 1040 | | startup | | | Too many connections |
+| `mysql_host_not_allowed` | 1130 | | startup | | | Host 'snag' is not allowed to connect to this MySQL server |
+
+`mysql_lock_wait_timeout` fails only the statement, as mysqld does with
+its default `innodb_rollback_on_timeout=OFF`; add `rollback: true` to
+model `ON`.
+
 ## retry_after
 
 Checks that HTTP clients wait as long as a `Retry-After` header asks
@@ -975,7 +1126,7 @@ retry_after:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `proxies` | list | every `http` proxy | Names of `http` proxies of the config, unique. gRPC, Postgres, Redis and TCP proxies have no `Retry-After`. A proxy named here cannot be deleted or renamed while the block names it (`DELETE /v1/proxies/{name}` answers 422 with field `retry_after.proxies[i]`). |
+| `proxies` | list | every `http` proxy | Names of `http` proxies of the config, unique. gRPC, Postgres, Redis, MySQL and TCP proxies have no `Retry-After`. A proxy named here cannot be deleted or renamed while the block names it (`DELETE /v1/proxies/{name}` answers 422 with field `retry_after.proxies[i]`). |
 | `statuses` | list of int | `[429, 503]` | 1..16 distinct codes, each `300..599`, kept in the order written. |
 | `source` | string | `any` | `any`: every response the client receives can arm, the upstream's included. `injected`: only responses snag made up (`abort`, `rate_limit`). |
 | `key_headers` | list | `[]` | At most 4 distinct request header names (case-insensitive), at most 64 bytes each. A missing header is a value of its own. `Host` is the host the client sent (with its port), so it tells virtual hosts apart. |
@@ -1139,8 +1290,8 @@ during the run does not clear.
 traffic during the run, so the proxy's traffic was counted under `_other`
 and it has no entry of its own.
 
-A request is an HTTP request, a gRPC call, a Postgres statement or a
-Redis command that has an event. A
+A request is an HTTP request, a gRPC call, a Postgres statement, a
+Redis command or a MySQL statement that has an event. A
 request has an upstream error when snag could not complete the exchange
 with the upstream: dial or TLS failure, connection reset or timeout, a
 failed read of the upstream body, a malformed upstream response (the
@@ -1161,7 +1312,10 @@ Redis durations are end to end as seen by snag, injected delays included.
 A Redis command's duration runs from its first byte to its reply, so it
 also includes the wait behind commands pipelined before it and the time a
 blocking command (BLPOP, XREAD BLOCK, WAIT) spent blocked: give a proxy
-that carries blocking commands its own latency bound, or none.
+that carries blocking commands its own latency bound, or none. A MySQL
+statement's duration runs from its first byte until its response is
+handed to the client (or the connection ends), so it includes an
+injected `mysql_delay`.
 
 Which proxies support which checks: `pg` durations are only the injected
 delay, `tcp` proxies have no requests, and only `http` and `grpc` proxies
@@ -1318,7 +1472,8 @@ own trigger. Turning a rule off, and any phase change that alters a
 rule's `match`, `trigger`, `scope` or `actions`, counts as a change of
 the rule: its actions stop applying to open event streams
 ([SSE](#event-stream-sse-actions)), its [refaults](#retry_after) end and
-a `redis_delay` holding a command ends early, as for any other edit.
+a `redis_delay` holding a command or a `mysql_delay` holding a statement
+ends early, as for any other edit.
 Connection-level parameters reach open connections within the poll
 interval, as for any edit.
 
@@ -1402,6 +1557,13 @@ only if it is on again (the run ended) before the command exits.
 | Redis keys examined | 64 per command, within its first 64 KiB |
 | Redis request argument | 512 MiB, as in Redis (a longer one gets Redis's protocol error and the connection closes); never buffered whole |
 | `redis_drop` wait for the reply | 30 s (not configurable) |
+| `mysql_error.message` | 512 bytes (the server keeps 128 characters in its diagnostics area) |
+| MySQL statement inspected | one COM_QUERY packet of less than 16 MiB at a time per connection; longer queries are forwarded without rules or events |
+| MySQL prepared statements tracked | 4096 and 8 MiB of their text per connection, least recently used forgotten first; executes of a forgotten statement are forwarded without rules or events |
+| MySQL saved parameter types | 1 MiB per connection (an execute over it gets no `mysql_error`: `skipped: bind_budget`) |
+| MySQL commands awaiting a response | 1024 per connection; past that snag stops reading the client until responses arrive |
+| MySQL login | 60 s for the client's part; 30 s to dial the server, get its greeting and finish upstream TLS; greeting 64 KiB, other login packets 1 MiB |
+| MySQL half-close | the server's remaining responses are still relayed for at most 30 s |
 | Event-stream buffer | 1 MiB per event, 64 MiB for all streams of the process (not configurable) |
 | `log.max_body_bytes` | 0..64 MiB |
 | Config document | 8 MiB, 200,000 values and 16 MiB of keys and values after alias expansion, depth 64 (through the API: 1 MiB body, 1 MiB of keys and values after alias expansion) |

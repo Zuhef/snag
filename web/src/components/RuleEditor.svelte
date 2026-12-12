@@ -163,10 +163,15 @@
     return [{ value: '', label: 'none' }, ...(app.presets?.redis ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.code})` }))];
   }
 
+  function mysqlPresetOptions(): Option[] {
+    return [{ value: '', label: 'none' }, ...(app.presets?.mysql ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.errno})` }))];
+  }
+
   function optionsFor(kind: string, p: ParamDef): Option[] {
     if (kind === 'profile' && p.key === 'name') return profileOptions();
     if (kind === 'pg_error' && p.key === 'preset') return pgPresetOptions();
     if (kind === 'redis_error' && p.key === 'preset') return redisPresetOptions();
+    if (kind === 'mysql_error' && p.key === 'preset') return mysqlPresetOptions();
     const opts = p.options ?? [];
     if (!p.required && !opts.some((o) => o.value === '')) return [{ value: '', label: 'not set' }, ...opts];
     return opts;
@@ -282,7 +287,7 @@
 
   const showHTTP = $derived(protocol === 'http' || protocol === '*');
   const showGRPC = $derived(protocol === 'grpc' || protocol === '*');
-  const showPG = $derived(protocol === 'pg' || protocol === '*');
+  const showSQL = $derived(protocol === 'pg' || protocol === 'mysql' || protocol === '*');
   const showRedis = $derived(protocol === 'redis' || protocol === '*');
   const showHeaders = $derived(showHTTP || showGRPC);
   const triggerNumeric = $derived(['percent', 'every_nth', 'first_n', 'after_n'].includes(model.triggerKind));
@@ -486,7 +491,7 @@
                   {#if fe('match.grpc_method')}<span class="field-error">{fe('match.grpc_method')}</span>{/if}
                 </div>
               {/if}
-              {#if showPG}
+              {#if showSQL}
                 <div class="field">
                   <label for={ids.stmt}>SQL statement regexp</label>
                   <input id={ids.stmt} type="text" bind:value={model.match.statement} placeholder="^UPDATE" spellcheck="false" aria-invalid={!!fe('match.statement')} />
@@ -600,7 +605,7 @@
               <label for={ids.newKind} class="small muted">Add action</label>
               <select id={ids.newKind} bind:value={newKind}>
                 <option value="">Choose an action…</option>
-                {#each [['conn', 'Connection (L4)'], ['request', 'HTTP / gRPC request'], ['statement', 'Postgres'], ['command', 'Redis']] as [phase, label] (phase)}
+                {#each [['conn', 'Connection (L4)'], ['request', 'HTTP / gRPC request'], ['statement', protocol === 'mysql' ? 'MySQL' : protocol === 'pg' ? 'Postgres' : 'Postgres / MySQL'], ['command', 'Redis']] as [phase, label] (phase)}
                   {@const list = kinds.filter((k) => k.phase === phase)}
                   {#if list.length > 0}
                     <optgroup {label}>

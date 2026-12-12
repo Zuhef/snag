@@ -15,9 +15,9 @@
 
   let { open, defaultProxy, onclose }: Props = $props();
 
-  type Group = 'network' | 'http' | 'pg' | 'redis';
+  type Group = 'network' | 'http' | 'pg' | 'redis' | 'mysql';
   /** Proxy protocols a group's presets apply to; network presets apply to every proxy. */
-  const groupProtocols: Record<Exclude<Group, 'network'>, Protocol> = { http: 'http', pg: 'pg', redis: 'redis' };
+  const groupProtocols: Record<Exclude<Group, 'network'>, Protocol> = { http: 'http', pg: 'pg', redis: 'redis', mysql: 'mysql' };
   const fits = (g: Group, proto: Protocol) => g === 'network' || groupProtocols[g] === proto;
   interface Item {
     group: Group;
@@ -47,6 +47,7 @@
     { id: 'http', label: 'HTTP' },
     { id: 'pg', label: 'Postgres' },
     { id: 'redis', label: 'Redis' },
+    { id: 'mysql', label: 'MySQL' },
   ];
 
   // Reset whenever the dialog opens; state refreshes must not reset it.
@@ -72,6 +73,7 @@
     if (proto === 'http' || proto === 'grpc') return 'http';
     if (proto === 'pg') return 'pg';
     if (proto === 'redis') return 'redis';
+    if (proto === 'mysql') return 'mysql';
     return 'network';
   }
 
@@ -116,6 +118,14 @@
           if (p.category || p.command) it.match = m;
           return it;
         });
+      case 'mysql':
+        return c.mysql.map((p) => ({
+          group,
+          name: p.name,
+          title: `${p.name} (${p.errno})`,
+          description: `${p.phase} phase. ${p.description}`,
+          actions: [{ mysql_error: { preset: p.name } }],
+        }));
     }
     return [];
   });

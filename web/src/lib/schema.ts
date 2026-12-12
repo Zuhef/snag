@@ -673,6 +673,7 @@ export function actionSummary(a: Action): string {
     case 'delay':
     case 'pg_delay':
     case 'redis_delay':
+    case 'mysql_delay':
       return `${kind.replace('_', ' ')} ${n('ms') ?? 0} ms${p.jitter_ms ? ` ±${n('jitter_ms')}` : ''}`;
     case 'abort':
       if (p.status) return `abort ${n('status')}`;
@@ -686,6 +687,8 @@ export function actionSummary(a: Action): string {
       return `pg error ${String(p.preset || p.sqlstate || '')}`.trim();
     case 'redis_error':
       return `redis error ${String(p.code || p.preset || '')}`.trim();
+    case 'mysql_error':
+      return `mysql error ${String(p.preset || p.errno || '')}`.trim();
     case 'truncate':
       return p.fraction !== undefined ? `truncate to ${n('fraction')}` : `truncate to ${n('bytes') ?? 0} B`;
     case 'corrupt_body':

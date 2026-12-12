@@ -144,6 +144,8 @@ export interface SnagEvent {
   sse?: SSEInfo;
   /** Present (possibly empty) on every Redis command event. */
   redis?: RedisInfo;
+  /** Present on every MySQL statement event and MySQL startup fault. */
+  mysql?: MySQLInfo;
 }
 
 export interface RedisInfo {
@@ -157,6 +159,17 @@ export interface RedisInfo {
   reply?: string;
   /** Why the connection is relayed uninspected from this command on. */
   passthrough?: string;
+}
+
+export interface MySQLInfo {
+  /** query, execute or startup. */
+  command: string;
+  /** Error number sent to the client. */
+  errno?: number;
+  /** snag rolled the transaction back before answering. */
+  rollback?: boolean;
+  /** Why an error action was not applied: long_data, bind_budget or unclassified. */
+  skipped?: string;
 }
 
 export interface SSEInfo {
@@ -284,11 +297,24 @@ export interface RedisPreset {
   description: string;
 }
 
+export interface MySQLPreset {
+  name: string;
+  errno: number;
+  /** Absent for startup errors, which carry none. */
+  sqlstate?: string;
+  phase: string;
+  rollback?: boolean;
+  close?: boolean;
+  message: string;
+  description: string;
+}
+
 export interface PresetCatalog {
   network: NetworkProfile[];
   http: HTTPPreset[];
   pg: PGPreset[];
   redis: RedisPreset[];
+  mysql: MySQLPreset[];
 }
 
 export interface EventFilter {

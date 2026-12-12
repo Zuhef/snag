@@ -1,6 +1,6 @@
 ---
 name: snag
-description: Inject latency, errors, connection resets, Postgres SQLSTATEs and broken event streams between an app and its dependencies with the local snag proxy, with automatic cleanup of every fault you add.
+description: Inject latency, errors, connection resets, Postgres SQLSTATEs, Redis error replies, MySQL errors and broken event streams between an app and its dependencies with the local snag proxy, with automatic cleanup of every fault you add.
 ---
 
 # snag
@@ -143,6 +143,13 @@ Postgres deadlock (SQLSTATE 40P01) on a `pg` proxy:
 
 ```sh
 snag preset apply deadlock_detected --proxy pg --name t-x-deadlock --ttl 10m
+```
+
+MySQL deadlock (errno 1213, transaction rolled back) on every UPDATE
+through a `mysql` proxy:
+
+```sh
+snag rule add --name t-x-mysql-deadlock --proxy db --match 'statement=^\s*update' --action mysql_error.preset=mysql_deadlock --ttl 10m
 ```
 
 Cut an LLM token stream (event-stream responses):

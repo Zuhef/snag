@@ -9,11 +9,13 @@
 
 snag is a reverse proxy that you put between a service and the things it
 depends on (an HTTP API, a gRPC service, a Postgres database, a Redis
-server, any TCP server) on your own machine or in CI. It forwards traffic
+server, a MySQL or MariaDB database, any TCP server) on your own machine
+or in CI. It forwards traffic
 unchanged until a rule tells it to inject a fault: latency, a bandwidth
 cap, a reset connection, an HTTP 503, a gRPC `UNAVAILABLE`, a corrupted
-body, a Postgres `40001 serialization_failure`, a Redis `READONLY` error
-or a lost reply. Rules are matched per protocol (HTTP method and path,
+body, a Postgres `40001 serialization_failure`, a Redis `READONLY` error,
+a lost Redis reply or a MySQL `1213` deadlock. Rules are matched per
+protocol (HTTP method and path,
 gRPC service and method, SQL statement text, Redis command, key and ACL
 category) and can be changed
 while traffic flows, from the CLI, a terminal UI, a web dashboard, a REST
@@ -46,6 +48,7 @@ think they do.
 | `grpc` | HTTP/2 cleartext (h2c, prior knowledge) | h2c, or HTTP/2 over TLS |
 | `pg` | Postgres wire protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `redis` | RESP2 and RESP3, plaintext (TLS from the client is refused) | plaintext or TLS |
+| `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `tcp` | any TCP stream | plaintext or TLS |
 
 **Faults.** Every action is listed with all its parameters in
@@ -58,11 +61,12 @@ think they do.
 | gRPC | `grpc` | `delay`, `abort` (gRPC status code and message), `deadline` (`DEADLINE_EXCEEDED` after the call's own `grpc-timeout`), `reset_stream`, `set_headers`, `remove_headers` |
 | Postgres | `pg` | `pg_error` (any SQLSTATE, at startup or per statement, ERROR or FATAL), `pg_delay`, `pg_terminate` |
 | Redis | `redis` | `redis_error` (any error prefix and message, per command or when the connection is accepted), `redis_delay`, `redis_miss` (read commands see missing keys), `redis_watch_abort` (EXEC fails as after a WATCH conflict), `redis_drop` (the command runs, its reply is lost), `redis_terminate` |
+| MySQL / MariaDB | `mysql` | `mysql_error` (a server errno, SQLSTATE and message, per statement with an optional transaction rollback or close, or when the connection is accepted), `mysql_delay`, `mysql_terminate` |
 | Event streams (SSE) | `http` | `sse_truncate`, `sse_disconnect`, `sse_delay`, `sse_drop`, `sse_duplicate`, `sse_strip_done` (`data: [DONE]`, `message_stop`, `response.completed`), `sse_error` (OpenAI and Anthropic error events), applied event by event to `text/event-stream` responses such as LLM token streams |
 
 **Matching.** HTTP method, path glob, host glob and header globs; gRPC
-service and method globs and metadata globs; Postgres statement regexp
-(RE2, case-insensitive); Redis command glob, key glob (any key of the
+service and method globs and metadata globs; Postgres and MySQL
+statement regexp (RE2, case-insensitive); Redis command glob, key glob (any key of the
 command) and ACL category (`write`, `read`, ...). Commands that set up a
 Redis connection or open a transaction (`auth`, `hello`, `select`,
 `reset`, `quit`, `multi`, `client|setname`, `client|setinfo`) are matched
@@ -105,6 +109,16 @@ statement fingerprint, or Redis command) or per client connection.
   `redis_noauth` and `redis_max_clients` (refused at connect). Some suggest
   a match (`redis_readonly` only hits the `write` category), which is
   copied into the rule.
+- MySQL errors, with the errno, SQLSTATE and message of mysqld 8.0
+  (MariaDB uses 1969 for a statement timeout and words some messages
+  differently):
+  `mysql_deadlock` (1213, rolls the transaction back),
+  `mysql_lock_wait_timeout` (1205), `mysql_duplicate_entry` (1062),
+  `mysql_table_full` (1114), `mysql_read_only` (1290),
+  `mysql_read_only_transaction` (1792), `mysql_query_interrupted` (1317),
+  `mysql_max_execution_time` (3024), `mysql_server_shutdown` (1053,
+  closes the connection), `mysql_too_many_connections` (1040, refused at
+  connect) and `mysql_host_not_allowed` (1130, refused at connect).
 
 **Live control.** Every change goes through one control API and is applied
 atomically. A rule change never touches a listener or drops a connection.
@@ -159,7 +173,8 @@ the same faults. `snag up` prints the seed, and `snag run` records it in
 its report.
 
 **Observability.** Every HTTP request, gRPC call, inspected Postgres
-statement and inspected Redis command produces exactly one decision
+statement, inspected Redis command and inspected MySQL statement
+produces exactly one decision
 event (`pass` or `fault`, naming the rules and actions that took effect). Connections produce
 `conn_open`/`conn_close` events, proxy problems produce `error` events, and
 configuration changes produce `config` events. Events are kept in a
@@ -203,7 +218,8 @@ starts a private `redis-server` (7.0 or later) for its `redis` proxy,
 from `PATH` or from `SNAG_REDIS_BIN`, and fails without one.
 
 `bash scripts/integration.sh` runs the end-to-end tests in
-`test/integration`. The Postgres tests use `SNAG_TEST_PG_DSN`; when it is
+`test/integration` and the tests of `internal/...` built with the
+`integration` tag, whose live tests use the same servers. The Postgres tests use `SNAG_TEST_PG_DSN`; when it is
 unset, the script starts the throwaway server of
 `scripts/pg-test-server.sh` and stops it again when the tests end (a
 server that was already running is left running). `pg-test-server.sh
@@ -213,18 +229,55 @@ server of `scripts/redis-test-server.sh` the same way, if `redis-server`
 (or `SNAG_REDIS_BIN`) is installed, and the Redis tests skip without one.
 The redis-py test runs the Python in `SNAG_PYTHON` (default below),
 which needs redis-py; it fails when a set `SNAG_PYTHON` lacks it and
-skips when the default Python is not usable. The driver tests
+skips when the default Python is not usable. The Postgres driver tests
 (`go test -tags drivers ./internal/adapters/pg/`) run the Python
 interpreter (with psycopg 3) in `SNAG_PYTHON` and the pgJDBC jar in
 `SNAG_JDBC_JAR`; by default `snag/venv/bin/python` and
 `snag/jdbc/postgresql.jar` in your cache directory (`$XDG_CACHE_HOME` or
-`~/.cache`). After `test/integration`, `scripts/integration.sh` runs the
-Docker tests of `modules/snagtc` (see
-[Testcontainers (Go)](#testcontainers-go)).
+`~/.cache`).
 
-`bash scripts/modules.sh` builds, vets and tests the nested Go module
-`modules/snagtc`, which `./...` in the repository root does not reach, and
-runs govulncheck on it.
+The MySQL tests use `SNAG_TEST_MYSQL_DSN`; when it is unset,
+`scripts/integration.sh` starts and stops the mysqld of
+`scripts/mysql-test-server.sh` the same way (`mysqld` from `PATH`, else
+`/usr/sbin/mysqld`, or `SNAG_MYSQLD_BIN`) and fails when it does not
+start. The MySQL tests of `test/integration` never skip: they fail
+without a server, without the `mysql` client and without PHP with mysqli
+and pdo_mysql (the live tests under `internal/` skip without
+`SNAG_TEST_MYSQL_DSN`, which the script always sets). The shared cases also run on MariaDB through
+`SNAG_TEST_MARIADB_DSN`; when it is unset and a Docker daemon answers,
+the script starts and stops the `mariadb:11.4` container of
+`scripts/mariadb-test-server.sh` (the image must be present locally; it
+is never pulled, and the script never starts a Docker daemon) and fails
+when it does not start. Only without a Docker daemon do the MariaDB tests
+skip, and the script then prints `integration.sh: MariaDB tests NOT RUN:
+no Docker daemon`. After the tests of `test/integration` and
+`internal/...`, the script runs the Go driver tests of the nested module
+`modules/mysqldrivers` (go-sql-driver/mysql, MPL-2.0, used only by these
+tests) against the same MySQL and MariaDB, then the Docker tests of
+`modules/snagtc` (see [Testcontainers (Go)](#testcontainers-go)).
+
+The MySQL driver tests (`go test -tags drivers
+./internal/adapters/mysql/`) run MySQL Connector/J 26.10.0 (GPLv2 with
+the Universal FOSS Exception) against mysqld and MariaDB, and MariaDB
+Connector/J 4.0.0 (LGPL-2.1-or-later) against MariaDB, with `javac` and
+`java` from `PATH` (tested with OpenJDK 21). They need
+`SNAG_TEST_MYSQL_DSN` (and skip the MariaDB cases without
+`SNAG_TEST_MARIADB_DSN`), and read the jars from `SNAG_MYSQL_JDBC_JAR`
+and `SNAG_MARIADB_JDBC_JAR`, by default `snag/jdbc/mysql-connector-j.jar`
+and `snag/jdbc/mariadb-java-client.jar` in your cache directory. The jars
+are not in the repository; a missing jar or one whose SHA-256 is not the
+pinned one fails the test, which names the URL to download it from:
+
+```sh
+mkdir -p ~/.cache/snag/jdbc
+curl -fLo ~/.cache/snag/jdbc/mysql-connector-j.jar https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/26.10.0/mysql-connector-j-26.10.0.jar
+curl -fLo ~/.cache/snag/jdbc/mariadb-java-client.jar https://repo1.maven.org/maven2/org/mariadb/jdbc/mariadb-java-client/4.0.0/mariadb-java-client-4.0.0.jar
+```
+
+`bash scripts/modules.sh` builds, vets and tests every nested Go module
+(`modules/snagtc` and `modules/mysqldrivers`), which `./...` in the
+repository root does not reach, and runs govulncheck on each, including
+the test files built with the `integration` tag.
 
 `snag version` reports `dev` unless the version is set at link time:
 
@@ -474,6 +527,49 @@ rules:
       - redis_error: { preset: redis_readonly }
 ```
 
+**13. Fault a MySQL database.** With a MySQL or MariaDB server on port
+3306, a database `shop` with a table `orders`, and an account `app` that
+can use it, add a `mysql` proxy and answer every UPDATE with a deadlock
+(snag rolls the transaction back first, as the server does). On MySQL
+8.0 an account with `caching_sha2_password`, the default, logs in through
+snag this way only after one direct login has put it in the server's
+authentication cache; until then the mysql client reports `ERROR 2061`
+(see [MySQL and TLS](#pointing-an-application-at-snag)):
+
+```sh
+snag proxy add --name db --protocol mysql --listen 127.0.0.1:13306 --upstream 127.0.0.1:3306
+snag rule add --name deadlock --proxy db --match 'statement=^\s*update' --action mysql_error.preset=mysql_deadlock
+mysql -h 127.0.0.1 -P 13306 -u app -p shop -e "SELECT qty FROM orders WHERE id = 1"
+mysql -h 127.0.0.1 -P 13306 -u app -p shop -e "UPDATE orders SET qty = 2 WHERE id = 1"
+```
+
+```
+added proxy db (mysql) 127.0.0.1:13306 -> 127.0.0.1:3306 [listening]
+added rule deadlock on db: on, trigger always, actions mysql_error
++------+
+| qty  |
++------+
+|    1 |
++------+
+ERROR 1213 (40001) at line 1: Deadlock found when trying to get lock; try restarting transaction
+```
+
+(The password prompts are left out.) As config:
+
+```yaml
+proxies:
+  - name: db
+    protocol: mysql
+    listen: 127.0.0.1:13306
+    upstream: 127.0.0.1:3306
+rules:
+  - name: deadlock
+    proxy: db
+    match: { statement: '^\s*update' }
+    actions:
+      - mysql_error: { preset: mysql_deadlock }
+```
+
 Stop snag with Ctrl-C in its terminal, and stop the Python server with
 `kill %1`.
 
@@ -524,8 +620,10 @@ proxy with these three rules (`mobile-3g` starts disabled there). Variations:
   per client connection. Narrow the rule with `match`, for example
   `match: { method: POST, path: "/v1/orders*" }`.
 - For gRPC use `delay` the same way. For Postgres use
-  `pg_delay: { ms: 3000 }`, which delays every 4th statement, and for
-  Redis `redis_delay: { ms: 3000 }`, which delays every 4th command.
+  `pg_delay: { ms: 3000 }`, which delays every 4th statement, for
+  Redis `redis_delay: { ms: 3000 }`, which delays every 4th command, and
+  for MySQL `mysql_delay: { ms: 3000 }`, which delays every 4th
+  statement.
 - `corrupt_body` is HTTP only. On any protocol,
   `corrupt_bytes: { percent: 5 }` flips one byte in 5% of the chunks read
   from the connection. Against TLS streams that only produces handshake or
@@ -581,6 +679,7 @@ bypass snag.
 | `grpc` | Target `127.0.0.1:19090` with plaintext (insecure) transport credentials. snag speaks h2c with prior knowledge to the client. Upstream TLS is set with `tls: { upstream: true }`. |
 | `pg` | DSN `postgres://user:password@127.0.0.1:15432/dbname?sslmode=disable`. See below for TLS. |
 | `redis` | `redis://127.0.0.1:16379` (RESP2 or RESP3, plaintext from the client to snag). Upstream TLS is set with `tls: { upstream: true }`. |
+| `mysql` | `mysql -h 127.0.0.1 -P 13306 -u app -p shop` (not `-h localhost`, which the mysql client takes as its Unix socket); Go (go-sql-driver/mysql) `app:password@tcp(127.0.0.1:13306)/shop`; JDBC `jdbc:mysql://127.0.0.1:13306/shop` or `jdbc:mariadb://127.0.0.1:13306/shop?sslMode=disable`; PHP `new mysqli('127.0.0.1', 'app', $password, 'shop', 13306)`. See below for TLS and authentication. |
 | `tcp` | `127.0.0.1:21211` (or whatever `listen` says) wherever the client takes a host and port. |
 
 A gRPC client in Go (grpc-go):
@@ -623,6 +722,51 @@ Redis is supported (no Cluster or Sentinel). Clients tested against the
 redis proxy: redis-cli, redis-benchmark and redis-py (RESP2 and RESP3),
 with Redis 7.0; upstream TLS was tested against a real TLS-only
 redis-server. Valkey has not been tested.
+
+**MySQL and TLS.** With the default `mysql: { client_tls: deny }`, snag
+does not offer TLS in the server's greeting, so the session continues in
+plaintext between the client and snag and every statement can be
+inspected. Clients that prefer TLS (the mysql client's default
+`--ssl-mode=PREFERRED`, Connector/J's default) continue in plaintext, and
+clients that require it fail: the mysql client with
+`--ssl-mode=REQUIRED` reports `ERROR 2026 (HY000): SSL connection error:
+SSL is required but the server doesn't support it`, PHP's mysqlnd with
+`MYSQLI_CLIENT_SSL` or a PDO SSL option (`PDO::MYSQL_ATTR_SSL_CA`)
+reports `2006 MySQL server has
+gone away` without an `error` event in snag, and MariaDB Connector/J asks for TLS
+by default, so give it `sslMode=disable`. With
+`mysql: { client_tls: passthrough }` the client's TLS session is relayed
+byte for byte to the server. Only connection-level actions can apply
+then, and rules with MySQL actions on such a proxy are rejected.
+`passthrough` cannot be combined with `tls.upstream`.
+
+Authentication is relayed untouched: the server's own accounts and
+plugins apply, and a client that asks for the server's RSA key gets the
+server's key, with the same trust as the leg between the client and snag:
+
+| Client to snag | snag to server | Authentication | Result |
+|---|---|---|---|
+| plaintext | plaintext | `mysql_native_password`; MariaDB's `ed25519` | works |
+| plaintext | plaintext | `caching_sha2_password`, account in the server's authentication cache (fast authentication) | works |
+| plaintext | plaintext | `caching_sha2_password`, cache cold (full authentication) | works only when the client asks for the server's RSA key (mysql client `--get-server-public-key`, Connector/J `allowPublicKeyRetrieval=true`); otherwise it fails with `ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.` |
+| plaintext | TLS (`tls: { upstream: true }`) | `mysql_native_password`, or `caching_sha2_password` with fast authentication | works |
+| plaintext | TLS | `caching_sha2_password` with full authentication | fails: the server wants the password in clear over its TLS leg, which the plaintext client never sends. A client that does not ask for the server's RSA key (the mysql client's default) gets `ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.`, the mysql client with `--get-server-public-key` gets `ERROR 1045 (28000): Access denied`. snag logs a warning at start for every such proxy and an `error` event naming the cause. Log in once over TLS or a socket to fill the server's cache, or use `passthrough` |
+| TLS | TLS, relayed untouched (`client_tls: passthrough`) | any | works end to end; connection-level actions only |
+
+With `tls.upstream`, snag requires the server to accept TLS and verifies
+its certificate against a name in its Subject Alternative Names: the
+certificates mysqld and MariaDB generate for themselves name no host, so
+give the server a certificate with SANs (or set `insecure_skip_verify:
+true` and accept an unauthenticated upstream leg). A failed check refuses
+the client with `ERROR 1043` naming the reason.
+
+Clients tested against the mysql proxy: the mysql 8.0 client, PHP's
+mysqli and PDO (mysqlnd), go-sql-driver/mysql, MySQL Connector/J and
+MariaDB Connector/J, with mysqld 8.0 and MariaDB 11.4. MariaDB's `ed25519`
+was tested with go-sql-driver/mysql only, since the mysql client and
+mysqlnd lack it. PHP's compression options (`MYSQLI_CLIENT_COMPRESS`,
+`PDO::MYSQL_ATTR_COMPRESS`) make mysqlnd compress although snag does not
+offer compression, so snag refuses such a client with `ERROR 1043`.
 
 ## CI: snag run
 
@@ -1173,11 +1317,13 @@ bash scripts/modules.sh
 SNAG_TEST_IMAGE=snag:test bash scripts/integration.sh
 ```
 
-`scripts/modules.sh` builds the module, vets it with and without the
+`scripts/modules.sh` builds the module (like every module under
+`modules/`), vets it with and without the
 `integration` build tag, runs its unit tests with `-race` and runs
 govulncheck at a pinned version. `scripts/integration.sh` runs the
-end-to-end tests of `test/integration` first (they need Postgres, see
-[Build from source](#build-from-source)), then the module's Docker tests
+end-to-end tests of `test/integration` first (they need Postgres and
+MySQL, see [Build from source](#build-from-source)), then the tests of
+`modules/mysqldrivers`, then the module's Docker tests
 when `docker info` answers; otherwise it prints `integration.sh: skipping
 modules/snagtc (no Docker daemon)`. Without `SNAG_TEST_IMAGE` the Docker
 tests skip and the script prints a line starting `integration.sh: Docker
@@ -1420,7 +1566,12 @@ hosts, so its control API is locked to the local user by default.
   also record the first key of each command (escaped, at most 200 bytes);
   keys are your application's data. No other argument (values, `AUTH` and
   `HELLO` passwords, `CONFIG SET` values, script bodies) and no reply is
-  ever recorded.
+  ever recorded. For MySQL, events record nothing from the login (no
+  user, database, connection attributes, authentication data or keys),
+  no LOCAL INFILE file contents and no statement parameter values, and
+  statement text only with `log.mysql_statements: true` (normalized:
+  literals, LOCAL INFILE file names included, replaced by `?`, at most
+  200 characters).
 - **Body capture is off by default.** With `log.capture_bodies: true`, HTTP
   responses changed by a body action record the body before and after the
   change, each capped at `log.max_body_bytes` (default 4096). Bodies are not
@@ -1501,7 +1652,7 @@ hosts, so its control API is locked to the local user by default.
   80 MB while it is decoded (measured), whatever its size in bytes; the
   API decodes one body at a time per request but has no limit on
   concurrent requests from token holders.
-- **Statement regexp cost.** Postgres `statement` patterns are RE2, so they
+- **Statement regexp cost.** Postgres and MySQL `statement` patterns are RE2, so they
   never backtrack, but their cost is the statement length times the size
   of the compiled program, and counted repetitions such as `[^z]{1000}`
   expand into that many instructions. snag bounds both: the distinct
@@ -1529,8 +1680,8 @@ hosts, so its control API is locked to the local user by default.
   `match.headers`. A config at those limits costs up to about one to
   two seconds of CPU per request (measured: 0.25 to 1 s); ordinary globs
   cost microseconds. The
-  `scope: route` key, which for Postgres fingerprints the whole statement,
-  is computed once per request or statement, not once per rule. The
+  `scope: route` key, which for Postgres and MySQL fingerprints the whole
+  statement, is computed once per request or statement, not once per rule. The
   counters and rate-limit buckets of `scope: route` and `scope:
   connection` are bounded per config, not only per rule: a rule keeps at
   most 4096 routes and 16384 connections, and all rules of a config
@@ -1553,6 +1704,28 @@ hosts, so its control API is locked to the local user by default.
   connection costs memory (measured with a test client, about 90 KiB
   per idle connection and about 520 KiB with 1024 commands awaiting
   replies), so set `max_conns` on proxies that untrusted local users can reach.
+- **MySQL relay.** snag frames MySQL packets without decoding them whole:
+  it looks at most at the first 64 bytes of a server packet and streams
+  the rest, rows included, and its memory grows with the bytes that
+  arrive, never with a length a peer claims. Per connection it reads one
+  statement of up to 16 MiB at a time to inspect it, and keeps at most
+  8 MiB of prepared-statement text (4096 statements), 1 MiB of saved
+  parameter types and 1024 commands awaiting a response; an idle
+  connection costs about 180 KiB of heap once logged in (measured). A loopback `mysql`
+  proxy gives other local users no access the server does not already
+  give them, but memory grows with every connection, so set `max_conns`
+  on proxies that untrusted local users can reach. A server's LOCAL
+  INFILE request is passed to the client unchanged, so the client's own
+  `local_infile` setting decides whether a file is sent, as without snag;
+  snag never opens a file, and it closes the connection when a server
+  asks for one from a client that did not allow it. With `client_tls:
+  deny` (the default) a client that prefers TLS continues in plaintext
+  between it and snag without being told (snag logs this at start for
+  each such proxy). A client that fetches the server's RSA key for
+  `caching_sha2_password` gets it over that plaintext leg, so it can
+  trust the key only as far as it trusts the leg to snag: fine on
+  loopback; for a proxy reached from other hosts (`allow_remote: true`)
+  use `client_tls: passthrough`.
 - **Event-stream cost.** The upstream decides what an event stream
   holds, so the `sse_*` actions parse it incrementally, inspecting each
   byte once however the stream is split into reads, and buffer at most
@@ -1605,6 +1778,23 @@ that the listener on the port is the server it started, so a port another
 local user bound first never receives the password. It stops only the
 server it started.
 
+`scripts/mysql-test-server.sh` runs mysqld on `127.0.0.1` with a root
+account that can do anything on the server, so it does the same: a random
+root password generated with the data directory and set by an init file
+before the server first listens (root never has an empty password), kept
+in owner-only files and given to the mysql client in an owner-only option
+file, never on a command line or in `MYSQL_PWD`; a directory under
+`$XDG_STATE_HOME/snag/mysql-test` (`SNAG_MYSQL_DIR` overrides it) that
+must be a real directory of yours with mode 0700; and, before it prints
+the DSN, a check that the server's only TCP listener is `127.0.0.1` at
+its port. `scripts/mariadb-test-server.sh` runs the `mariadb:11.4` image
+pinned by digest with `--pull=never` (it never starts a Docker daemon),
+publishes its port on `127.0.0.1` only, hands Docker only the hash of
+its random root password (through an owner-only env file), keeps its
+files under `$XDG_STATE_HOME/snag/mariadb-test` (`SNAG_MARIADB_DIR`) and
+checks that the server answering on the port is its container before it
+prints the DSN. Both stop only the server they started.
+
 **`--allow-remote-api`.** This flag exposes the control API on a
 non-loopback address over plain HTTP. Anyone who can reach the port and
 read the token, which travels unencrypted, can add proxies that listen on
@@ -1632,8 +1822,15 @@ loopback API instead.
   peer fails, or a fault such as `limit_data` fires, while those bytes are
   delivered, the connection ends at once, still with a reset; so does a
   failed write to the aborting side that snag sees before the failed read.
-  The http, grpc, postgres and redis proxies handle a client abort at their
-  protocol level instead.
+  The http, grpc, pg, redis and mysql proxies handle a client abort at
+  their protocol level instead; a pg, redis or mysql proxy that holds a
+  delayed statement or command notices it only when the delay ends (next
+  item).
+- A client that hangs up (with a FIN or a reset) while a `pg_delay`,
+  `redis_delay` or `mysql_delay` holds its statement or command is not
+  noticed until the delay is over: snag keeps the upstream connection
+  open until then, and the held statement or command still reaches the
+  server.
 - `scope: route` and `scope: connection` counters and rate-limit buckets
   are kept for at most 4096 routes and 16384 connections per rule, and
   16384 routes and 65536 connections across all rules of a config. Past
@@ -1657,7 +1854,17 @@ loopback API instead.
   one connection (it depends on how fast replies arrive), when a
   `redis_delay` ends early because panic mode turned on or its rule went
   away, and decisions abandoned when the server sends a reply snag did not
-  expect.
+  expect. On MySQL connections, startup-phase rules are decided when a
+  connection is accepted, so port probes and pool warm-up connections
+  consume their counts; whether an execute of a prepared statement is
+  inspected at all depends on the connection's history (statements
+  forgotten when its table is full, saved parameter types, long data), and
+  a command that switches the connection to a plain relay stops its
+  events, so later counters shift; whether the client sees the injected
+  error or an error of the server's own depends on the server; and a
+  `mysql_delay` ends early when panic mode turns on or its rule changes
+  or goes away (a scenario phase change included), at a moment that
+  depends on timing.
 - Event-stream actions need an uncompressed `text/event-stream` response:
   a stream the upstream compresses anyway passes through untouched. An
   event over 1 MiB, or more than 64 MiB of buffered events across all
@@ -1762,9 +1969,10 @@ loopback API instead.
 - The `Host` check of `http` proxies only stops pages that use DNS
   rebinding from reading responses. A web page can still send blind
   cross-origin requests to `http://127.0.0.1:<port>` (like any local
-  service), and `grpc`, `pg`, `redis` and `tcp` proxies check nothing
-  (a `redis` proxy closes a connection that sends an HTTP request, as
-  Redis does). Proxies with
+  service), and `grpc`, `pg`, `redis`, `mysql` and `tcp` proxies check
+  nothing (a `redis` proxy closes a connection that sends an HTTP request,
+  as Redis does, and a `mysql` proxy closes it before anything reaches
+  the server). Proxies with
   `allow_remote: true` accept any `Host`.
 - Requests that Go's HTTP server rejects before snag's handler runs
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
@@ -1941,6 +2149,131 @@ loopback API instead.
 - The event of a blocking command (BLPOP, XREAD BLOCK, WAIT) appears when
   it returns, and its `dur_ms` includes the time it was blocked.
 
+**MySQL**
+
+- Tested with mysqld 8.0 and MariaDB 11.4 only. Clients must speak
+  plaintext to snag unless the proxy relays TLS untouched
+  (`client_tls: passthrough`, connection-level actions only); see
+  [Pointing an application at snag](#pointing-an-application-at-snag)
+  for TLS and authentication.
+- snag never fakes transaction state. To inject an error it sends the
+  server, in the statement's place, `SIGNAL SQLSTATE '...' SET
+  MYSQL_ERRNO = ..., MESSAGE_TEXT = ... /* snag <n> */`, so the server
+  itself fails at that point; a multi-statement query is replaced whole.
+  Before the SIGNAL it sends `ROLLBACK AND NO CHAIN NO RELEASE` for a
+  COMMIT or when `rollback: true` is set, and `COMMIT AND NO CHAIN NO
+  RELEASE` for a statement that commits implicitly (DDL, `LOCK TABLES`,
+  `BEGIN` and the like), so the transaction ends as it would have. The
+  server's log and statement history show these substitutes, and its
+  diagnostics area (`SHOW WARNINGS`, `GET DIAGNOSTICS`) holds the injected
+  error. `close: true` answers the statement itself, without sending it,
+  and then closes the connection.
+- Statements whose effect on the transaction snag cannot tell from their
+  text get no error unless `rollback: true` is set (their event says
+  `skipped: unclassified`), because snag could not end the transaction as
+  the server would: a COMMIT or DDL followed by more statements in the
+  same query or holding a routine body (`CREATE PROCEDURE ... BEGIN ...;
+  END`), anything starting with an executable comment (`/*!...*/`), DDL
+  with a backslash-escaped or non-ASCII literal, `EXECUTE` of an SQL-level
+  prepared statement, and statements that commit on mysqld but not on
+  MariaDB (`CACHE INDEX`, `LOAD INDEX`, `CHANGE MASTER`, `START REPLICA`,
+  `STOP REPLICA` and their `SLAVE` forms). `SET autocommit = 1`, `CALL`,
+  `UNLOCK TABLES` and other statements whose commit depends on the
+  session's state are faulted without a ROLLBACK or COMMIT first.
+- The server keeps at most 128 characters of an injected message in its
+  diagnostics area, with characters outside the Basic Multilingual Plane
+  shown as `?`. The client gets the whole message, always in UTF-8, so a
+  client whose `character_set_results` is another (latin1, say) shows
+  non-ASCII text garbled; `SHOW WARNINGS` shows it converted.
+- When the server answers the SIGNAL, or a ROLLBACK or COMMIT snag sent
+  before it without `rollback: true`, with an error of its own (that of an
+  expired password, for example), the client gets that error and the
+  event lists no `mysql_error`. When it refuses a ROLLBACK that
+  `rollback: true` asked for, the client gets the injected error and the
+  connection is closed, so a rollback that did not happen is never
+  reported. `mysql.rollback` in an event can still be false although
+  snag's ROLLBACK ran: when the connection ends after it, or when the
+  server fails the SIGNAL that follows the ROLLBACK of a faulted COMMIT.
+- With `session_track_transaction_info` or other session tracking on, the
+  state changes reported in the OK of snag's ROLLBACK or COMMIT do not
+  reach the client.
+- Faults apply when a statement runs: to each COM_QUERY and to each
+  execute of a prepared statement (with the prepared text; the event's
+  `mysql.command` says `query` or `execute`), never to the PREPARE itself.
+  An execute that sends long data (`COM_STMT_SEND_LONG_DATA`) gets no
+  error (`skipped: long_data`), and neither does one whose parameter types
+  snag would have to keep beyond 1 MiB per connection (`skipped:
+  bind_budget`).
+- Queries of 16 MiB or more (sent in several packets), executes of
+  statements snag no longer tracks (more than 4096 prepared statements or
+  8 MiB of their text on one connection), and executes of statement id
+  -1 on MariaDB after a `COM_STMT_CLOSE` of id -1 or a failed PREPARE run
+  without consulting the rules and produce no event.
+- snag's own refusals reach the client as `ERROR 1043` with the text
+  `snag: <reason>`: an upstream that cannot be reached or sends no
+  greeting in time, a client that asks for TLS or asserts a capability
+  snag did not offer and cannot clear (compression, or one that changes
+  the layout of its login), a failed upstream TLS handshake.
+- `mysql_terminate` closes both connections without sending the
+  statement; the mysql client reports `ERROR 2013` (lost connection) and
+  mysqlnd `2006` (server has gone away), and the server rolls back an
+  open transaction.
+- A `COM_STMT_EXECUTE` that announces a parameter count (it needs query
+  attributes, which snag never offers) closes the connection with an
+  `error` event; the clients tested do not send one.
+- Replication and clone commands and command bytes snag does not know
+  switch the connection to a plain byte relay: later statements on it get
+  no rules and no events.
+- snag withdraws capabilities it cannot follow from the server's greeting:
+  TLS (with `client_tls: deny`), compression, optional result-set
+  metadata, query attributes and MariaDB's bulk, progress and metadata
+  cache extensions. Query attributes the mysql client sends (its
+  `query_attributes` command) are dropped without an error, and a
+  `CLIENT_MULTI_FACTOR_AUTHENTICATION` flag a client asserts without the
+  server's offer (the mysql 8.0 client does so to MariaDB) is cleared, not
+  refused. A client
+  that insists on compression is refused (PHP's mysqlnd with its compression
+  option). MariaDB Connector/J batches without its bulk protocol, so
+  through snag a batch is not all-or-nothing: rows that were not faulted
+  are written, where a direct bulk batch writes none.
+- mysqld 8.0 answers an execute without a cursor, of a statement that
+  earlier opened one, with an OK in place of its rows. When the client
+  negotiated `CLIENT_DEPRECATE_EOF`, snag cannot tell that OK from a row
+  and closes the connection at the next response.
+- Logged statement text (`log.mysql_statements`) and `scope: route`
+  fingerprints are cut where a plain scan could misread the text: from a
+  quoted literal holding a backslash, or from any token holding a
+  non-ASCII byte, the rest of the statement is one `?`, and executable
+  comments such as `/*!40101 SET NAMES utf8 */` are left out like other
+  comments. `statement` patterns see the statement as
+  sent, up to its first 16 KiB, with the same limits as on Postgres.
+- `corrupt_bytes` on a `mysql` proxy can end a connection with an `error`
+  event when the damage breaks the protocol, but it does not have to:
+  other damage shows only in what the client and server make of it.
+- `mysql_delay` also holds every statement pipelined after the delayed one.
+- Statements pipelined behind one that gets a ROLLBACK or COMMIT before
+  its injected error run after it, outside the transaction it ended.
+- A command pipelined behind a `COM_CHANGE_USER` waits for the end of its
+  authentication exchange. When the server answers with an authentication
+  switch, the client's answer is queued behind that command, so the
+  exchange hangs until the server gives up. A client that gives up first
+  ends only its own side: snag keeps the server connection open until the
+  server times out.
+- When the client stops sending, snag passes the half-close on and still
+  delivers the responses due, for at most 30 seconds. When a session's
+  `wait_timeout` runs out, mysqld sends an error before it closes the
+  connection and MariaDB just closes it; either ends the connection
+  normally, without an `error` event.
+- Startup-phase rules (`mysql_error` with phase `startup`, or a startup
+  preset) are evaluated when a connection is accepted, before the server
+  is dialed, so they also see and count port probes. A startup fault
+  produces one `fault` event without a request ID; startups that pass
+  produce none. A startup error carries no SQLSTATE.
+- `dur_ms` of a statement event runs from the statement's first byte to
+  the end of its response, so `max_latency` checks of `snag run` work on
+  `mysql` proxies. Errors from the server are ordinary results, not
+  upstream failures, so `max_error_rate` does not apply.
+
 **Control API and dashboard**
 
 - A service worker that another server registered on the API port before
@@ -2019,7 +2352,8 @@ is not supported.
 `TERM=xterm-256color` only.
 
 **Not implemented.** snag does not terminate client TLS (no local CA or
-HTTPS interception, no TLS from Redis clients), has no ramps that move a
+HTTPS interception, no TLS from Redis clients, and TLS from MySQL clients
+only relayed untouched with `client_tls: passthrough`), has no ramps that move a
 fault parameter step by step within a scenario phase, no scenario views in
 the terminal UI or the dashboard (use `snag scenario`), no record and
 replay, no frame-level WebSocket faults, no per-message faults inside gRPC
@@ -2031,7 +2365,7 @@ no kernel-level packet loss.
 ```
 cmd/snag/                 CLI (cobra); wires the packages together
 internal/rules/           config schema, strict decoding, validation, compiled RuleSet, triggers, seeded RNG
-internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE and Redis error presets (data only)
+internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE, Redis and MySQL error presets (data only)
 internal/events/          events, ring buffer, pub/sub, JSONL sink, statistics, Prometheus output, redaction
 internal/l4/              connection shaping: latency, bandwidth, slicer, stall, reset, limit, corrupt
 internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS
@@ -2042,20 +2376,25 @@ internal/adapters/grpcx/  gRPC proxy (h2c in; h2c or TLS out) and gRPC faults
 internal/adapters/pg/     Postgres wire-protocol relay and error injection
 internal/adapters/redis/  Redis (RESP2/RESP3) relay and fault injection
 internal/resp/            RESP request and reply framing (bounded, streaming), Redis command table, key extraction
-internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres and Redis fault bridges
+internal/adapters/mysql/  MySQL and MariaDB wire-protocol relay and fault injection (mysqltest/: test client and server)
+internal/sqllex/mysql/    MySQL statement lexer: normalized text, fingerprints, transaction class
+internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres, Redis and MySQL fault bridges
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)
 internal/tui/             terminal UI; talks only to pkg/client
 pkg/client/               public Go client for the control API
 web/                      dashboard source (Svelte, TypeScript, Vite)
-scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh, integration.sh, bench.sh,
-                          modules.sh (build, vet, test and scan modules/snagtc)
+scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh, mysql-test-server.sh,
+                          mariadb-test-server.sh, integration.sh, bench.sh,
+                          modules.sh (build, vet, test and scan every module under modules/)
 modules/snagtc/           Testcontainers module (separate Go module): snag in a container from Go tests
+modules/mysqldrivers/     tests of the mysql proxy with go-sql-driver/mysql (separate Go module, tests only)
 test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, Redis,
-                          TCP, snag run, security, determinism, soak, benchmark), Postgres driver
-                          checks (psycopg, node-postgres, pgJDBC) and Redis client checks
-                          (redis-cli, redis-benchmark, redis-py)
+                          MySQL and MariaDB, TCP, snag run, security, determinism, soak, benchmark),
+                          Postgres driver checks (psycopg, node-postgres, pgJDBC), Redis client checks
+                          (redis-cli, redis-benchmark, redis-py), MySQL client checks (mysql client,
+                          PHP mysqli and PDO) and the Connector/J programs (drivers/mysql-java)
 examples/                 example configs
 docs/                     reference documentation
 docs/logo/                logo files (SVG): light and dark lockups, icon, small icon, one colour
