@@ -92,6 +92,9 @@ type globMemo struct {
 
 // match matches s against ref, applying MaxGlobMatchBytes to NFA globs.
 func (m *globMemo) match(ref globRef, s string) bool {
+	if ref.g == nil { // a header glob "" gets no Glob and no memo slot of its own; the glob "" matches only ""
+		return s == ""
+	}
 	if ref.idx >= m.nG {
 		return globMatch(ref.g, s)
 	}
