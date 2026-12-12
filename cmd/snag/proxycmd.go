@@ -52,7 +52,7 @@ type proxyAddOptions struct {
 	maxConns                         int
 	tlsUpstream, tlsInsecure         bool
 	tlsServerName, tlsCAFile         string
-	pgClientTLS                      string
+	pgClientTLS, mysqlClientTLS      string
 }
 
 // spec builds the ProxySpec the flags describe.
@@ -77,6 +77,9 @@ func (o *proxyAddOptions) spec() rules.ProxySpec {
 	if o.pgClientTLS != "" {
 		p.PG = &rules.PGOptions{ClientTLS: o.pgClientTLS}
 	}
+	if o.mysqlClientTLS != "" {
+		p.MySQL = &rules.MySQLOptions{ClientTLS: o.mysqlClientTLS}
+	}
 	return p
 }
 
@@ -93,7 +96,8 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 		Short: "Add a proxy and start its listener",
 		Example: `  snag proxy add --name pg-main --protocol pg --listen :15432 --upstream 127.0.0.1:5432
   snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream
-  snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379`,
+  snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379
+  snag proxy add --name db --protocol mysql --listen :13306 --upstream 127.0.0.1:3306`,
 		Args: noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			v, err := c.AddProxy(ctx, o.spec())
@@ -118,6 +122,7 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	f.StringVar(&o.tlsCAFile, "tls-ca-file", "", "PEM file of CA certificates for the upstream")
 	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
 	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default) or passthrough")
+	f.StringVar(&o.mysqlClientTLS, "mysql-client-tls", "", "mysql only: deny (default) or passthrough")
 	for _, name := range []string{"name", "listen", "upstream"} {
 		_ = cmd.MarkFlagRequired(name)
 	}

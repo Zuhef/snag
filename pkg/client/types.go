@@ -34,6 +34,8 @@ type (
 	TLSSpec = rules.TLSSpec
 	// PGOptions holds Postgres-specific proxy options.
 	PGOptions = rules.PGOptions
+	// MySQLOptions holds MySQL-specific proxy options.
+	MySQLOptions = rules.MySQLOptions
 	// Rule is one fault rule. Enabled must be set explicitly in Go
 	// literals (the zero value means disabled).
 	Rule = rules.Rule
@@ -76,7 +78,7 @@ type (
 	TriggerKind = rules.TriggerKind
 	// Empty is the parameter type of actions that take none (refuse,
 	// drop, reset_stream, pg_terminate, redis_miss, redis_watch_abort,
-	// redis_drop, redis_terminate).
+	// redis_drop, redis_terminate, mysql_terminate).
 	Empty = rules.Empty
 	// Protocol is the protocol a proxy speaks.
 	Protocol = rules.Protocol
@@ -106,6 +108,8 @@ type (
 	PGPreset = presets.PGPreset
 	// RedisPreset is a Redis error preset.
 	RedisPreset = presets.RedisPreset
+	// MySQLPreset is a MySQL error preset.
+	MySQLPreset = presets.MySQLPreset
 )
 
 // Action parameter types.
@@ -177,6 +181,11 @@ type (
 	RedisErrorAction = rules.RedisErrorAction
 	// RedisDelayAction delays a Redis command.
 	RedisDelayAction = rules.RedisDelayAction
+	// MySQLErrorAction answers a MySQL statement, or a new connection,
+	// with an error packet.
+	MySQLErrorAction = rules.MySQLErrorAction
+	// MySQLDelayAction delays a MySQL statement.
+	MySQLDelayAction = rules.MySQLDelayAction
 )
 
 // Proxy protocols.
@@ -248,6 +257,9 @@ type (
 	SSEInfo = events.SSEInfo
 	// RedisInfo describes a Redis command's terminal event (Event.Redis).
 	RedisInfo = events.RedisInfo
+	// MySQLInfo describes a MySQL statement's terminal event or a MySQL
+	// startup fault (Event.MySQL).
+	MySQLInfo = events.MySQLInfo
 )
 
 // Event kinds.

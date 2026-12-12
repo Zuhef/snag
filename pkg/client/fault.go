@@ -35,6 +35,17 @@ const cleanupTimeout = 10 * time.Second
 //		Actions: []client.Action{{RedisMiss: &client.Empty{}}},
 //	})
 //
+// So is a MySQL fault; this one fails every UPDATE on proxy "db" as a
+// deadlock:
+//
+//	remove, err := client.WithFault(ctx, c, client.Rule{
+//		Name:    "deadlock",
+//		Proxy:   "db",
+//		TTL:     client.TTL(time.Minute),
+//		Match:   client.Match{Statement: `^\s*update`},
+//		Actions: []client.Action{{MySQLError: &client.MySQLErrorAction{Preset: "mysql_deadlock"}}},
+//	})
+//
 // The returned function is idempotent and does not depend on ctx being
 // alive: it uses its own short timeout, so it works from t.Cleanup after
 // the test's context is canceled. A rule that is already gone counts as

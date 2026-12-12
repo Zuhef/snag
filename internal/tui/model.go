@@ -1411,6 +1411,11 @@ func buildPresets(cat *client.PresetCatalog) []presetItem {
 			actions:   []client.Action{{RedisError: &client.RedisErrorAction{Preset: p.Name}}},
 			protocols: []client.Protocol{client.ProtocolRedis}})
 	}
+	for _, p := range cat.MySQL {
+		out = append(out, presetItem{kind: "mysql", name: p.Name, desc: fmt.Sprintf("%d %s", p.Errno, p.Message),
+			actions:   []client.Action{{MySQLError: &client.MySQLErrorAction{Preset: p.Name}}},
+			protocols: []client.Protocol{client.ProtocolMySQL}})
+	}
 	return out
 }
 

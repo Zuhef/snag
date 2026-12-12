@@ -671,6 +671,9 @@ func eventLine(e *client.Event) string {
 	if r := e.Redis; r != nil && *r != (client.RedisInfo{}) {
 		b.WriteString("  " + redisLine(r))
 	}
+	if q := e.MySQL; q != nil && *q != (client.MySQLInfo{}) {
+		b.WriteString("  " + mysqlLine(q))
+	}
 	if e.Detail != "" {
 		b.WriteString("  " + clean(e.Detail))
 	}
@@ -717,6 +720,25 @@ func redisLine(r *client.RedisInfo) string {
 		}
 	}
 	return "redis " + strings.Join(parts, ", ")
+}
+
+// mysqlLine lists the set fields of a MySQL statement's event, the command
+// first.
+func mysqlLine(q *client.MySQLInfo) string {
+	var parts []string
+	if q.Command != "" {
+		parts = append(parts, events.EscapeToken(q.Command))
+	}
+	if q.Errno != 0 {
+		parts = append(parts, fmt.Sprintf("errno %d", q.Errno))
+	}
+	if q.Rollback {
+		parts = append(parts, "rollback")
+	}
+	if q.Skipped != "" {
+		parts = append(parts, "skipped "+events.EscapeToken(q.Skipped))
+	}
+	return "mysql " + strings.Join(parts, ", ")
 }
 
 // --- footer ---------------------------------------------------------------

@@ -27,4 +27,7 @@ func TestActionProtocolsCoverEveryProtocol(t *testing.T) {
 	if ps := actionProtocols([]client.Action{{RedisDelay: &rules.RedisDelayAction{MS: 1}}}); !slices.Equal(ps, []client.Protocol{rules.ProtocolRedis}) {
 		t.Fatalf("redis_delay protocols %v", ps)
 	}
+	if ps := actionProtocols([]client.Action{{MySQLDelay: &rules.MySQLDelayAction{MS: 1}}}); !slices.Equal(ps, []client.Protocol{rules.ProtocolMySQL}) {
+		t.Fatalf("mysql_delay protocols %v", ps)
+	}
 }

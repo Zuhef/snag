@@ -190,6 +190,9 @@ func formatEvent(e *client.Event) string {
 	if r := e.Redis; r != nil && *r != (client.RedisInfo{}) {
 		b.WriteString(" redis=" + formatRedis(r))
 	}
+	if m := e.MySQL; m != nil && *m != (client.MySQLInfo{}) {
+		b.WriteString(" mysql=" + formatMySQL(m))
+	}
 	if e.SSE != nil {
 		b.WriteString(" sse=" + formatSSE(e.SSE))
 	}
@@ -233,6 +236,25 @@ func formatRedis(r *client.RedisInfo) string {
 		if kv[1] != "" {
 			parts = append(parts, kv[0]+":"+events.EscapeToken(kv[1]))
 		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// formatMySQL renders an event's mysql field as comma-separated key:value
+// pairs, each only when set.
+func formatMySQL(m *client.MySQLInfo) string {
+	var parts []string
+	if m.Command != "" {
+		parts = append(parts, "command:"+events.EscapeToken(m.Command))
+	}
+	if m.Errno != 0 {
+		parts = append(parts, "errno:"+strconv.Itoa(m.Errno))
+	}
+	if m.Rollback {
+		parts = append(parts, "rollback:true")
+	}
+	if m.Skipped != "" {
+		parts = append(parts, "skipped:"+events.EscapeToken(m.Skipped))
 	}
 	return strings.Join(parts, ",")
 }

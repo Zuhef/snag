@@ -1,5 +1,5 @@
-// Command snag is a local chaos proxy for TCP, HTTP, gRPC, Postgres and
-// Redis with a control API, a live dashboard and a CI runner.
+// Command snag is a local chaos proxy for TCP, HTTP, gRPC, Postgres, Redis
+// and MySQL with a control API, a live dashboard and a CI runner.
 //
 // The command itself only wires packages together: the engine
 // (internal/engine), the control API (internal/api) and its client
@@ -172,11 +172,11 @@ func newRootCmd() *cobra.Command {
 	g := &globalFlags{}
 	root := &cobra.Command{
 		Use:   "snag",
-		Short: "Local chaos proxy for TCP, HTTP, gRPC, Postgres and Redis",
+		Short: "Local chaos proxy for TCP, HTTP, gRPC, Postgres, Redis and MySQL",
 		Long: `snag sits between your application and its dependencies and injects
 faults (latency, errors, resets, corrupted bodies, Postgres SQLSTATEs,
-Redis error replies...) according to rules you can change live from the
-CLI, the TUI or the web dashboard.
+Redis error replies, MySQL errors...) according to rules you can change
+live from the CLI, the TUI or the web dashboard.
 
 Start it with "snag up -c snag.yaml", then drive it with the client commands.
 Client commands find the control API via --api or SNAG_API and the token via

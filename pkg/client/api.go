@@ -474,7 +474,7 @@ func (c *Client) Validate(ctx context.Context, doc any) (*ValidateResult, error)
 
 // ----- read-only -----
 
-// Presets lists every network, HTTP, Postgres and Redis preset
+// Presets lists every network, HTTP, Postgres, Redis and MySQL preset
 // (GET /v1/presets).
 func (c *Client) Presets(ctx context.Context) (*PresetCatalog, error) {
 	var out PresetCatalog

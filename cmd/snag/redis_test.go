@@ -117,7 +117,7 @@ func TestPresetLsRedisTable(t *testing.T) {
 			t.Errorf("preset ls %s row %q, want prefix %q", name, lines[name], want)
 		}
 	}
-	if !strings.Contains(mustCLI(t, "preset", "ls", "--help"), "network, HTTP, Postgres and Redis presets") {
+	if !strings.Contains(mustCLI(t, "preset", "ls", "--help"), "network, HTTP, Postgres, Redis and MySQL presets") {
 		t.Error("preset ls --help does not name the Redis presets")
 	}
 }

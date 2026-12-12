@@ -31,7 +31,7 @@ func newPresetLsCmd(cf *clientFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ls",
 		Aliases: []string{"list"},
-		Short:   "List network, HTTP, Postgres and Redis presets",
+		Short:   "List network, HTTP, Postgres, Redis and MySQL presets",
 		Args:    noArgs,
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			cat, err := c.Presets(ctx)
@@ -80,6 +80,24 @@ func newPresetLsCmd(cf *clientFlags) *cobra.Command {
 				}
 				t.row(p.Name, p.Code, p.Phase, strings.Join(match, ","), p.Description)
 			}
+			if err := t.flush(); err != nil {
+				return err
+			}
+			fmt.Fprintln(out)
+			t = newTable(out, "MYSQL", "ERRNO", "SQLSTATE", "PHASE", "ROLLBACK", "CLOSE", "DESCRIPTION")
+			flag := func(b bool) string {
+				if b {
+					return "true"
+				}
+				return "-"
+			}
+			for _, p := range cat.MySQL {
+				state := p.SQLState
+				if state == "" {
+					state = "-"
+				}
+				t.row(p.Name, strconv.Itoa(p.Errno), state, p.Phase, flag(p.Rollback), flag(p.Close), p.Description)
+			}
 			return t.flush()
 		}),
 	}
@@ -97,7 +115,8 @@ func newPresetApplyCmd(cf *clientFlags) *cobra.Command {
 		Example: `  snag preset apply 3g --proxy api
   snag preset apply 3g --proxy api --ttl 10m
   snag preset apply serialization_failure --proxy pg-main --name pg-retry
-  snag preset apply redis_readonly --proxy cache`,
+  snag preset apply redis_readonly --proxy cache
+  snag preset apply mysql_deadlock --proxy db`,
 		Args: exactArgs(1),
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, args []string) error {
 			d, err := ttlFlag(cmd, ttl)

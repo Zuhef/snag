@@ -243,6 +243,13 @@ func actionKnobs(i int, a client.Action) []knob {
 			msKnob(i, "redis_delay.jitter_ms", 5000, func(a *client.Action) int { return a.RedisDelay.JitterMS },
 				func(a *client.Action, v int) { a.RedisDelay.JitterMS = v }),
 		}
+	case a.MySQLDelay != nil:
+		return []knob{
+			msKnob(i, "mysql_delay.ms", 10000, func(a *client.Action) int { return a.MySQLDelay.MS },
+				func(a *client.Action, v int) { a.MySQLDelay.MS = v }),
+			msKnob(i, "mysql_delay.jitter_ms", 5000, func(a *client.Action) int { return a.MySQLDelay.JitterMS },
+				func(a *client.Action, v int) { a.MySQLDelay.JitterMS = v }),
+		}
 	case a.SSEDelay != nil:
 		return []knob{
 			msKnob(i, "sse_delay.first_ms", 10000, func(a *client.Action) int { return a.SSEDelay.FirstMS },
@@ -444,6 +451,16 @@ func actionSummary(a client.Action) string {
 		return "redis_error"
 	case a.RedisDelay != nil:
 		return fmt.Sprintf("redis_delay %dms", a.RedisDelay.MS)
+	case a.MySQLError != nil:
+		switch {
+		case a.MySQLError.Preset != "":
+			return "mysql_error " + a.MySQLError.Preset
+		case a.MySQLError.Errno != 0:
+			return fmt.Sprintf("mysql_error %d", a.MySQLError.Errno)
+		}
+		return "mysql_error"
+	case a.MySQLDelay != nil:
+		return fmt.Sprintf("mysql_delay %dms", a.MySQLDelay.MS)
 	case a.SSETruncate != nil:
 		if n := a.SSETruncate.AfterEvents; n != nil {
 			return fmt.Sprintf("sse_truncate after %d events", *n)
