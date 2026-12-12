@@ -168,7 +168,8 @@ func TestLiveDigestOracle(t *testing.T) {
 // (SNAG_TEST_MYSQL_DSN) and MariaDB (SNAG_TEST_MARIADB_DSN), the latter also
 // under sql_mode=ORACLE, and skips a server whose DSN is unset. Rows that
 // change server state beyond uniquely named objects they remove again
-// (replication, plugins, undo tablespaces, global locks) run only with
+// (replication, plugins, undo tablespaces, global locks, the privilege
+// and authentication caches) run only with
 // SNAG_TEST_CLASSIFY_GLOBAL=1, which must
 // point the DSNs at private servers (the test scripts with their own
 // SNAG_MYSQL_DIR and SNAG_MARIADB_DIR).
@@ -309,7 +310,7 @@ func TestLiveClassifyCommits(t *testing.T) {
 		{"CREATE TABLE f2 (a INT)", "FLUSH LOCAL TABLES f2", "", c, c, c, false},
 		{"CREATE TABLE f3 (a INT)", "FLUSH TABLES f3 WITH READ LOCK", "", c, c, c, false},
 		{"CREATE TABLE f4 (a INT)", "FLUSH TABLES f4 FOR EXPORT", "", c, c, c, false},
-		{"", "FLUSH PRIVILEGES", "", c, c, c, false},
+		{"", "FLUSH PRIVILEGES", "", c, c, c, true},
 		{"", "FLUSH TABLES WITH READ LOCK", "", c, c, c, true},
 		{"", "FLUSH LOGS", "", c, c, c, true},
 		{"", "FLUSH STATUS", "", c, c, c, true},

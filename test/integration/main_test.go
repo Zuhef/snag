@@ -14,6 +14,15 @@
 // TLS one uses SNAG_TEST_REDIS_TLS_URL with the CA file in
 // SNAG_TEST_REDIS_TLS_CA, or else starts a TLS redis-server of its own
 // and skips only when there is none built with TLS.
+// MySQL tests run on mysqld through SNAG_TEST_MYSQL_DSN
+// (scripts/mysql-test-server.sh start) and fail without it; they never
+// skip. Each shared case also runs on MariaDB through SNAG_TEST_MARIADB_DSN
+// (scripts/mariadb-test-server.sh start, which needs a Docker daemon) and
+// skips without it; scripts/integration.sh leaves it unset only when no
+// Docker daemon answers. The MySQL tests need the mysql client and PHP
+// with mysqli and pdo_mysql, and fail without them. They use scratch
+// databases and accounts and never change a server-wide setting, since
+// the internal/ live tests share the servers at the same time.
 // The redis-cli and redis-benchmark tests skip when those tools are not on
 // PATH. The redis-py one fails when the Python in SNAG_PYTHON is missing or
 // cannot import redis; without SNAG_PYTHON it uses snag/venv/bin/python in

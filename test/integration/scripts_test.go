@@ -20,11 +20,17 @@ import (
 )
 
 // The tests in this file run scripts/pg-test-server.sh,
-// scripts/redis-test-server.sh and scripts/integration.sh, and those in
+// scripts/redis-test-server.sh, scripts/integration.sh and
+// scripts/modules.sh, and those in
 // mysqlscripts_test.go run scripts/mysql-test-server.sh and
 // scripts/mariadb-test-server.sh, against stub initdb, pg_ctl, su,
 // redis-server, redis-cli, mysqld, mysql, mysqladmin, docker and go commands,
 // so they never start a real server or container or touch a running one.
+// The fake mysqld and docker start by default, because integration.sh
+// fails before go test when SNAG_TEST_MYSQL_DSN is unset and no test
+// MySQL starts, or when SNAG_TEST_MARIADB_DSN is unset, docker answers
+// and no test MariaDB starts; only without a Docker daemon does it leave
+// SNAG_TEST_MARIADB_DSN unset and go on.
 
 const stubPGCtl = `#!/bin/bash
 printf 'pg_ctl %s\n' "$*" >> "$STUB_LOG"
@@ -78,6 +84,8 @@ printf '%s' "${SNAG_TEST_PG_DSN:-}" > "$STUB_DSN"
 printf '%s' "${SNAG_TEST_REDIS_URL-unset}" > "$STUB_REDIS_URL"
 printf '%s' "${SNAG_TEST_MYSQL_DSN-unset}" > "$STUB_MYSQL_DSN"
 printf '%s' "${SNAG_TEST_MARIADB_DSN-unset}" > "$STUB_MARIADB_DSN"
+if [ -n "${STUB_GO_FAIL_ON:-}" ] && [[ "$*" == *"$STUB_GO_FAIL_ON"* ]]; then exit 9; fi
+if [ "$*" = "env GOROOT" ]; then printf '%s\n' "${STUB_GOROOT:-}"; fi
 exit "${STUB_GO_EXIT:-0}"
 `
 
@@ -175,7 +183,7 @@ func newScriptRig(t *testing.T) *scriptRig {
 	}
 	// integration.sh runs from its parent directory: give it a copy with no
 	// go.mod, so even a real go command could not run the suite again.
-	for _, s := range []string{"pg-test-server.sh", "redis-test-server.sh", "mysql-test-server.sh", "mariadb-test-server.sh", "integration.sh"} {
+	for _, s := range []string{"pg-test-server.sh", "redis-test-server.sh", "mysql-test-server.sh", "mariadb-test-server.sh", "integration.sh", "modules.sh"} {
 		b, err := os.ReadFile(filepath.Join(root, "scripts", s))
 		if err != nil {
 			t.Fatal(err)
@@ -563,7 +571,7 @@ func TestIntegrationScript(t *testing.T) {
 		if code != 0 || strings.Contains(out, "skipping") || strings.Contains(out, "SKIPPED") {
 			t.Fatalf("exit %d\n%s", code, out)
 		}
-		if log := r.stubLog(); !strings.HasSuffix(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/... ./internal/...\ndocker info\ngo test -tags integration -race -count=1 -timeout 20m ./...\n") {
+		if log := r.stubLog(); !strings.HasSuffix(log, "go test -tags integration -race -count=1 -timeout 30m -run TestX ./test/integration/... ./internal/...\n"+mysqlDriversLine+"\ndocker info\ngo test -tags integration -race -count=1 -timeout 20m ./...\n") {
 			t.Fatalf("commands:\n%s", log)
 		}
 	})
@@ -589,6 +597,38 @@ func TestIntegrationScript(t *testing.T) {
 			t.Fatalf("the module suite did not run:\n%s", log)
 		}
 	})
+}
+
+// TestModulesScript checks that scripts/modules.sh builds, vets, tests and
+// scans every directory under modules/, and stops at the first failure.
+func TestModulesScript(t *testing.T) {
+	r := newScriptRig(t)
+	if err := os.MkdirAll(filepath.Join(r.repo, "modules", "zz"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	steps := func(d string) string {
+		return fmt.Sprintf("go -C %[1]s/ build ./...\ngo -C %[1]s/ vet ./...\ngo -C %[1]s/ vet -tags integration ./...\n"+
+			"go -C %[1]s/ test -race -count=1 ./...\ngo env GOROOT\n"+
+			"go -C %[1]s/ run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -test -tags integration ./...\n", d)
+	}
+	// GOROOT/bin goes first on PATH for govulncheck: it must hold the stub
+	// too, never a real go.
+	goroot := filepath.Join(r.dir, "goroot")
+	writeExec(t, filepath.Join(goroot, "bin", "go"), stubGo)
+	out, code := r.run("modules.sh", r.env("STUB_GOROOT="+goroot))
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if log := r.stubLog(); log != steps("snagtc")+steps("zz") {
+		t.Fatalf("commands:\n%s", log)
+	}
+	if err := os.Remove(r.log); err != nil {
+		t.Fatal(err)
+	}
+	out, code = r.run("modules.sh", r.env("STUB_GOROOT="+goroot, "STUB_GO_FAIL_ON=-C snagtc/ vet -tags"))
+	if code == 0 || strings.Contains(r.stubLog(), "zz/") {
+		t.Fatalf("a failing vet: exit %d, commands:\n%s\n%s", code, r.stubLog(), out)
+	}
 }
 
 // redisURLOf parses the URL redis-test-server.sh prints and returns it with

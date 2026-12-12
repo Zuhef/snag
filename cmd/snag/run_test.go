@@ -148,7 +148,7 @@ func runWithExpect(t *testing.T, upstream, cfg string, flags []string, env map[s
 	report, junit := filepath.Join(dir, "report.json"), filepath.Join(dir, "junit.xml")
 	t.Setenv(envChild, "env")
 	t.Setenv(envChildOut, childOut)
-	for _, k := range []string{envChildDial, envChildHTTP, envChildRedis, envChildReset, envChildPut, envChildSleep} {
+	for _, k := range []string{envChildDial, envChildHTTP, envChildRedis, envChildMySQL, envChildReset, envChildPut, envChildSleep} {
 		t.Setenv(k, env[k])
 	}
 	exit := env[envChildExit]
@@ -228,12 +228,19 @@ proxies:
   - {name: cache, protocol: redis, listen: 127.0.0.1:0, upstream: %q}
 `
 
+const expectMySQLProxy = `version: 1
+seed: 3
+proxies:
+  - {name: db, protocol: mysql, listen: 127.0.0.1:0, upstream: %q}
+`
+
 // TestRunExpectations runs snag run end to end with expect blocks.
 func TestRunExpectations(t *testing.T) {
 	isolateHome(t)
 	checkGoroutines(t)
 	up := startHTTPUpstream(t)
 	rup := startRedisUpstream(t)
+	mup := startMySQLUpstream(t)
 
 	t.Run("pass", func(t *testing.T) {
 		r := runWithExpect(t, up, expectProxies+`rules:
@@ -406,6 +413,51 @@ expect:
 			t.Fatalf("exit %d\nstderr %s\nchild %s", r.code, r.stderr, r.child)
 		}
 		if c := r.check("proxy:cache:max_latency:p50"); c == nil || c["verdict"] != "FAIL" || c["observed"] == nil || c["observed"].(float64) < 500 {
+			t.Fatalf("check %v", c)
+		}
+	})
+
+	t.Run("mysql requests, faults and latency pass", func(t *testing.T) {
+		r := runWithExpect(t, mup, expectMySQLProxy+`rules:
+  - {name: dl, proxy: db, match: {statement: "^update "}, actions: [{mysql_error: {errno: 1213, sqlstate: "40001", message: deadlock}}]}
+expect:
+  rules: [{name: dl, action: mysql_error, min_fired: 5, max_fired: 5}]
+  proxies: [{name: db, min_samples: 5, min_requests: 5, min_fault_rate: 1, max_latency: [{quantile: 0.99, max_ms: 10000}]}]
+`, nil, map[string]string{envChildMySQL: "db:5:UPDATE t SET v = 'faulted'"})
+		if r.code != 0 || r.verdict() != "PASS" || !strings.Contains(r.child, "mysql=map[1213:5]") {
+			t.Fatalf("exit %d verdict %q\nstderr %s\nchild %s\nreport %v", r.code, r.verdict(), r.stderr, r.child, r.report["expectations"])
+		}
+		for _, id := range []string{"rule:dl:mysql_error:fired", "proxy:db:min_requests", "proxy:db:min_fault_rate", "proxy:db:max_latency:p99"} {
+			if c := r.check(id); c == nil || c["verdict"] != "PASS" {
+				t.Errorf("check %s = %v", id, c)
+			}
+		}
+	})
+
+	t.Run("mysql fault rate below the bound fails", func(t *testing.T) {
+		r := runWithExpect(t, mup, expectMySQLProxy+`rules:
+  - {name: dl, proxy: db, match: {statement: "^update "}, actions: [{mysql_error: {errno: 1213, sqlstate: "40001", message: deadlock}}]}
+expect:
+  proxies: [{name: db, min_samples: 4, min_fault_rate: 0.5}]
+`, nil, map[string]string{envChildMySQL: "db:4"})
+		if r.code != codeExpectFailed || !strings.Contains(r.child, "mysql=map[OK:4]") {
+			t.Fatalf("exit %d\nstderr %s\nchild %s", r.code, r.stderr, r.child)
+		}
+		if c := r.check("proxy:db:min_fault_rate"); c == nil || c["verdict"] != "FAIL" || c["observed"] != float64(0) {
+			t.Fatalf("check %v", c)
+		}
+	})
+
+	t.Run("mysql latency above the bound fails", func(t *testing.T) {
+		r := runWithExpect(t, mup, expectMySQLProxy+`rules:
+  - {name: slow, proxy: db, actions: [{mysql_delay: {ms: 300}}]}
+expect:
+  proxies: [{name: db, min_samples: 3, max_latency: [{quantile: 0.5, max_ms: 100}]}]
+`, nil, map[string]string{envChildMySQL: "db:3"})
+		if r.code != codeExpectFailed || !strings.Contains(r.child, "mysql=map[OK:3]") {
+			t.Fatalf("exit %d\nstderr %s\nchild %s", r.code, r.stderr, r.child)
+		}
+		if c := r.check("proxy:db:max_latency:p50"); c == nil || c["verdict"] != "FAIL" || c["observed"] == nil || c["observed"].(float64) < 300 {
 			t.Fatalf("check %v", c)
 		}
 	})

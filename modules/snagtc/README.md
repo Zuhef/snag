@@ -131,10 +131,16 @@ bash scripts/modules.sh
 SNAG_TEST_IMAGE=snag:test bash scripts/integration.sh
 ```
 
-`scripts/modules.sh` builds, vets and unit-tests the module (with
-`-race`) and runs govulncheck. `scripts/integration.sh` runs `test/integration`
-first, which needs a test Postgres (see the repository README), and runs
-the module's Docker tests only when `docker info` answers; without
+`scripts/modules.sh` builds, vets and unit-tests every module under
+`modules/` (with `-race`) and runs govulncheck over each, test files with
+the `integration` tag included. `scripts/integration.sh` runs
+`test/integration` first, which needs a test Postgres (see the repository
+README) and a test MySQL (`scripts/mysql-test-server.sh start` prints its
+DSN; `scripts/integration.sh` fails when `mysqld` is missing or does not start, and,
+when `docker info` answers, when the test MariaDB container of
+`scripts/mariadb-test-server.sh` does not start), then the
+`modules/mysqldrivers` tests, and runs this
+module's Docker tests only when `docker info` answers; without
 `SNAG_TEST_IMAGE` they skip and the script prints a `SKIPPED` line. To
 run only the module's Docker tests:
 

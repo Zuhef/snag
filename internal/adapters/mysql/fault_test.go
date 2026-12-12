@@ -12,6 +12,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -572,6 +573,30 @@ func TestErrorPreludeRefused(t *testing.T) {
 			t.Fatalf("outcomes %q", outcomesOf(outs))
 		}
 	})
+	t.Run("nothing sent after the error", func(t *testing.T) {
+		// The client's next command, written as soon as the error
+		// arrives, must not reach the server while the relay is slow to
+		// close.
+		testHookRefused = func() { time.Sleep(50 * time.Millisecond) }
+		defer func() { testHookRefused = nil }()
+		spec := ErrorSpec{Errno: 1213, SQLState: "40001", Message: "m", Rollback: true}
+		inj := faultAll(&Fault{Error: &spec})
+		cl, up, res := injPhase(t, inj, mysqldCaps, Options{}, deCaps)
+		writePkt(t, cl, 0, q("INSERT INTO t VALUES (1)"))
+		expectCmd(t, up, q(preludeRollback))
+		expectCmd(t, up, sigCmd(spec, 1))
+		up.Write(append(xa, errReply(1213, "40001", "m")...))
+		expectPkt(t, cl, 1, errPacket(1213, "40001", "m"))
+		writePkt(t, cl, 0, q("SELECT 2"))
+		expectEOF(t, up, "server")
+		expectEOF(t, cl, "client")
+		if err := result(t, res); !errors.Is(err, ErrRollbackRefused) {
+			t.Fatalf("HandleConn: %v, want ErrRollbackRefused", err)
+		}
+		if _, outs := inj.seen(); !slices.Equal(outcomesOf(outs), []string{"4/true/1213/40001"}) {
+			t.Fatalf("outcomes %q", outcomesOf(outs))
+		}
+	})
 	t.Run("by class", func(t *testing.T) {
 		spec := ErrorSpec{Errno: 1213, SQLState: "40001", Message: "m"}
 		inj := faultAll(&Fault{Error: &spec})
@@ -855,6 +880,48 @@ func TestErrorClose(t *testing.T) {
 			t.Fatalf("HandleConn: %v, want the protocol violation before the error", err)
 		}
 	})
+}
+
+// TestErrorCloseBesideServerError: the server sends the error it closes
+// with while the relay decides a Close error, and up makes it the head of
+// the FIFO just after down saw the server's bytes. The server's error is
+// relayed as the one it closes with, then the injected one, and both
+// connections close; the server's error is never taken for the answer to
+// a substitute that was never sent.
+func TestErrorCloseBesideServerError(t *testing.T) {
+	spec := ErrorSpec{Errno: 1053, SQLState: "08S01", Message: "m", Close: true}
+	closing := mysqltest.Err(4031, "HY000", "inactive")
+	for _, seq := range []byte{0, 1, 2} {
+		t.Run(fmt.Sprintf("seq %d", seq), func(t *testing.T) {
+			asked, release := make(chan struct{}), make(chan struct{})
+			inj := &recordInjector{fault: func(StatementInfo) *Fault {
+				close(asked)
+				<-release
+				return &Fault{Error: &spec}
+			}}
+			var once sync.Once
+			testHookPick = func() {
+				once.Do(func() {
+					close(release)
+					time.Sleep(50 * time.Millisecond) // up makes the entry local
+				})
+			}
+			defer func() { testHookPick = nil }()
+			cl, up, res := injPhase(t, inj, mysqldCaps, Options{}, deCaps)
+			writePkt(t, cl, 0, q("SELECT 4"))
+			<-asked
+			writePkt(t, up, seq, closing)
+			expectPkt(t, cl, seq, closing)
+			expectPkt(t, cl, 1, errPacket(1053, "08S01", "m"))
+			expectEOF(t, cl, "client")
+			if err := result(t, res); err != nil {
+				t.Fatal(err)
+			}
+			if _, outs := inj.seen(); !slices.Equal(outcomesOf(outs), []string{"4/false/1053/08S01"}) {
+				t.Fatalf("outcomes %q", outcomesOf(outs))
+			}
+		})
+	}
 }
 
 // TestErrorOpaque: a command the relay does not model, sent while a

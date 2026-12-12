@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 )
 
 // procSample is a resource snapshot of a process, read from /proc.
@@ -128,12 +130,15 @@ type soakCounters struct {
 	pgOK, pgFault, pgErr atomic.Int64
 	redisOK, redisFault  atomic.Int64
 	redisErr             atomic.Int64
+	mysqlOK, mysqlFault  atomic.Int64
+	mysqlErr             atomic.Int64
 }
 
 func (c *soakCounters) String() string {
-	return fmt.Sprintf("http ok=%d fault=%d err=%d | tcp echo ok=%d err=%d (unexplained by raw-reset %d) | pg ok=%d fault=%d err=%d | redis ok=%d fault=%d err=%d",
+	return fmt.Sprintf("http ok=%d fault=%d err=%d | tcp echo ok=%d err=%d (unexplained by raw-reset %d) | pg ok=%d fault=%d err=%d | redis ok=%d fault=%d err=%d | mysql ok=%d fault=%d err=%d",
 		c.httpOK.Load(), c.httpFault.Load(), c.httpErr.Load(), c.tcpOK.Load(), c.tcpErr.Load(), c.tcpErrUnexpected.Load(),
-		c.pgOK.Load(), c.pgFault.Load(), c.pgErr.Load(), c.redisOK.Load(), c.redisFault.Load(), c.redisErr.Load())
+		c.pgOK.Load(), c.pgFault.Load(), c.pgErr.Load(), c.redisOK.Load(), c.redisFault.Load(), c.redisErr.Load(),
+		c.mysqlOK.Load(), c.mysqlFault.Load(), c.mysqlErr.Load())
 }
 
 // tcpError records a TCP echo error and whether raw-reset explains it.
@@ -147,9 +152,9 @@ func (c *soakCounters) tcpError(t *testing.T, err error) {
 	}
 }
 
-// soakTraffic runs mixed HTTP, TCP, Postgres and Redis traffic until ctx
-// ends and closes every client connection before returning.
-func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.ConnConfig, rd *redisServer, cnt *soakCounters) {
+// soakTraffic runs mixed HTTP, TCP, Postgres, Redis and MySQL traffic
+// until ctx ends and closes every client connection before returning.
+func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.ConnConfig, rd *redisServer, my *mysqlServer, cnt *soakCounters) {
 	var wg sync.WaitGroup
 	webAddr, rawAddr := snag.Addr("web"), snag.Addr("raw")
 	tr := &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 8, DisableCompression: true}
@@ -273,8 +278,56 @@ func soakTraffic(ctx context.Context, t *testing.T, snag *snagProc, pgCfg *pgx.C
 			}(w)
 		}
 	}
+	if my != nil {
+		addr := snag.Addr("sql")
+		for w := 0; w < 2; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ctx.Err() == nil {
+					soakMySQLConn(ctx, t, addr, *my, cnt)
+				}
+			}()
+		}
+	}
 	wg.Wait()
 	tr.CloseIdleConnections()
+}
+
+// soakMySQLConn opens one connection to the mysql proxy and runs up to 50
+// statements that select their own position; an answer is the row asked
+// for or the injected deadlock, anything else counts as an error.
+func soakMySQLConn(ctx context.Context, t *testing.T, addr string, srv mysqlServer, cnt *soakCounters) {
+	fail := func(format string, a ...any) {
+		if ctx.Err() == nil && cnt.mysqlErr.Add(1) <= 5 {
+			t.Logf("mysql soak: "+format, a...)
+		}
+	}
+	c, err := mysqltest.Dial(addr, mysqltest.Config{User: srv.user, Password: srv.pass})
+	if err != nil {
+		fail("login: %v", err)
+		time.Sleep(50 * time.Millisecond)
+		return
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	for i := 0; i < 50 && ctx.Err() == nil; i++ {
+		res, err := c.Query(fmt.Sprintf("SELECT %d AS snag_soak", i))
+		var se *mysqltest.ServerError
+		switch {
+		case err == nil && len(res.Rows) == 1 && string(res.Rows[0]) == string(mysqltest.TextRow(strconv.Itoa(i))):
+			cnt.mysqlOK.Add(1)
+		case errors.As(err, &se) && se.Code == 1213 && se.State == "40001":
+			cnt.mysqlFault.Add(1)
+		case err != nil:
+			fail("statement %d: %v", i, err)
+			return
+		default:
+			fail("statement %d: rows %q", i, res.Rows)
+			return
+		}
+	}
 }
 
 // soakRedisConn opens one connection to the redis proxy and sends
@@ -453,12 +506,34 @@ func TestSoak(t *testing.T) {
 	} else {
 		t.Log("SNAG_TEST_REDIS_URL not set: soak runs without Redis traffic")
 	}
+	var my *mysqlServer
+	mysqlProxy, mysqlRules := "", ""
+	if os.Getenv("SNAG_TEST_MYSQL_DSN") != "" {
+		srv := mysqlFromEnv(t, "mysqld")
+		my = &srv
+		mysqlProxy = yamlf("  - { name: sql, protocol: mysql, listen: \"127.0.0.1:0\", upstream: \"%s\" }\n", srv.addr)
+		mysqlRules = `
+  - name: mysql-err
+    proxy: sql
+    match: { statement: snag_soak }
+    trigger: { percent: 10 }
+    actions:
+      - mysql_error: { preset: mysql_deadlock }
+  - name: mysql-delay
+    proxy: sql
+    trigger: { percent: 10 }
+    actions:
+      - mysql_delay: { ms: 1 }
+`
+	} else {
+		t.Log("SNAG_TEST_MYSQL_DSN not set: soak runs without MySQL traffic")
+	}
 	snag := startSnag(t, yamlf(`version: 1
 seed: 2024
 proxies:
   - { name: web, protocol: http, listen: "127.0.0.1:0", upstream: "%s" }
   - { name: raw, protocol: tcp, listen: "127.0.0.1:0", upstream: "%s" }
-%s%srules:
+%s%s%srules:
   - name: web-delay
     proxy: web
     trigger: { percent: 20 }
@@ -484,7 +559,7 @@ proxies:
     enabled: false
     actions:
       - reset_peer: { after_ms: 200 }
-%s%s`, up.Addr(), echo.Addr(), pgProxy, redisProxy, pgRules, redisRules))
+%s%s%s`, up.Addr(), echo.Addr(), pgProxy, redisProxy, mysqlProxy, pgRules, redisRules, mysqlRules))
 	if pgCfg != nil {
 		host, port, _ := net.SplitHostPort(snag.Addr("db"))
 		p, _ := strconv.Atoi(port)
@@ -495,7 +570,7 @@ proxies:
 
 	// Warm up, then take the baseline with no client connection open.
 	warm, cancelWarm := context.WithTimeout(context.Background(), 10*time.Second)
-	soakTraffic(warm, t, snag, pgCfg, rd, cnt)
+	soakTraffic(warm, t, snag, pgCfg, rd, my, cnt)
 	cancelWarm()
 	if a := quiesce(t, snag); a != 0 {
 		t.Fatalf("after warmup snag still reports %g active connections", a)
@@ -522,6 +597,9 @@ proxies:
 		}
 		if rd != nil {
 			toggleable = append(toggleable, "redis-get-err", "redis-abort")
+		}
+		if my != nil {
+			toggleable = append(toggleable, "mysql-err")
 		}
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
@@ -573,6 +651,9 @@ proxies:
 			if rd != nil {
 				sliders = append(sliders, slider{"redis-delay", fmt.Sprintf(`{"actions":[{"redis_delay":{"ms":%d}}]}`, 1+rng.IntN(3))})
 			}
+			if my != nil {
+				sliders = append(sliders, slider{"mysql-delay", fmt.Sprintf(`{"actions":[{"mysql_delay":{"ms":%d}}]}`, 1+rng.IntN(3))})
+			}
 			for _, pt := range sliders {
 				var patch map[string]any
 				if err := json.Unmarshal([]byte(pt.patch), &patch); err != nil {
@@ -589,7 +670,7 @@ proxies:
 			ccancel()
 		}
 	}()
-	soakTraffic(ctx, t, snag, pgCfg, rd, cnt)
+	soakTraffic(ctx, t, snag, pgCfg, rd, my, cnt)
 	ctlWG.Wait()
 	if mid.Label != "" {
 		// Taken while traffic runs: open client connections hold fds, so
@@ -640,6 +721,12 @@ proxies:
 	}
 	if cnt.redisErr.Load() != 0 {
 		t.Errorf("%d unexpected Redis errors", cnt.redisErr.Load())
+	}
+	if my != nil && (cnt.mysqlOK.Load() == 0 || cnt.mysqlFault.Load() == 0) {
+		t.Errorf("MySQL traffic made no progress or saw no fault: %s", cnt)
+	}
+	if cnt.mysqlErr.Load() != 0 {
+		t.Errorf("%d unexpected MySQL errors", cnt.mysqlErr.Load())
 	}
 	if d := end.FDs - base.FDs; d > 4 {
 		t.Errorf("fd count grew from %d to %d", base.FDs, end.FDs)

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Run the end-to-end tests in test/integration against the real snag binary,
 # and the tests of internal/..., whose live tests use the same servers, then
-# the modules/snagtc container tests when a Docker daemon answers.
+# the Go driver tests of modules/mysqldrivers against the same MySQL and
+# MariaDB, then the modules/snagtc container tests when a Docker daemon
+# answers.
 #
 # Usage: scripts/integration.sh [extra go test flags...]
+#   The flags go to the go test of test/integration and internal/ only, not
+#   to the modules/mysqldrivers and modules/snagtc tests.
 #   SNAG_TEST_PG_DSN  Postgres for the pg tests (default: the server of
 #                     scripts/pg-test-server.sh, with its random password;
 #                     started if it is not running, and then stopped again
@@ -19,13 +23,14 @@
 #                     and skips only when there is none built with TLS
 #   SNAG_TEST_MYSQL_DSN  MySQL for the mysql tests (default: the server of
 #                     scripts/mysql-test-server.sh, started and stopped the
-#                     same way; when it does not start, the mysql tests
-#                     skip)
+#                     same way; when mysqld is missing or does not start,
+#                     this script fails, because the mysql tests never skip)
 #   SNAG_TEST_MARIADB_DSN  MariaDB for the MariaDB tests (default: the
 #                     container of scripts/mariadb-test-server.sh, started
-#                     and stopped the same way when docker info works; this
-#                     script never starts the Docker daemon, and without it
-#                     or the image the MariaDB tests skip)
+#                     and stopped the same way when docker info works, and
+#                     this script fails when it does not start; it never
+#                     starts the Docker daemon, and only without one do the
+#                     MariaDB tests skip)
 #   SNAG_PYTHON       a Python with redis-py for the redis-py driver test,
 #                     which fails when it is missing or cannot import redis
 #                     (default: snag/venv/bin/python in the user's cache
@@ -75,34 +80,29 @@ if [ -z "${SNAG_TEST_REDIS_URL:-}" ] && command -v "${SNAG_REDIS_BIN:-redis-serv
     echo "integration.sh: the test Redis did not start; the redis tests skip" >&2
   fi
 fi
-# MySQL and MariaDB are optional the same way.
+# MySQL must run. MariaDB must run too whenever a Docker daemon answers.
 if [ -z "${SNAG_TEST_MYSQL_DSN:-}" ]; then
   if ! bash scripts/mysql-test-server.sh status >/dev/null 2>&1; then
     mysql_started=1
   fi
-  if SNAG_TEST_MYSQL_DSN="$(bash scripts/mysql-test-server.sh start)"; then
-    export SNAG_TEST_MYSQL_DSN
-  else
-    unset SNAG_TEST_MYSQL_DSN
-    echo "integration.sh: the test MySQL did not start; the mysql tests skip" >&2
-  fi
+  SNAG_TEST_MYSQL_DSN="$(bash scripts/mysql-test-server.sh start)" ||
+    { echo "integration.sh: the test MySQL did not start (is mysqld installed?); set SNAG_TEST_MYSQL_DSN or SNAG_MYSQLD_BIN" >&2; exit 1; }
+  export SNAG_TEST_MYSQL_DSN
 fi
 if [ -z "${SNAG_TEST_MARIADB_DSN:-}" ]; then
   if ! docker info >/dev/null 2>&1; then
-    echo "integration.sh: docker info failed (no Docker daemon); the MariaDB tests skip" >&2
+    echo "integration.sh: MariaDB tests NOT RUN: no Docker daemon" >&2
   else
     if ! bash scripts/mariadb-test-server.sh status >/dev/null 2>&1; then
       mariadb_started=1
     fi
-    if SNAG_TEST_MARIADB_DSN="$(bash scripts/mariadb-test-server.sh start)"; then
-      export SNAG_TEST_MARIADB_DSN
-    else
-      unset SNAG_TEST_MARIADB_DSN
-      echo "integration.sh: the test MariaDB did not start; the MariaDB tests skip" >&2
-    fi
+    SNAG_TEST_MARIADB_DSN="$(bash scripts/mariadb-test-server.sh start)" ||
+      { echo "integration.sh: Docker answers but the test MariaDB did not start; set SNAG_TEST_MARIADB_DSN or fix the container" >&2; exit 1; }
+    export SNAG_TEST_MARIADB_DSN
   fi
 fi
 go test -tags integration -race -count=1 -timeout 30m "$@" ./test/integration/... ./internal/...
+go -C modules/mysqldrivers test -tags integration -race -count=1 -timeout 20m ./...
 if docker info >/dev/null 2>&1; then
   if [ -z "${SNAG_TEST_IMAGE:-}" ]; then
     echo 'integration.sh: Docker tests SKIPPED: SNAG_TEST_IMAGE is not set; build the image with "docker build -t snag:test ." and set SNAG_TEST_IMAGE=snag:test' >&2

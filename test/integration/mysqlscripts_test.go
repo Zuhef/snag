@@ -505,7 +505,7 @@ func TestMariaDBTestServerScript(t *testing.T) {
 		if strings.Contains(log, pw) || strings.Contains(log, nativeHash(pw)) || strings.Contains(log, "mysql pwd=set") || strings.Contains(log, "forbidden") {
 			t.Fatalf("password or its hash on a command line, or a forbidden command ran:\n%s", log)
 		}
-		want := "docker run --rm -d --pull=never --env-file " + r.mbdir + "/env -p 127.0.0.1:" + strconv.Itoa(port) + ":3306 " + mariadbImage + " --max-allowed-packet=64M"
+		want := "docker run --rm -d --pull=never --env-file " + r.mbdir + "/env -p 127.0.0.1:" + strconv.Itoa(port) + ":3306 " + mariadbImage + " --max-allowed-packet=64M --plugin-load-add=auth_ed25519"
 		if !strings.Contains(log, want) {
 			t.Fatalf("stub log lacks %q:\n%s", want, log)
 		}
@@ -700,11 +700,16 @@ func TestMariaDBTestServerScript(t *testing.T) {
 	})
 }
 
+// mysqlDriversLine is how integration.sh runs the Go driver module.
+const mysqlDriversLine = "go -C modules/mysqldrivers test -tags integration -race -count=1 -timeout 20m ./..."
+
 // TestIntegrationScriptMySQL checks that scripts/integration.sh starts the
 // test MySQL, and the test MariaDB when docker works, when their DSNs are
 // unset, hands the DSNs to go test, stops what it started afterwards, leaves
-// running servers alone, never starts the Docker daemon, and never fails the
-// run because one of them is missing or does not start.
+// running servers alone and never starts the Docker daemon. It fails before
+// go test when mysqld is missing or does not start, or when docker answers
+// but the container does not start; only without a Docker daemon does it
+// go on with the MariaDB tests not run.
 func TestIntegrationScriptMySQL(t *testing.T) {
 	got := func(r *scriptRig, file string) string {
 		b, err := os.ReadFile(file)
@@ -766,45 +771,76 @@ func TestIntegrationScriptMySQL(t *testing.T) {
 			t.Fatalf("go test got %q and %q", got(r, r.mysqlDSN), got(r, r.mariadbDSN))
 		}
 		// The one docker info is the module suite's Docker check.
-		if log := r.stubLog(); strings.Contains(log, "mysqld") || strings.Contains(strings.Replace(log, "docker info\n", "", 1), "docker") {
+		if log := strings.Replace(r.stubLog(), mysqlDriversLine, "", 1); strings.Contains(log, "mysqld") || strings.Contains(strings.Replace(log, "docker info\n", "", 1), "docker") {
 			t.Fatalf("integration.sh touched the test servers:\n%s", log)
 		}
 	})
 
-	t.Run("docker down skips MariaDB only", func(t *testing.T) {
+	t.Run("docker down leaves MariaDB not run", func(t *testing.T) {
 		r := newScriptRig(t)
 		out, code := r.run("integration.sh", pgEnv(r, "STUB_DOCKER_DOWN=1"))
 		if code != 0 {
 			t.Fatalf("exit %d\n%s", code, out)
 		}
-		if got(r, r.mariadbDSN) != "unset" || !strings.Contains(out, "MariaDB tests skip") {
+		if got(r, r.mariadbDSN) != "unset" || !strings.Contains(out, "integration.sh: MariaDB tests NOT RUN: no Docker daemon") {
 			t.Fatalf("go test got SNAG_TEST_MARIADB_DSN %q, want it unset with a reason:\n%s", got(r, r.mariadbDSN), out)
 		}
 		mysqlDSNOf(t, got(r, r.mysqlDSN))
 		if log := r.stubLog(); strings.Contains(log, "docker run") || strings.Contains(log, "forbidden") {
 			t.Fatalf("ran a container or a forbidden command:\n%s", log)
 		}
-	})
-
-	t.Run("failed starts do not fail the run", func(t *testing.T) {
-		r := newScriptRig(t)
-		out, code := r.run("integration.sh", pgEnv(r, "STUB_MYSQLD_FAIL=1", "STUB_DOCKER_NOIMAGE=1", "STUB_GO_EXIT=5"))
-		if code != 5 {
-			t.Fatalf("exit %d, want go test's 5\n%s", code, out)
-		}
-		if got(r, r.mysqlDSN) != "unset" || got(r, r.mariadbDSN) != "unset" {
-			t.Fatalf("go test got %q and %q, want both unset", got(r, r.mysqlDSN), got(r, r.mariadbDSN))
-		}
-		if !strings.Contains(out, "mysql tests skip") || !strings.Contains(out, "MariaDB tests skip") {
-			t.Fatalf("no reason printed:\n%s", out)
+		// The driver module needs no Docker: it is the last go command, so
+		// the MySQL DSN checked above is the one it got.
+		if log := r.stubLog(); !strings.Contains(log, "\n"+mysqlDriversLine+"\ndocker info\n") {
+			t.Fatalf("the driver module did not run without Docker:\n%s", log)
 		}
 	})
 
-	t.Run("runs without mysqld", func(t *testing.T) {
+	t.Run("fails when the driver module fails", func(t *testing.T) {
 		r := newScriptRig(t)
-		out, code := r.run("integration.sh", pgEnv(r, "SNAG_MYSQLD_BIN=/nonexistent/mysqld"))
-		if code != 0 || got(r, r.mysqlDSN) != "unset" {
-			t.Fatalf("exit %d, SNAG_TEST_MYSQL_DSN %q; want 0 and unset\n%s", code, got(r, r.mysqlDSN), out)
+		out, code := r.run("integration.sh", pgEnv(r, "STUB_GO_FAIL_ON=-C modules/mysqldrivers"))
+		if code != 9 {
+			t.Fatalf("exit %d, want the driver module's 9\n%s\n%s", code, out, r.stubLog())
 		}
+		if strings.Contains(r.stubLog(), "docker info\ngo test") {
+			t.Fatalf("went on after the driver module failed:\n%s", r.stubLog())
+		}
+		if pids := append(r.fakePIDs(r.mysqldPIDs), r.fakePIDs(r.dockerPIDs)...); len(pids) != 0 {
+			t.Fatalf("servers %v still running:\n%s", pids, r.stubLog())
+		}
+	})
+
+	// failsBeforeGoTest runs integration.sh with env and checks that it
+	// fails with reason before go test runs, and stops the test Postgres
+	// and test MySQL it started.
+	failsBeforeGoTest := func(t *testing.T, reason string, env ...string) {
+		t.Helper()
+		r := newScriptRig(t)
+		pg := filepath.Join(r.dir, "pg")
+		out, code := r.run("integration.sh", r.env(append([]string{"SNAG_PG_DIR=" + pg}, env...)...))
+		if code == 0 || !strings.Contains(out, reason) {
+			t.Fatalf("exit %d, want a failure that says %q:\n%s", code, reason, out)
+		}
+		if strings.Contains(r.stubLog(), "go test") {
+			t.Fatalf("go test ran:\n%s", r.stubLog())
+		}
+		if _, err := os.Stat(filepath.Join(pg, "data", "stub-running")); err == nil {
+			t.Fatalf("the test Postgres still runs:\n%s", r.stubLog())
+		}
+		if pids := append(r.fakePIDs(r.mysqldPIDs), r.fakePIDs(r.dockerPIDs)...); len(pids) != 0 {
+			t.Fatalf("servers %v still running:\n%s", pids, r.stubLog())
+		}
+		if strings.Contains(r.stubLog(), "forbidden") {
+			t.Fatalf("a forbidden command ran:\n%s", r.stubLog())
+		}
+	}
+	t.Run("fails when mysqld does not start", func(t *testing.T) {
+		failsBeforeGoTest(t, "integration.sh: the test MySQL did not start", "STUB_MYSQLD_FAIL=1", "STUB_GO_EXIT=5")
+	})
+	t.Run("fails without mysqld", func(t *testing.T) {
+		failsBeforeGoTest(t, "integration.sh: the test MySQL did not start", "SNAG_MYSQLD_BIN=/nonexistent/mysqld")
+	})
+	t.Run("fails when docker answers but the container does not start", func(t *testing.T) {
+		failsBeforeGoTest(t, "integration.sh: Docker answers but the test MariaDB did not start", "STUB_DOCKER_NOIMAGE=1", "STUB_GO_EXIT=5")
 	})
 }

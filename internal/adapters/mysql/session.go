@@ -31,6 +31,14 @@ var errEnded = errors.New("connection ended by a fault")
 // both of its sides ended.
 var testHookEnd func(t *tracker)
 
+// testHookPick, when set by tests, runs in down between seeing upstream
+// bytes buffered and deciding how to read them.
+var testHookPick func()
+
+// testHookRefused, when set by tests, runs in down after it gave the
+// client the error of a refused rollback.
+var testHookRefused func()
+
 // session is one relayed client connection after its handshake response.
 //
 // The up goroutine reads the client and is the only writer to the
@@ -569,9 +577,14 @@ func (s *session) down() error {
 			}
 			continue
 		}
+		if h := testHookPick; h != nil {
+			h()
+		}
 		s.mu.Lock()
 		opaque := s.t.opaque()
-		sub := !opaque && !s.t.closing && len(s.t.fifo) > 0 && s.t.fifo[0].spec != nil
+		// A head made local since the check above was never sent: the
+		// tracker places these bytes, then the loop answers it.
+		sub := !opaque && !s.t.closing && len(s.t.fifo) > 0 && s.t.fifo[0].spec != nil && !s.t.fifo[0].local
 		s.mu.Unlock()
 		var err error
 		switch {
@@ -659,11 +672,18 @@ func (s *session) substituted() error {
 	if closing || err != nil {
 		return err
 	}
+	refused := pre != nil && e.spec.Rollback
+	if refused {
+		// Nothing the client sends once it sees the error may reach the
+		// server: stop reading it and close the upstream first.
+		_ = s.client.SetReadDeadline(time.Unix(1, 0))
+		s.upstream.Close()
+	}
 	s.mu.Lock()
 	e = s.t.take()
 	s.mu.Unlock()
 	s.wakeUp()
-	out, refused := sig, pre != nil && e.spec.Rollback
+	out := sig
 	code, state := errInfo(sig)
 	switch {
 	case refused, pre == nil && code == e.spec.Errno && state == e.spec.SQLState:
@@ -687,6 +707,9 @@ func (s *session) substituted() error {
 		return s.downEnd(err, false)
 	case refused:
 		_ = s.cw.Flush()
+		if h := testHookRefused; h != nil {
+			h()
+		}
 		return ErrRollbackRefused
 	}
 	return nil

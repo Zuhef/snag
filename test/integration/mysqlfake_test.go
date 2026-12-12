@@ -401,8 +401,8 @@ func fakeDockerRun(dir string, args []string) int {
 	}
 	host, port, ok := strings.Cut(strings.TrimSuffix(publish, ":3306"), ":")
 	if len(flags) != 3 || image != mariadbImage || host != "127.0.0.1" || !ok || !strings.HasSuffix(publish, ":3306") ||
-		strings.Join(command, " ") != "--max-allowed-packet=64M" {
-		fmt.Fprintf(os.Stderr, "fake docker: want --rm -d --pull=never -p 127.0.0.1:<port>:3306 %s --max-allowed-packet=64M, got %q\n", mariadbImage, args)
+		strings.Join(command, " ") != "--max-allowed-packet=64M --plugin-load-add=auth_ed25519" {
+		fmt.Fprintf(os.Stderr, "fake docker: want --rm -d --pull=never -p 127.0.0.1:<port>:3306 %s --max-allowed-packet=64M --plugin-load-add=auth_ed25519, got %q\n", mariadbImage, args)
 		return 125
 	}
 	fi, err := os.Stat(envFile)

@@ -23,7 +23,7 @@
 # container. The script refuses a directory that is a symlink, belongs to
 # another user or is accessible to group or others, and stops only the
 # container it started. max_allowed_packet is 64 MiB, so a row of 16 MiB
-# fits, as on mysqld.
+# fits, as on mysqld, and the ed25519 authentication plugin is loaded.
 set -euo pipefail
 umask 077
 
@@ -152,7 +152,7 @@ case "${1:-}" in
     if cid="$(kept_cid)"; then docker stop "$cid" >/dev/null 2>&1 || true; fi
     rm -f -- "$DIR/cid"
     for attempt in 1 2 3 4 5; do
-      if cid="$(docker run --rm -d --pull=never --env-file "$DIR/env" -p "127.0.0.1:$port:3306" "$IMAGE" --max-allowed-packet=64M 2>"$DIR/run.log")"; then
+      if cid="$(docker run --rm -d --pull=never --env-file "$DIR/env" -p "127.0.0.1:$port:3306" "$IMAGE" --max-allowed-packet=64M --plugin-load-add=auth_ed25519 2>"$DIR/run.log")"; then
         break
       fi
       if [ -n "$retry" ] && [ "$attempt" -lt 5 ] && grep -qE 'port is already allocated|address already in use' "$DIR/run.log"; then

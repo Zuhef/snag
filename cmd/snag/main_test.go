@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/resp"
 	"github.com/zuhef/snag/internal/rules"
@@ -33,6 +36,7 @@ const (
 	// The following steps run in this order after the dial step.
 	envChildHTTP  = "SNAG_TEST_CHILD_HTTP"  // "PROXY:N[:PATH]": N GET requests through an http proxy
 	envChildRedis = "SNAG_TEST_CHILD_REDIS" // "PROXY:N[:CMD]": N commands (default PING) through a redis proxy
+	envChildMySQL = "SNAG_TEST_CHILD_MYSQL" // "PROXY:N[:SQL]": N queries (default SELECT 1) through a mysql proxy, as "app"
 	envChildReset = "SNAG_TEST_CHILD_RESET" // non-empty: reset rules and statistics (snag reset)
 	envChildPut   = "SNAG_TEST_CHILD_PUT"   // non-empty: PUT back the config without its expect block
 	envChildSleep = "SNAG_TEST_CHILD_SLEEP" // duration to sleep before exiting
@@ -106,7 +110,7 @@ func childMain(mode string) int {
 	return code
 }
 
-// childSteps runs the optional HTTP, Redis, reset, config and sleep steps
+// childSteps runs the optional HTTP, Redis, MySQL, reset, config and sleep steps
 // of the helper and records their outcome in b.
 func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyView, b *strings.Builder) {
 	if spec := os.Getenv(envChildHTTP); spec != "" {
@@ -150,6 +154,23 @@ func childSteps(ctx context.Context, c *client.Client, proxies []client.ProxyVie
 					fmt.Fprintf(b, "error=%v\n", err)
 				}
 				fmt.Fprintf(b, "redis=%v\n", replies)
+			}
+		}
+	}
+	if spec := os.Getenv(envChildMySQL); spec != "" {
+		parts := strings.SplitN(spec, ":", 3)
+		n, _ := strconv.Atoi(parts[1])
+		sql := "SELECT 1"
+		if len(parts) == 3 {
+			sql = parts[2]
+		}
+		for _, p := range proxies {
+			if p.Name == parts[0] {
+				replies, err := mysqlQueries(p.Status.Addr, sql, n)
+				if err != nil {
+					fmt.Fprintf(b, "error=%v\n", err)
+				}
+				fmt.Fprintf(b, "mysql=%v\n", replies)
 			}
 		}
 	}
@@ -232,6 +253,63 @@ func redisCommands(ctx context.Context, addr string, args []string, n int) (map[
 		replies[strings.Fields(line)[0]]++
 	}
 	return replies, nil
+}
+
+// mysqlQueries logs in to addr as "app" and runs sql n times, counting the
+// answers: "OK", or the error number.
+func mysqlQueries(addr, sql string, n int) (map[string]int, error) {
+	c, err := mysqltest.Dial(addr, mysqltest.Config{User: "app"})
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	replies := map[string]int{}
+	for range n {
+		_, err := c.Query(sql)
+		var se *mysqltest.ServerError
+		switch {
+		case err == nil:
+			replies["OK"]++
+		case errors.As(err, &se):
+			replies[strconv.Itoa(int(se.Code))]++
+		default:
+			return replies, err
+		}
+	}
+	return replies, nil
+}
+
+// signalRe reads the SIGNAL the mysql relay sends in place of a statement
+// it fails.
+var signalRe = regexp.MustCompile(`^\x03SIGNAL SQLSTATE '([0-9A-Z]{5})' SET MYSQL_ERRNO = ([0-9]+),`)
+
+// startMySQLUpstream runs a fake MySQL server on loopback until the test
+// ends, with the account "app" and no password. It raises the error a
+// SIGNAL names, as a real server does, refuses with 1064 any statement
+// that mentions "faulted", which a faulted statement must never reach,
+// and answers everything else OK.
+func startMySQLUpstream(t *testing.T) string {
+	t.Helper()
+	srv := &mysqltest.Server{Users: map[string]mysqltest.User{"app": {}}, Respond: func(cmd []byte) []byte {
+		if m := signalRe.FindSubmatch(cmd); m != nil {
+			n, _ := strconv.Atoi(string(m[2]))
+			return mysqltest.Packets(1, mysqltest.Err(uint16(n), string(m[1]), "raised"))
+		}
+		if bytes.Contains(cmd, []byte("faulted")) {
+			return mysqltest.Packets(1, mysqltest.Err(1064, "42000", "a faulted statement reached the server"))
+		}
+		return mysqltest.Packets(1, mysqltest.OK(0, 0, mysqltest.StatusAutocommit, 0))
+	}}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		if err := srv.Err(); err != nil {
+			t.Error(err)
+		}
+	})
+	return srv.Addr()
 }
 
 // startRedisUpstream runs a RESP server on loopback until the test ends.
