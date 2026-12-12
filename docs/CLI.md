@@ -286,9 +286,27 @@ The JSON report (`--report`):
 | `events_dropped` | Events the `log.file` writer lost (statistics are unaffected). |
 | `lifetime` | The whole run, never reset: `resets` (statistics resets during the run) and `rules`, keyed by name: every rule enabled at any time during the run (with zero counts when it never fired) and every rule that fired, each with `fired`, `by_action` and `last_fired` (omitted when it never fired). |
 | `expectations` | Omitted when there was nothing to check. `verdict` (`PASS`, `FAIL` or `INCONCLUSIVE`), `inconclusive` (the policy, `fail` or `pass`) and `checks`. |
+| `scenarios` | Every scenario of the final config that ran during `snag run`, in config order (`[]` when none ran), started by `--scenario` or by the command through the API. Only the last run of a scenario is listed, and a scenario removed from the config before the end is left out. Each has `name`, `run`, `result`, `started_at`, `ended_at`, `duration_ms`, `managed` (the names of the rules the run managed, sorted: those of the run, not of a definition an import replaced after it, except when its stats were dropped), `phases`: one per phase the run entered, with `name`, `index`, `started_at`, `ends_at` and `ended_at` (when known) and `stats` as `GET /v1/scenarios/{name}` reports them, and `stats_truncated` (`true` when the engine dropped the run's phase stats to bound memory, omitted otherwise). `duration_ms` comes from the wall clock and is never negative. The definition and its `set:` entries are left out, so header values never reach the report. |
 
 A command that runs `snag reset` clears what `proxies` and `rules` show;
 `lifetime` and the expectation checks are unaffected.
+
+A run still active when the command exits is ended after the command and
+the API have stopped, so its `ended_at` can be later than `finished_at`.
+
+```json
+"scenarios": [
+  {"name": "db-brownout", "run": 1, "result": "command_exited",
+   "started_at": "2026-12-09T17:30:00.120Z", "ended_at": "2026-12-09T17:30:03.410Z",
+   "duration_ms": 3290, "managed": ["pg-deadlock", "pg-slow", "web-503"],
+   "phases": [
+     {"name": "baseline", "index": 0, "started_at": "2026-12-09T17:30:00.120Z",
+      "ends_at": "2026-12-09T17:30:30.120Z", "ended_at": "2026-12-09T17:30:03.410Z",
+      "stats": {"requests": 42, "passes": 42, "faults": 0, "conn_faults": 0,
+                "requests_with_errors": 0, "rules": {"pg-deadlock": 0, "pg-slow": 0, "web-503": 0}}}
+   ]}
+]
+```
 
 Each entry of `expectations.checks`:
 
@@ -327,6 +345,11 @@ properties `snag_version`, `seed` and, when there are checks,
   and its system-out lists the count by action; one that never fired is
   skipped with "rule never fired", or failed with type `unfired` under
   `fail_unfired`.
+- One per entry of `scenarios` (class `snag.scenarios`, named by the
+  scenario), timed by the run's duration, with system-out such as
+  `run 1: command_exited after 3s; phases: baseline` (the duration
+  rounded like the stderr summary line). It is never failed or skipped:
+  how a scenario ended does not change the exit status.
 - One per other check (class `snag.expect`, named by the check `id`): a
   FAIL is a failure of type `expectation`; an INCONCLUSIVE check is a
   failure of type `inconclusive` under the `fail` policy and skipped with
@@ -745,7 +768,11 @@ started is then ended with result `command_exited` as well, although no
 command ran. A scenario still running when the
 command exits ends with result `command_exited`, and a summary line goes
 to stderr; how a scenario ended never changes the exit status. The
-command itself can start and stop scenarios through `SNAG_API`.
+command itself can start and stop scenarios through `SNAG_API`. The
+`scenarios` field of `--report` and the `snag.scenarios` test cases of
+`--junit` list the last run of every scenario that ran, with its result
+and per-phase statistics, also when a later `--scenario` could not start
+(see [Reports](#reports)).
 
 ```
 $ snag run -c examples/scenario.yaml --scenario db-brownout -- go test ./...
