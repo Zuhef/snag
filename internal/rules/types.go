@@ -266,6 +266,7 @@ type ProxySpec struct {
 	TLS         *TLSSpec      `yaml:"tls,omitempty" json:"tls,omitempty"`
 	PG          *PGOptions    `yaml:"pg,omitempty" json:"pg,omitempty"`
 	MySQL       *MySQLOptions `yaml:"mysql,omitempty" json:"mysql,omitempty"`
+	Mock        *MockSpec     `yaml:"mock,omitempty" json:"mock,omitempty"`
 }
 
 // TLSSpec configures TLS from snag to the upstream. Client-side TLS is not

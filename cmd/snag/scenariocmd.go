@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -188,6 +189,24 @@ func escapedYAML(v any) ([]byte, error) {
 	if err := root.Encode(v); err != nil {
 		return nil, err
 	}
+	return escapeYAMLNode(&root, 4)
+}
+
+// escapedYAMLDoc is escapedYAML for YAML that loads back as written, such
+// as MarshalYAML output, printed at indent 2. It parses doc rather than
+// encoding a Go value, which would lose multi-line strings MarshalYAML
+// writes double-quoted.
+func escapedYAMLDoc(doc []byte) ([]byte, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(doc, &root); err != nil {
+		return nil, err
+	}
+	return escapeYAMLNode(&root, 2)
+}
+
+// escapeYAMLNode writes root at indent, double-quoting every string with a
+// character clean would replace and escaping that character.
+func escapeYAMLNode(root *yaml.Node, indent int) ([]byte, error) {
 	var quote func(n *yaml.Node)
 	quote = func(n *yaml.Node) {
 		if n.Kind == yaml.ScalarNode && clean(n.Value) != n.Value {
@@ -197,11 +216,17 @@ func escapedYAML(v any) ([]byte, error) {
 			quote(c)
 		}
 	}
-	quote(&root)
-	b, err := yaml.Marshal(&root)
-	if err != nil {
+	quote(root)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(indent)
+	if err := enc.Encode(root); err != nil {
 		return nil, err
 	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
 	// yaml escapes control characters in a double-quoted string but writes
 	// format characters (bidi overrides, zero-width joiners) as they are.
 	var out strings.Builder

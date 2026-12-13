@@ -203,10 +203,17 @@ func (e *Engine) compileLocked(next *rules.Config, tab runTable, version uint64,
 			maps.Copy(ov, r.tl.Overlay(r.seg))
 		}
 	}
+	compile := rules.RecompileOverlay
 	if validate {
-		return rules.CompileOverlay(next, ov, version, prev)
+		compile = rules.CompileOverlay
 	}
-	return rules.RecompileOverlay(next, ov, version, prev)
+	rs, err := compile(next, ov, version, prev)
+	if err != nil || prev == nil {
+		return rs, err
+	}
+	// Carry the mock tables and their hit counts; New, Apply and Reset
+	// attach freshly compiled ones.
+	return rs.WithMocks(prev.Mocks()), nil
 }
 
 // commitRunsLocked publishes tab: it recompiles the committed config with

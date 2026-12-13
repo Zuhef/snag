@@ -118,6 +118,9 @@ type ProxyExpect struct {
 	// MaxRetryAfterViolations bounds the early retries the Retry-After
 	// checker counted (http proxies covered by the retry_after block).
 	MaxRetryAfterViolations *uint64 `yaml:"max_retry_after_violations,omitempty" json:"max_retry_after_violations,omitempty"`
+	// MaxMockMisses bounds the requests no mock route answered (http
+	// proxies with a mock block).
+	MaxMockMisses *uint64 `yaml:"max_mock_misses,omitempty" json:"max_mock_misses,omitempty"`
 }
 
 // LatencyExpect requires the Quantile of request durations to be at most
@@ -183,6 +186,7 @@ func (e *Expect) DeepCopy() *Expect {
 			p.MinFaultRate = clonePtr(p.MinFaultRate)
 			p.MaxFaultRate = clonePtr(p.MaxFaultRate)
 			p.MaxRetryAfterViolations = clonePtr(p.MaxRetryAfterViolations)
+			p.MaxMockMisses = clonePtr(p.MaxMockMisses)
 			if p.MaxLatency != nil {
 				p.MaxLatency = append([]LatencyExpect(nil), p.MaxLatency...)
 			}
@@ -263,6 +267,7 @@ func validateExpect(e *Expect, errs *ValidationErrors) {
 		seenProxies[p.Name] = true
 		checkCount(errs, path+".min_requests", p.MinRequests)
 		checkCount(errs, path+".max_retry_after_violations", p.MaxRetryAfterViolations)
+		checkCount(errs, path+".max_mock_misses", p.MaxMockMisses)
 		checkMinSamples(errs, path+".min_samples", p.MinSamples)
 		checkRate(errs, path+".max_error_rate", p.MaxErrorRate)
 		checkRate(errs, path+".min_fault_rate", p.MinFaultRate)

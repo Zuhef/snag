@@ -77,6 +77,11 @@ type Event struct {
 	// a failed read of the upstream body or a malformed upstream response.
 	// It is never set for snag's own decisions (faults and other notes).
 	UpstreamError bool `json:"upstream_error,omitempty"`
+	// Mock names the mock route that answered an HTTP request; MockMiss is
+	// set when no route matched and the mock block's unmatched response
+	// answered instead of the upstream.
+	Mock     string `json:"mock,omitempty"`
+	MockMiss bool   `json:"mock_miss,omitempty"`
 	// RetryAfter is set on the terminal event of an HTTP request when the
 	// Retry-After checker looked at it: the request was checked against
 	// an earlier response that told the client to wait, or its own

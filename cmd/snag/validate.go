@@ -7,12 +7,15 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/safefile"
 )
 
 // newValidateCmd builds "snag validate".
 func newValidateCmd() *cobra.Command {
-	var path string
+	var path, filesRoot string
+	var noFiles bool
 	cmd := &cobra.Command{
 		Use:   "validate [-c snag.yaml]",
 		Short: "Check a config file without starting anything",
@@ -22,18 +25,24 @@ includes the checks snag run makes before it starts the command: an
 expect check that a proxy of the file cannot measure (proxies that are
 not in the file are not checked, because the command may add them).
 
+Unless --no-files is given, every body_file is read through the files root
+as snag up would read it, with the same limits: --files-root DIR, else the
+directory snag-files next to the config when it exists (none for stdin). A
+root snag up would refuse is an error too. --no-files checks the file
+alone.
+
 Deadlines depend on when the file is used, so they are only warned about on stderr:
 a rule whose expires_at has already passed would be dropped at start, and
 one whose expires_at is more than 168h ahead would be refused by snag up
 and snag import.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			data, err := readInput(path, cmd.InOrStdin())
-			if err != nil {
-				return err
+			if noFiles && cmd.Flags().Changed("files-root") {
+				return usageError(errors.New("--no-files cannot be combined with --files-root"))
 			}
-			cfg, err := rules.Load(data)
-			if err != nil {
+			// problems prints the field problems of err, or returns err
+			// when it has none.
+			problems := func(err error) error {
 				var ve rules.ValidationErrors
 				if !errors.As(err, &ve) {
 					return err
@@ -44,12 +53,28 @@ and snag import.`,
 				}
 				return withCode(codeFailure, fmt.Errorf("%s: %d problem(s)", displayPath(path), len(ve)))
 			}
-			if ve := rules.CheckExpectRefs(cfg); ve != nil {
-				out := cmd.OutOrStdout()
-				for _, fe := range ve {
-					fmt.Fprintln(out, fieldLine(fe))
+			data, err := readInput(path, cmd.InOrStdin())
+			if err != nil {
+				return err
+			}
+			cfg, err := rules.Load(data)
+			if err != nil {
+				return problems(err)
+			}
+			if ve := append(rules.CheckExpectRefs(cfg), rules.CheckMockExpectRefs(cfg)...); ve != nil {
+				return problems(ve)
+			}
+			if !noFiles {
+				root, _, err := safefile.ResolveRoot(filesRoot, path)
+				if err != nil {
+					return err
 				}
-				return withCode(codeFailure, fmt.Errorf("%s: %d problem(s)", displayPath(path), len(ve)))
+				if root != nil {
+					defer root.Close()
+				}
+				if err := engine.CheckMockFiles(cfg, root); err != nil {
+					return problems(err)
+				}
 			}
 			now := time.Now()
 			for i, r := range cfg.Rules {
@@ -68,5 +93,7 @@ and snag import.`,
 		},
 	}
 	cmd.Flags().StringVarP(&path, "config", "c", "snag.yaml", "config file (YAML); \"-\" reads stdin")
+	cmd.Flags().StringVar(&filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
+	cmd.Flags().BoolVar(&noFiles, "no-files", false, "do not read body_file files (check the config file alone)")
 	return cmd
 }

@@ -5,35 +5,13 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/zuhef/snag/internal/redact"
 )
-
-// sensitiveExact are header names that are never recorded.
-var sensitiveExact = map[string]struct{}{
-	"authorization":       {},
-	"proxy-authorization": {},
-	"cookie":              {},
-	"set-cookie":          {},
-	"x-api-key":           {},
-}
-
-// sensitiveParts: a header whose lower-cased name contains any of these is
-// never recorded.
-var sensitiveParts = []string{"token", "secret", "key", "auth", "password"}
 
 // IsSensitiveHeader reports whether a header (HTTP or gRPC metadata) must
 // never be recorded. Matching is case-insensitive.
-func IsSensitiveHeader(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
-	if _, ok := sensitiveExact[n]; ok {
-		return true
-	}
-	for _, p := range sensitiveParts {
-		if strings.Contains(n, p) {
-			return true
-		}
-	}
-	return false
-}
+func IsSensitiveHeader(name string) bool { return redact.IsSensitiveHeader(name) }
 
 // RedactedValue replaces the value of a sensitive header.
 const RedactedValue = "[redacted]"

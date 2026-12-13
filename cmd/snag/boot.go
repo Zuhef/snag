@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"os"
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
@@ -48,6 +49,10 @@ type bootOptions struct {
 	// enabled in the rule set in force after every commit
 	// (engine.Options.OnEffective).
 	onEffective func([]string)
+
+	// filesRoot is the directory body_file paths are read from (nil:
+	// none). The caller opens it and closes it after the instance.
+	filesRoot *os.Root
 }
 
 // instance is a running engine and control API.
@@ -60,7 +65,12 @@ type instance struct {
 // boot builds and starts the engine and the control API. On failure
 // everything already started is released.
 func boot(ctx context.Context, o bootOptions) (*instance, error) {
-	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit, OnEffective: o.onEffective})
+	var rootPath string
+	if o.filesRoot != nil {
+		rootPath = o.filesRoot.Name()
+	}
+	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit, OnEffective: o.onEffective,
+		FilesRoot: o.filesRoot, FilesRootPath: rootPath})
 	if err != nil {
 		return nil, err
 	}

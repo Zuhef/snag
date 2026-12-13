@@ -68,6 +68,19 @@
 //	GET    /v1/proxies/{name}        ProxyView
 //	PUT    /v1/proxies/{name}        ProxySpec (JSON or YAML; name empty or equal) -> ProxyView
 //	DELETE /v1/proxies/{name}        204
+//	GET    /v1/proxies/{name}/mock   MockView (404 "no mock block")
+//	PUT    /v1/proxies/{name}/mock   MockSpec (JSON or YAML) -> MockView
+//	DELETE /v1/proxies/{name}/mock   204
+//	GET    /v1/proxies/{name}/mock/routes                  []MockRoute
+//	POST   /v1/proxies/{name}/mock/routes[?before=ROUTE]   MockRoute -> 201 MockRoute (409 duplicate)
+//	GET    /v1/proxies/{name}/mock/routes/{route}          MockRoute
+//	PUT    /v1/proxies/{name}/mock/routes/{route}          MockRoute -> MockRoute
+//	PATCH  /v1/proxies/{name}/mock/routes/{route}          RFC 7396 merge patch -> MockRoute
+//	DELETE /v1/proxies/{name}/mock/routes/{route}          204
+//	POST   /v1/proxies/{name}/mock/routes/{route}/enable   -> MockRoute
+//	POST   /v1/proxies/{name}/mock/routes/{route}/disable  -> MockRoute
+//	POST   /v1/proxies/{name}/mock/reset                   -> VersionView (version unchanged)
+//	POST   /v1/proxies/{name}/mock/reload                  -> VersionView
 //	GET    /v1/rules                 []Rule
 //	POST   /v1/rules                 Rule (JSON or YAML) -> 201 Rule (409 duplicate)
 //	GET    /v1/rules/{name}          Rule
@@ -80,7 +93,7 @@
 //	POST   /v1/reset                 -> VersionView
 //	GET    /v1/config                Config as JSON, or YAML when Accept prefers application/yaml
 //	PUT    /v1/config                whole Config, YAML or JSON by Content-Type -> VersionView
-//	POST   /v1/validate              config, rule or proxy -> ValidateView
+//	POST   /v1/validate              ?kind=config|rule|proxy|scenario|mock|mock_route -> ValidateView
 //	GET    /v1/presets               rules.PresetCatalog
 //	GET    /v1/stats                 events.Snapshot
 //	GET    /v1/log                   ?limit&proxy&rule&kind&since_seq -> LogView
@@ -103,6 +116,11 @@
 // the 1 MiB body limit, so aliasing a long string cannot store a huge
 // value.
 //
+// A proxy view omits the mock block (status.mock summarizes it). PUT of a
+// proxy without a mock member keeps the block; mock: null deletes it. A
+// mock POST, PUT, PATCH or DELETE is one commit, as above. Mock reset
+// changes no config: like panic, it leaves the version as it is.
+//
 // PATCH follows RFC 7396: objects merge, null deletes, arrays (such as
 // actions) are replaced whole, so a slider sends the full actions array.
 // Because members merge, switching trigger kind needs the old kind set to
@@ -115,7 +133,13 @@
 // "listen" a proxy, anything else a whole config. A rule or proxy is
 // validated inside a copy of the current config (replacing the one with the
 // same name, else appended), so references to proxies resolve. It never
-// applies anything and always answers 200 with ok and errors.
+// applies anything and always answers 200 with ok and errors. ?kind=
+// names the document instead (400 for an unknown kind); a mock block or
+// route is checked as the block of a new upstream-less http proxy, or with
+// ?proxy=NAME in place of that proxy's block or same-named route as PUT
+// or POST there would (404 for an unknown proxy, 400 for other kinds), and
+// without ?kind= an object with "responses" is a mock route. Validation
+// never reads body_file fixtures.
 //
 // GET /v1/log answers at most MaxLogResponseBytes (32 MiB). JSON escaping
 // can make a captured body six times longer than the bytes the ring

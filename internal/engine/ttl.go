@@ -262,7 +262,7 @@ func (e *Engine) onTimer(gen uint64) {
 		}
 		return
 	}
-	if _, err := e.applyLocked(func(*rules.Config) error { return nil }, commitExpire, now); err != nil {
+	if _, err := e.applyLocked(func(*rules.Config) error { return nil }, commitExpire, now, nil); err != nil {
 		e.logger.Error("rule expiry failed; retrying", "err", err, "retry_in", expiryRetry)
 		// Retrying would hold the scenarios' faults: a timer recompile
 		// that fails ends every run.

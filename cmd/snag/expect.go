@@ -403,6 +403,9 @@ func proxyChecks(e *rules.Expect, pe *rules.ProxyExpect, in expectInput, overflo
 	if pe.MaxRetryAfterViolations != nil {
 		out = append(out, retryAfterCheck(pe, ps, unknownStats, proto, protoKnown))
 	}
+	if pe.MaxMockMisses != nil {
+		out = append(out, mockMissesCheck(pe, ps, unknownStats, proto, protoKnown))
+	}
 	return out
 }
 

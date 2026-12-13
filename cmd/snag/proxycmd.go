@@ -53,6 +53,7 @@ type proxyAddOptions struct {
 	tlsUpstream, tlsInsecure         bool
 	tlsServerName, tlsCAFile         string
 	pgClientTLS, mysqlClientTLS      string
+	mock                             bool
 }
 
 // spec builds the ProxySpec the flags describe.
@@ -80,6 +81,9 @@ func (o *proxyAddOptions) spec() rules.ProxySpec {
 	if o.mysqlClientTLS != "" {
 		p.MySQL = &rules.MySQLOptions{ClientTLS: o.mysqlClientTLS}
 	}
+	if o.mock {
+		p.Mock = &rules.MockSpec{}
+	}
 	return p
 }
 
@@ -92,20 +96,30 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	}
 	last := len(protos) - 1
 	cmd := &cobra.Command{
-		Use:   "add --name NAME --protocol " + strings.Join(protos, "|") + " --listen ADDR --upstream HOST:PORT",
+		Use:   "add --name NAME --protocol " + strings.Join(protos, "|") + " --listen ADDR (--upstream HOST:PORT | --mock)",
 		Short: "Add a proxy and start its listener",
+		Long: `Add a proxy and start its listener. --upstream is required, except for an
+http proxy with --mock: that proxy gets an empty mock block (add routes with
+"snag mock add") and, without an upstream, answers every request itself.`,
 		Example: `  snag proxy add --name pg-main --protocol pg --listen :15432 --upstream 127.0.0.1:5432
   snag proxy add --name api --protocol http --listen :18080 --upstream api.internal:443 --tls-upstream
   snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.0.1:6379
-  snag proxy add --name db --protocol mysql --listen :13306 --upstream 127.0.0.1:3306`,
-		Args: noArgs,
+  snag proxy add --name db --protocol mysql --listen :13306 --upstream 127.0.0.1:3306
+  snag proxy add --name stub --protocol http --listen :18081 --mock`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if o.mock {
+				// Runs before cobra checks required flags.
+				_ = cmd.Flags().SetAnnotation("upstream", cobra.BashCompOneRequiredFlag, []string{"false"})
+			}
+			return noArgs(cmd, args)
+		},
 		RunE: cf.runE(func(ctx context.Context, cmd *cobra.Command, c *client.Client, _ []string) error {
 			v, err := c.AddProxy(ctx, o.spec())
 			if err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "added proxy %s (%s) %s -> %s [%s]\n",
-				clean(v.Name), v.Protocol, clean(listenAddr(v.Listen, viewStatus(v))), clean(upstreamLabel(v.ProxySpec)), clean(viewStatus(v).label(v.Enabled)))
+				clean(v.Name), v.Protocol, clean(listenAddr(v.Listen, viewStatus(v))), clean(upstreamLabel(v.ProxySpec, v.Status.Mock != nil)), clean(viewStatus(v).label(v.Enabled)))
 			return nil
 		}),
 	}
@@ -113,7 +127,7 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	f.StringVar(&o.name, "name", "", "proxy name ([a-z0-9][a-z0-9-]{0,62})")
 	f.StringVar(&o.protocol, "protocol", string(rules.ProtocolTCP), "protocol: "+strings.Join(protos[:last], ", ")+" or "+protos[last])
 	f.StringVar(&o.listen, "listen", "", "listen address; a bare :port means 127.0.0.1:port")
-	f.StringVar(&o.upstream, "upstream", "", "upstream host:port")
+	f.StringVar(&o.upstream, "upstream", "", "upstream host:port (may be left out with --mock)")
 	f.BoolVar(&o.allowRemote, "allow-remote", false, "allow a non-loopback listen address")
 	f.IntVar(&o.maxConns, "max-conns", 0, "maximum concurrent client connections (0 = unlimited)")
 	f.BoolVar(&o.disabled, "disabled", false, "create the proxy disabled (connections refused)")
@@ -123,6 +137,7 @@ func newProxyAddCmd(cf *clientFlags) *cobra.Command {
 	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
 	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default) or passthrough")
 	f.StringVar(&o.mysqlClientTLS, "mysql-client-tls", "", "mysql only: deny (default) or passthrough")
+	f.BoolVar(&o.mock, "mock", false, "http only: give the proxy an empty mock block")
 	for _, name := range []string{"name", "listen", "upstream"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
@@ -153,7 +168,7 @@ func newProxyLsCmd(cf *clientFlags) *cobra.Command {
 			t := newTable(cmd.OutOrStdout(), "NAME", "PROTOCOL", "LISTEN", "UPSTREAM", "STATUS", "CONNS")
 			for i := range ps {
 				st := viewStatus(&ps[i])
-				t.row(ps[i].Name, string(ps[i].Protocol), listenAddr(ps[i].Listen, st), upstreamLabel(ps[i].ProxySpec), st.label(ps[i].Enabled), itoa(st.conns))
+				t.row(ps[i].Name, string(ps[i].Protocol), listenAddr(ps[i].Listen, st), upstreamLabel(ps[i].ProxySpec, ps[i].Status.Mock != nil), st.label(ps[i].Enabled), itoa(st.conns))
 			}
 			return t.flush()
 		}),

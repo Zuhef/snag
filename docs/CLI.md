@@ -9,6 +9,7 @@ snag run       Run a command against snag and report which faults fired (CI mode
 snag validate  Check a config file without starting anything
 snag proxy     Manage proxies of a running snag (add, ls, rm, enable, disable)
 snag rule      Manage fault rules of a running snag (add, ls, get, set, rm, on, off)
+snag mock      Manage the mock routes of an http proxy of a running snag (ls, get, add, replace, set, rm, on, off, block, drop, export, import, reset, reload)
 snag preset    List presets and add rules from them (ls, apply)
 snag scenario  Run and manage scenarios (timelines of rule phases) of a running snag (ls, get, add, replace, rm, start, stop, status)
 snag panic     Show or set panic mode (bypass every rule at once)
@@ -31,6 +32,7 @@ snag version   Print the snag version
 - [snag validate](#snag-validate)
 - [snag proxy](#snag-proxy)
 - [snag rule](#snag-rule)
+- [snag mock](#snag-mock)
 - [snag preset](#snag-preset)
 - [snag panic](#snag-panic)
 - [snag reset](#snag-reset)
@@ -89,11 +91,11 @@ Client commands take these flags:
 | Code | Meaning |
 |---|---|
 | 0 | Success. |
-| 1 | The command failed: an API error, an invalid config, `snag validate` found problems, the API could not be reached. |
+| 1 | The command failed: an API error, an invalid config, `snag validate` found problems, a refused [files root](CONFIG.md#files-root) (`snag up`, `snag validate`), the API could not be reached. |
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
 | 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
 | 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a port in use, command not found, a report that could not be written). |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, command not found, a report that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
 
 `snag run` emits 121 and 122 only when the command itself exited 0, so they
@@ -114,9 +116,11 @@ snag: validation failed
 Values that come from the running snag (rule and proxy names, match
 patterns, bodies, captured traffic) can hold terminal control characters.
 Tables and text lines replace control and format characters (escape
-sequences, BEL, bidi overrides, newlines) with `?`. `rule get` and
-`export` print YAML, which escapes control characters (format characters
-such as bidi overrides are printed as they are). `--json` output keeps
+sequences, BEL, bidi overrides, newlines) with `?`. `rule get`,
+`export` and `mock export` print YAML, which escapes control characters
+(format characters such as bidi overrides are printed as they are);
+`mock get` does the same, and falls back to escaping format characters
+too when a route holds one. `--json` output keeps
 every value intact but writes DEL, the C1 controls U+0080-U+009F (8-bit
 CSI and OSC) and format characters such as U+202E as `\uXXXX` escapes, in
 addition to the control characters below U+0020 that JSON always escapes;
@@ -146,6 +150,7 @@ file that client commands read. With `--allow-remote-api`, a token from
 | `--seed N` | Global seed for fault decisions (overrides the config; `0` = random). |
 | `--no-ui` | Do not serve the web dashboard. |
 | `--allow-remote-api` | Allow the control API on a non-loopback address (dangerous; see the [security model](../README.md#security-model)). |
+| `--files-root DIR` | Directory `body_file` fixtures of [mock routes](CONFIG.md#mock) are read from. Default: `snag-files` next to the `-c` file when it exists (none for stdin). A root that is a symbolic link, not a directory, world-writable, `/`, or the home directory or one containing it stops `snag up` (exit 1). See [Files root](CONFIG.md#files-root). |
 
 Output on stdout:
 
@@ -171,6 +176,11 @@ With `--no-ui` the first line is `API: http://127.0.0.1:8475`. Without
 proxies the table is replaced by `Proxies: none (add one with "snag proxy add")`.
 Log lines (proxy listening, API listening, the token file path) go to
 stderr.
+
+The UPSTREAM column shows `mock` for an `http` proxy without an upstream
+(it answers every request from its mock block), and adds ` +mock` after
+the upstream of a proxy that also has a mock block
+(`127.0.0.1:8000 +mock`, `api.internal:443 (tls) +mock`).
 
 `snag up` fails (exit 1) when the config is invalid, a listener cannot be
 bound, or the API address is not loopback without `--allow-remote-api`:
@@ -208,6 +218,7 @@ not served.
 | `--fail-unfired` | Require every rule that was enabled at any time during the run to fire at least once (sets `expect.fail_unfired: true`, creating the block when the config has none). |
 | `--scenario NAME` | Start this scenario of the config before the command (repeatable or comma separated, at most 16). See [Scenarios elsewhere in the CLI](#scenarios-elsewhere-in-the-cli). |
 | `--inconclusive fail\|pass` | Policy for an INCONCLUSIVE verdict (overrides `expect.inconclusive`): `fail` exits 121, `pass` exits 0. Another value is a snag failure (125). |
+| `--files-root DIR` | Directory `body_file` fixtures are read from, as for `snag up`. A refused root is a snag failure (125). |
 | `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
 A new report file is created with mode 0644 minus the umask; replacing an
@@ -228,15 +239,19 @@ proxy of the config cannot measure (a latency check on a `pg` or `tcp`
 proxy, an error rate check on a proxy that is not `http` or `grpc`,
 request counts on a `tcp` proxy,
 `max_retry_after_violations` on a proxy that is not `http` or not covered
-by the config's `retry_after` block) are a snag failure (125).
+by the config's `retry_after` block, `max_mock_misses` on a proxy that is
+not `http` or has no mock block) are a snag failure (125).
 
 The checks read statistics of the whole run, which a statistics reset by
 the command (`snag reset`, `POST /v1/reset`) does not clear, and the set
 of rules that were enabled at any time during the run (also rules the
 command added, rules deleted before the end and rules removed by their
-`ttl`). Each check is PASS, FAIL or INCONCLUSIVE (too little traffic to
-decide); the run's verdict is FAIL if any check failed, else INCONCLUSIVE
-if any check was inconclusive, else PASS.
+`ttl`). Requests still in flight when the command exits are waited for
+(at most 2 seconds) and counted; a request cut at that limit counts as a
+request without an error, with a latency of about 2 seconds. Each check is
+PASS, FAIL or INCONCLUSIVE (too little traffic to decide); the run's
+verdict is FAIL if any check failed, else INCONCLUSIVE if any check was
+inconclusive, else PASS.
 
 After the command exits, a FAIL or INCONCLUSIVE verdict is printed on
 stderr with one line per check that did not pass; PASS prints nothing:
@@ -247,11 +262,26 @@ snag: expectations FAILED (1 of 3 checks)
   INCONCLUSIVE proxy:api:max_error_rate: error rate <= 0.01, observed 0; only 12 requests; at least 20 needed (min_samples)
 ```
 
+`max_mock_misses` (kind `mock_misses`) counts the requests a proxy's
+[mock block](CONFIG.md#mock) answered with its `unmatched` response. The
+count is exact: misses over the limit are a FAIL even for a proxy the
+command added and removed again, and a proxy the command added without a
+mock block passes with 0 misses. Otherwise it is INCONCLUSIVE when proxy
+statistics overflowed, when the proxy is not `http`, and when it is in
+neither the start nor the final config. `snag validate` checks only
+proxies of the file, so it prints `ok` for a mistyped proxy name, and the
+run then reports:
+
+```
+snag: expectations INCONCLUSIVE (1 of 1 checks)
+  INCONCLUSIVE proxy:apx:max_mock_misses: mock misses <= 0; protocol unknown: the proxy is in neither the start nor the final config
+```
+
 Exit status, first match wins:
 
 1. snag itself failed (start errors, invalid `expect` block, a check a
-   proxy cannot measure, conflicting flags, a report that could not be
-   written): **125**.
+   proxy cannot measure, a refused files root, conflicting flags, a
+   report that could not be written): **125**.
 2. The command exited non-zero: **the command's status** (128+N when it
    was killed by signal N).
 3. At least one check FAILED: **122**.
@@ -282,7 +312,7 @@ The JSON report (`--report`):
 | `started_at`, `finished_at`, `duration_ms` | snag start to command exit. |
 | `command`, `exit_code` | The command line and `snag run`'s own exit status (which can be 121 or 122, see above). |
 | `command_exit_code` | The command's own exit status (128+N when it was killed by signal N). Omitted when the command never ran. |
-| `proxies` | Since the last statistics reset. Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `requests_with_errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`, `retry_after` (when not all zero). |
+| `proxies` | Since the last statistics reset. Per proxy that saw traffic: `requests`, `passes`, `faults`, `conn_faults`, `errors`, `requests_with_errors`, `conns_opened`, `conns_closed`, `conns_active`, `bytes`, `faults_by_action`, `latency` (histogram), `rates`, `retry_after` (when not all zero), and `mocked`, `mock_misses` and `mock_routes` (requests mock routes answered, requests the unmatched answer got, and `mocked` by route; each when not zero). |
 | `rules` | Since the last statistics reset. Every rule of the final config in order, then rules that fired but were removed before the end: `name`, `proxy`, `fired`, `by_action`. The Retry-After checker's `_retry_after` is not a rule and is left out (its refaults are in `proxies`). |
 | `events_dropped` | Events the `log.file` writer lost (statistics are unaffected). |
 | `lifetime` | The whole run, never reset: `resets` (statistics resets during the run) and `rules`, keyed by name: every rule enabled at any time during the run (with zero counts when it never fired) and every rule that fired, each with `fired`, `by_action` and `last_fired` (omitted when it never fired). |
@@ -313,8 +343,8 @@ Each entry of `expectations.checks`:
 
 | Field | Meaning |
 |---|---|
-| `id` | `rule:<name>:fired` or `rule:<name>:<action>:fired`; `unfired:<name>`; `proxy:<name>:min_requests`, `max_error_rate`, `min_fault_rate`, `max_fault_rate`, `max_retry_after_violations`, or `max_latency:p<percent>` (`p99`, `p99.9`, `p50`). |
-| `kind` | `rule_fired`, `unfired`, `min_requests`, `error_rate`, `fault_rate`, `latency` or `retry_after_violations`. |
+| `id` | `rule:<name>:fired` or `rule:<name>:<action>:fired`; `unfired:<name>`; `proxy:<name>:min_requests`, `max_error_rate`, `min_fault_rate`, `max_fault_rate`, `max_retry_after_violations`, `max_mock_misses`, or `max_latency:p<percent>` (`p99`, `p99.9`, `p50`). |
+| `kind` | `rule_fired`, `unfired`, `min_requests`, `error_rate`, `fault_rate`, `latency`, `retry_after_violations` or `mock_misses`. |
 | `target`, `action` | The rule or proxy name; the action of a `rule_fired` check that counts one action. |
 | `verdict` | `PASS`, `FAIL` or `INCONCLUSIVE`. |
 | `observed` | What was measured (a count, a rate or a latency bucket bound in ms); `null` when unknown or above the largest latency bucket. |
@@ -359,7 +389,7 @@ properties `snag_version`, `seed` and, when there are checks,
 ## snag validate
 
 ```
-snag validate [-c snag.yaml]
+snag validate [-c snag.yaml] [--files-root DIR | --no-files]
 ```
 
 Check a config file offline. Every problem is printed as `field: message`
@@ -384,6 +414,23 @@ snag-live.yaml: ok (2 proxies, 3 rules)
 | Flag | Meaning |
 |---|---|
 | `-c, --config FILE` | Config file (YAML); `-` reads stdin. Default `snag.yaml`. |
+| `--files-root DIR` | Directory `body_file` fixtures are read from (default `snag-files` next to the config when it exists; none for stdin). |
+| `--no-files` | Do not read `body_file` fixtures: check the config file alone. Combined with `--files-root` it is a usage error (exit 2): `--no-files cannot be combined with --files-root`. |
+
+Unless `--no-files` is given, every `body_file` of a [mock block](CONFIG.md#mock)
+is read through the [files root](CONFIG.md#files-root) as `snag up` would
+read it, with the same limits, and a root `snag up` would refuse is an
+error (exit 1):
+
+```
+$ snag validate -c mock.yaml
+proxies[0].mock.routes[0].responses[0].body_file: cannot read: openat users/2.json: no such file or directory
+snag: mock.yaml: 1 problem(s)
+$ snag validate -c mock.yaml --files-root ~/shared
+snag: files root /home/me/shared: must not be world-writable
+$ snag validate -c mock.yaml --no-files
+mock.yaml: ok (1 proxies, 0 rules)
+```
 
 ```
 $ snag validate -c examples/snag.yaml
@@ -398,15 +445,21 @@ Only the affected listener restarts.
 ### snag proxy add
 
 ```
-snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis|mysql --listen ADDR --upstream HOST:PORT [flags]
+snag proxy add --name NAME --protocol tcp|http|grpc|pg|redis|mysql --listen ADDR (--upstream HOST:PORT | --mock) [flags]
 ```
+
+`--upstream` is required, except for an `http` proxy with `--mock`: that
+proxy gets an empty [mock block](CONFIG.md#mock) (add routes with
+[`snag mock add`](#snag-mock)) and, without an upstream, answers every
+request itself (404 until a route matches).
 
 | Flag | Meaning |
 |---|---|
 | `--name` | Proxy name (`[a-z0-9][a-z0-9-]{0,62}`). |
 | `--protocol` | `tcp`, `http`, `grpc`, `pg`, `redis` or `mysql` (default `tcp`). |
 | `--listen` | Listen address; a bare `:port` means `127.0.0.1:port`. |
-| `--upstream` | Upstream `host:port`. |
+| `--upstream` | Upstream `host:port` (may be left out with `--mock`). |
+| `--mock` | `http` only: give the proxy an empty mock block. On another protocol the server answers `mock: only http proxies support mock`. |
 | `--max-conns N` | Maximum concurrent client connections (`0` = unlimited). |
 | `--disabled` | Create the proxy disabled (connections refused). |
 | `--allow-remote` | Allow a non-loopback listen address. For `http` proxies, also accept any `Host` header (see `allow_remote` in [CONFIG.md](CONFIG.md)). |
@@ -425,6 +478,8 @@ $ snag proxy add --name cache --protocol redis --listen :16379 --upstream 127.0.
 added proxy cache (redis) 127.0.0.1:16379 -> 127.0.0.1:6379 [listening]
 $ snag proxy add --name mydb --protocol mysql --listen :13306 --upstream 127.0.0.1:3306
 added proxy mydb (mysql) 127.0.0.1:13306 -> 127.0.0.1:3306 [listening]
+$ snag proxy add --name stub --protocol http --listen :18001 --mock
+added proxy stub (http) 127.0.0.1:18001 -> mock [listening]
 ```
 
 The client TLS mode of a pg or mysql proxy shows only in `snag proxy ls
@@ -438,11 +493,16 @@ snag proxy ls [--json]
 ```
 
 Alias `list`. Lists proxies with their status and open connections.
+UPSTREAM is `mock` for a proxy without an upstream that answers from its
+mock block, and ends in ` +mock` for a proxy with an upstream and a mock
+block. `--json` prints the proxy views of [API.md](API.md#endpoints),
+which leave the mock block out and summarize it in `status.mock`.
 
 ```
-NAME  PROTOCOL  LISTEN           UPSTREAM        STATUS     CONNS
-web   http      127.0.0.1:18000  127.0.0.1:8000  listening  0
-db    pg        127.0.0.1:15432  127.0.0.1:5432  disabled   0
+NAME  PROTOCOL  LISTEN           UPSTREAM              STATUS     CONNS
+web   http      127.0.0.1:18000  127.0.0.1:8000 +mock  listening  0
+db    pg        127.0.0.1:15432  127.0.0.1:5432        disabled   0
+stub  http      127.0.0.1:18001  mock                  listening  0
 ```
 
 ### snag proxy rm | enable | disable
@@ -452,6 +512,9 @@ snag proxy rm NAME...        # aliases: remove, delete. Rules and retry_after.pr
 snag proxy enable NAME...    # start listening
 snag proxy disable NAME...   # stop listening; connections are refused
 ```
+
+`enable` and `disable` keep a proxy's mock block, its routes and their
+hits.
 
 ## snag rule
 
@@ -592,6 +655,162 @@ snag rule on NAME...     # alias: enable
 snag rule off NAME...    # alias: disable
 ```
 
+## snag mock
+
+Manage the [mock routes](CONFIG.md#mock) of an http proxy in a running
+snag. A route answers matching requests itself instead of forwarding them;
+routes are tried in order, and the first enabled route whose match passes
+answers with its responses in order (the last one repeats). Changes take
+effect immediately and never restart the proxy.
+
+```
+snag mock add (-f FILE | --name R [--method M] [--path GLOB] ...) [--before ROUTE]
+snag mock ls [--json]                 # alias: list
+snag mock get NAME [--json]
+snag mock set NAME key.path=value...
+snag mock replace NAME -f FILE
+snag mock rm NAME...                  # aliases: remove, delete
+snag mock on NAME...                  # alias: enable
+snag mock off NAME...                 # alias: disable
+snag mock block on|off [--status N] [--body S]
+snag mock drop
+snag mock export [-o FILE]
+snag mock import -f FILE
+snag mock reset
+snag mock reload
+```
+
+Every subcommand needs `--proxy NAME`, the http proxy whose mock block to
+manage (`snag: --proxy is required`, exit 2), and takes `--api` and
+`--api-host` like the other API commands. A proxy without a block
+answers `snag: snag api: 404 no mock block`, exit 1; `add` and `import`
+create one.
+
+| Command | What it does |
+|---|---|
+| `add` | Adds a route, appended or with `--before ROUTE` in front of another. It serves as soon as it is added unless `--disabled`. |
+| `ls` | Lists the routes in order. `HITS` counts the requests a route answered since its sequence (re)started and `NEXT` is the 1-based response its next hit gets. The last line is the [files root](CONFIG.md#files-root) `body_file` paths are read from on the server (`none` without one). `--json` prints the block with its status as the API returns it. |
+| `get` | Prints one route as YAML (or JSON with `--json`), ready for `replace`. |
+| `set` | Changes fields of a route with a JSON merge patch (below). |
+| `replace` | Replaces the route NAME with the one in FILE, keeping its place. The name in the file must be NAME or be left out; a route without `enabled` is enabled. |
+| `rm`, `on`, `off` | Remove, enable or disable routes. `off` keeps their hits. |
+| `block` | `on`: requests no route matches get the unmatched answer (404 and a short text body unless `--status` and `--body` change it) instead of going upstream. `off`: they go upstream again. A proxy without an upstream always answers them. |
+| `drop` | Removes the whole block (routes and settings), so every request goes upstream again. A proxy without an upstream must keep its block: give it an upstream first. |
+| `export` | Prints the block as YAML that `import` takes back, without its status. |
+| `import` | Replaces the whole block with FILE (`-` reads stdin) in one step. Routes whose definition did not change keep their hits and sequences. |
+| `reset` | Restarts the response sequences of every route; statistics are kept. |
+| `reload` | Reads the `body_file` fixtures of the block again and serves their current content. |
+
+`snag mock add` flags:
+
+| Flag | Meaning |
+|---|---|
+| `-f, --file FILE` | A route in YAML or JSON, with any number of responses (sequences, `times`, templates); `-` reads stdin. |
+| `--name` | Route name; builds a route with one response from the flags below. |
+| `--method` | Match this HTTP method. |
+| `--path GLOB` | Match URL paths with this glob (no query string). |
+| `--host GLOB` | Match `Host` headers with this glob. |
+| `--header NAME=GLOB` | Match a request header, repeatable. An empty GLOB matches a present, empty header. |
+| `--status N` | Response status (default 200). |
+| `--body S` | Response body. |
+| `--body-file PATH` | Response body file, a path under the server's files root. |
+| `--content-type` | Response `Content-Type`. |
+| `--set-header NAME=VALUE` | Set a response header, repeatable. |
+| `--template` | Expand placeholders in the body and `X-*` header values (see [Templates](CONFIG.md#templates)). |
+| `--before ROUTE` | Insert the route before ROUTE instead of appending it. |
+| `--disabled` | Add the route disabled. |
+
+`-f` cannot be combined with the route flags (`snag: -f cannot be combined
+with --name`, exit 2), and neither can `--body` with `--body-file`.
+`--body-file` is sent as given and read on the server, under the files
+root snag was started with, not on the machine running the command. Use
+`-f` for a sequence of responses.
+
+`snag mock set` types values as [`snag rule set`](#snag-rule-set) does:
+each value takes the type of its field in the route schema
+(`responses[0].status=503` is a number, `responses[0].body=42` a
+string, `enabled=false` a boolean, objects and lists take JSON). `null`
+clears an optional field that is not text (`match.headers=null`); an empty
+value clears an optional text field (`match.path=`,
+`responses[0].body_file=`). Lists are addressed by index: `responses[0].times=1`
+changes the first response and keeps the others, and `responses[1]=null`
+removes the second; the whole list is sent, since a merge patch replaces
+lists. `match.headers.NAME` and `responses[0].headers.NAME` change one
+entry. The name cannot be changed (`snag: the route name cannot be changed
+(add a new route and remove this one)`, exit 2). To rewrite a response
+sequence, edit the output of `get` and `replace` the route.
+
+`rm`, `on` and `off` work through the names in order and stop at the first
+that fails, with exit 1; the names before it are done:
+
+```
+$ snag mock off --proxy stub a nope b
+mock route a off
+snag: mock route nope: snag api: 404 route not found
+```
+
+`block` reads the block and writes it back whole, so a change another
+client makes in between (a route added, removed, edited or toggled, or the
+block dropped) is undone. `drop` on a proxy without an upstream
+fails with `snag: validation failed` and `upstream: required`, exit 1.
+
+`export -o FILE` writes the file as [`snag export -o`](#snag-export)
+does (a new FILE gets mode 0600). `import` refuses an empty file
+(`snag: snag api: 400 request body is empty`); a file holding `{}`
+empties the block. A fixture a route reads is read again when the route
+is added or its responses change; toggling, moving or removing routes,
+and importing a block whose routes did not change, keep the content read
+before. Use `reload` after editing a fixture.
+
+```
+$ snag mock add --proxy stub -f get-user.yaml --before hello
+added mock route get-user on stub: on, match GET /users/*, 2 responses
+$ for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18001/users/7; done
+503
+503
+200
+$ snag mock ls --proxy stub
+ROUTE     ENABLED  MATCH         RESPONSES  HITS  NEXT
+get-user  on       GET /users/*  2          3     2
+hello     on       GET /hello    1          1     1
+files root: /home/me/snag-demo/snag-files
+$ snag mock get --proxy stub get-user
+name: get-user
+enabled: true
+match:
+  method: GET
+  path: /users/*
+responses:
+  - status: 503
+    times: 2
+    headers:
+      Retry-After: "1"
+  - status: 200
+    content_type: application/json
+    body_file: users/1.json
+$ snag mock set --proxy stub get-user 'responses[0].times=1'
+updated mock route get-user on stub: on, match GET /users/*, 2 responses
+$ snag mock off --proxy stub hello
+mock route hello off
+$ snag mock reset --proxy stub
+mock stub: sequences restarted (version 13)
+$ snag mock reload --proxy stub
+mock stub: fixtures reloaded (version 14)
+$ snag mock export --proxy stub -o stub-mock.yaml
+exported the mock block of stub to stub-mock.yaml
+$ snag mock import --proxy stub -f stub-mock.yaml
+imported stub-mock.yaml into the mock block of stub (2 routes)
+$ snag mock rm --proxy stub hello nope
+removed mock route hello from stub
+snag: mock route nope: snag api: 404 route not found
+$ snag mock block --proxy web on --status 503 --body 'not mocked'
+proxy web: block_unmatched on
+$ snag mock block --proxy stub off
+proxy stub: block_unmatched off (no upstream: unmatched requests are still answered)
+$ snag mock drop --proxy web
+removed the mock block of web
+```
+
 ## snag preset
 
 ### snag preset ls
@@ -689,7 +908,8 @@ snag panic [on [--ttl D]|off]
 Without an argument, print the current state. `on` bypasses every rule at
 once, including the shaping of open connections: bytes already being delayed
 by `latency`, a `slicer` pause or `slow_close` are released within the poll
-interval (100 ms by default). `off` restores them.
+interval (100 ms by default). `off` restores them. Mock routes are not
+rules: they keep answering in panic mode.
 
 `on --ttl D` (`10ms`..`24h`) turns panic mode off again by itself after D,
 and every rule then applies again. Use it to pause faults for a while, for
@@ -716,8 +936,9 @@ panic: on (auto-off in 24s)
 snag reset
 ```
 
-Disable every rule, restart all trigger counters and clear the statistics.
-Proxies and panic mode are kept.
+Disable every rule, restart all trigger counters and every mock route's
+response sequence, and clear the statistics. Proxies, mock routes and
+panic mode are kept.
 
 ```
 $ snag reset
@@ -945,6 +1166,18 @@ detail text. `--json` carries the `retry_after` object.
 $ snag log --proxy api --kind fault --limit 2
 21:11:12.276 fault      api conn=1 req=1 [limit/abort] GET /v1/items status=429 dur=0.0ms retry_after=armed:2s abort 429
 21:11:12.585 fault      api conn=2 req=2 [_retry_after/retry_after_refault] GET /v1/items status=429 dur=0.0ms bytes=18 retry_after=early:1.7s,refaulted retry_after refault 429 (1.7s early)
+```
+
+A request a [mock route](CONFIG.md#mock) answered shows `mock=ROUTE`, and
+one the block's `unmatched` response answered shows `mock_miss`, after
+the request ID; the detail text says which response answered
+(`mock get-user #1`, the route's first response) or `mock: no route
+matched`. `--json` carries `mock` and `mock_miss`.
+
+```
+$ snag log --proxy stub --kind pass --limit 2
+02:41:13.194 pass       stub conn=12 req=12 mock_miss GET /other status=404 dur=0.1ms bytes=28 mock: no route matched
+02:41:13.201 pass       stub conn=13 req=13 mock=get-user GET /users/7 status=503 dur=0.0ms mock get-user #1
 ```
 
 When [event-stream actions](CONFIG.md#event-stream-sse-actions) worked

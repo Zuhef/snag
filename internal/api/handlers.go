@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,9 +48,22 @@ type ProxyStatusView struct {
 	Addr        string `json:"addr"`
 	ActiveConns int64  `json:"active_conns"`
 	Error       string `json:"error"`
+	// Mock summarizes the proxy's mock block; nil when it has none.
+	Mock *MockStatusSummary `json:"mock,omitempty"`
 }
 
-// ProxyView is a proxy in API responses: every ProxySpec field plus its
+// MockStatusSummary summarizes the mock block a ProxyView omits.
+// BlockUnmatched is the effective value: true also when the proxy has no
+// upstream.
+type MockStatusSummary struct {
+	Routes         int  `json:"routes"`
+	EnabledRoutes  int  `json:"enabled_routes"`
+	BlockUnmatched bool `json:"block_unmatched"`
+	UpstreamLess   bool `json:"upstream_less"`
+}
+
+// ProxyView is a proxy in API responses: every ProxySpec field except
+// mock (served by /v1/proxies/{name}/mock and /v1/config) plus its
 // runtime status under "status".
 type ProxyView struct {
 	rules.ProxySpec
@@ -99,6 +113,9 @@ type StateView struct {
 	// running scenarios hold their managed rules, by rule name.
 	Scenarios     []scenario.Summary            `json:"scenarios,omitempty"`
 	ScenarioRules map[string]scenario.RuleState `json:"scenario_rules,omitempty"`
+	// FilesRoot is the directory body_file paths are read from, "" when
+	// there is none.
+	FilesRoot string `json:"files_root"`
 }
 
 // VersionView is the body of responses to whole-config mutations.
@@ -143,7 +160,10 @@ func (s *Server) proxyViews(cfg *rules.Config) []ProxyView {
 	}
 	out := make([]ProxyView, 0, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
-		out = append(out, ProxyView{ProxySpec: p, Status: st[p.Name]})
+		pv := ProxyView{ProxySpec: p, Status: st[p.Name]}
+		pv.Status.Mock = mockSummary(&p)
+		pv.Mock = nil
+		out = append(out, pv)
 	}
 	return out
 }
@@ -168,6 +188,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		Rules:          ruleList,
 		Scenarios:      s.eng.Scenarios(),
 		ScenarioRules:  s.eng.ScenarioRules(),
+		FilesRoot:      s.eng.FilesRootPath(),
 	})
 }
 
@@ -204,7 +225,9 @@ func allowPost(w http.ResponseWriter, r *http.Request) bool {
 // apply runs mut through Engine.Apply and maps failures: apiErrors keep
 // their status, ValidationErrors are 422 (paths relative to *prefix when
 // set by mut), a listener that cannot bind is 409, a closed engine 503.
-// It reports whether the mutation succeeded.
+// Mock file reads that could not finish are 503 (409 when the config kept
+// changing). mut may run more than once. It reports whether the
+// mutation succeeded.
 func (s *Server) apply(w http.ResponseWriter, r *http.Request, prefix *string, mut func(c *rules.Config) error) (uint64, bool) {
 	res, ok := s.applyReport(w, r, prefix, mut)
 	return res.Version, ok
@@ -218,6 +241,12 @@ func (s *Server) applyReport(w http.ResponseWriter, r *http.Request, prefix *str
 	if err == nil {
 		return res, true
 	}
+	s.applyErr(w, r, prefix, err)
+	return engine.ApplyResult{}, false
+}
+
+// applyErr writes the response of a failed commit, as apply describes.
+func (s *Server) applyErr(w http.ResponseWriter, r *http.Request, prefix *string, err error) {
 	var ae *apiError
 	var ve rules.ValidationErrors
 	switch {
@@ -229,6 +258,10 @@ func (s *Server) applyReport(w http.ResponseWriter, r *http.Request, prefix *str
 		s.writeErr(w, r, err, p)
 	case strings.Contains(err.Error(), "engine: closed"):
 		writeError(w, http.StatusServiceUnavailable, "", "engine is shutting down")
+	case errors.Is(err, engine.ErrFilesBusy), errors.Is(err, engine.ErrFilesTimeout):
+		writeError(w, http.StatusServiceUnavailable, "", strings.TrimPrefix(err.Error(), "engine: "))
+	case errors.Is(err, engine.ErrFilesChanged):
+		writeError(w, http.StatusConflict, "", strings.TrimPrefix(err.Error(), "engine: "))
 	default:
 		s.logger.Warn("api: apply failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		msg := "apply failed: " + err.Error()
@@ -237,7 +270,6 @@ func (s *Server) applyReport(w http.ResponseWriter, r *http.Request, prefix *str
 		}
 		writeError(w, http.StatusConflict, "", msg)
 	}
-	return engine.ApplyResult{}, false
 }
 
 // readSchemaBody reads the body of a POST or PUT of one rule or proxy and
@@ -337,6 +369,7 @@ func (s *Server) respondProxy(w http.ResponseWriter, status int, spec rules.Prox
 	pv, ok := s.findProxyView(spec.Name)
 	if !ok {
 		pv = ProxyView{ProxySpec: spec}
+		pv.Mock = nil
 	}
 	writeJSON(w, status, pv)
 }
@@ -357,7 +390,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var spec rules.ProxySpec
-		if _, _, err := readSchemaBody(w, r, &spec); err != nil {
+		data, isYAML, err := readSchemaBody(w, r, &spec)
+		if err != nil {
 			s.writeErr(w, r, err, "")
 			return
 		}
@@ -368,11 +402,23 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			writeValidation(w, []rules.FieldError{{Field: "name", Message: "must match the proxy name in the URL"}})
 			return
 		}
+		// PUT replaces the proxy, except its mock block: a body without a
+		// mock member keeps it (views omit it, so a view sent back must not
+		// drop it); mock: null deletes it.
+		hasMock, _, err := rules.TopLevelKey(data, isYAML, "mock")
+		if err != nil {
+			s.writeErr(w, r, decodeError(err), "")
+			return
+		}
 		var prefix string
 		if _, ok := s.apply(w, r, &prefix, func(c *rules.Config) error {
 			for i := range c.Proxies {
 				if c.Proxies[i].Name == name {
-					c.Proxies[i] = spec
+					next := spec
+					if !hasMock {
+						next.Mock = c.Proxies[i].Mock
+					}
+					c.Proxies[i] = next
 					prefix = fmt.Sprintf("proxies[%d]", i)
 					return nil
 				}
@@ -953,7 +999,8 @@ func topLevelKeys(data []byte, isYAML bool) (map[string]bool, bool) {
 		return keys, true
 	}
 	var m map[string]json.RawMessage
-	if err := json.Unmarshal(data, &m); err != nil {
+	// A JSON null decodes into a nil map with no error; it is not an object.
+	if err := json.Unmarshal(data, &m); err != nil || m == nil {
 		return nil, false
 	}
 	for k := range m {
@@ -962,16 +1009,18 @@ func topLevelKeys(data []byte, isYAML bool) (map[string]bool, bool) {
 	return keys, true
 }
 
-// validateKind decides what a /v1/validate document is: an object with a
-// top-level "actions" key is a rule, one with "phases" a scenario, one
-// with "protocol", "upstream" or "listen" a proxy, anything else a whole
-// config.
+// validateKind decides what a /v1/validate document without ?kind= is:
+// an object with a top-level "actions" key is a rule, one with "phases" a
+// scenario, one with "responses" a mock route, one with "protocol",
+// "upstream" or "listen" a proxy, anything else a whole config.
 func validateKind(keys map[string]bool) string {
 	switch {
 	case keys["actions"]:
 		return ValidateKindRule
 	case keys["phases"]:
 		return ValidateKindScenario
+	case keys["responses"]:
+		return ValidateKindMockRoute
 	case keys["protocol"], keys["upstream"], keys["listen"]:
 		return ValidateKindProxy
 	}
@@ -980,6 +1029,13 @@ func validateKind(keys map[string]bool) string {
 
 func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if !allowPost(w, r) {
+		return
+	}
+	kind := r.URL.Query().Get("kind")
+	switch kind {
+	case "", ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario, ValidateKindMock, ValidateKindMockRoute:
+	default:
+		writeError(w, http.StatusBadRequest, "kind", "unknown kind")
 		return
 	}
 	data, err := readBody(w, r)
@@ -992,7 +1048,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err, "")
 		return
 	}
-	res := ValidateView{Kind: ValidateKindConfig}
+	res := ValidateView{Kind: cmp.Or(kind, ValidateKindConfig)}
 	fail := func(errs []rules.FieldError) {
 		if errs == nil {
 			errs = []rules.FieldError{}
@@ -1011,7 +1067,16 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		fail([]rules.FieldError{{Message: "document must be a JSON or YAML object"}})
 		return
 	}
-	res.Kind = validateKind(keys)
+	if kind == "" {
+		res.Kind = validateKind(keys)
+	}
+	// ?proxy= checks a mock document in place of that proxy's block or
+	// route, as PUT or POST there would.
+	target := r.URL.Query().Get("proxy")
+	if target != "" && res.Kind != ValidateKindMock && res.Kind != ValidateKindMockRoute {
+		writeError(w, http.StatusBadRequest, "proxy", "only for mock and mock_route documents")
+		return
+	}
 	decode := func(v any) error {
 		if isYAML {
 			return rules.DecodeYAML(data, v)
@@ -1053,7 +1118,30 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cfg = s.eng.Config()
-		prefix = placeProxy(cfg, p)
+		hasMock, _, _ := rules.TopLevelKey(data, isYAML, "mock")
+		prefix = placeProxy(cfg, p, !hasMock)
+	case ValidateKindMock, ValidateKindMockRoute:
+		var m rules.MockSpec
+		var rt *rules.MockRoute
+		doc := any(&m)
+		if res.Kind == ValidateKindMockRoute {
+			rt = new(rules.MockRoute)
+			doc = rt
+		}
+		if err := decode(doc); err != nil {
+			fail(fieldErrors(err))
+			return
+		}
+		cfg = s.eng.Config()
+		if prefix, err = placeMock(cfg, target, &m, rt); err != nil {
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.status == http.StatusNotFound {
+				s.writeErr(w, r, err, "")
+			} else {
+				fail([]rules.FieldError{{Field: ae.field, Message: ae.msg}})
+			}
+			return
+		}
 	default:
 		if isYAML {
 			cfg, err = rules.Parse(data)
@@ -1116,10 +1204,14 @@ func placeRule(cfg *rules.Config, ru rules.Rule) string {
 }
 
 // placeProxy replaces the proxy with p's name in cfg, or appends p, and
-// returns its field path prefix.
-func placeProxy(cfg *rules.Config, p rules.ProxySpec) string {
+// returns its field path prefix. keepMock keeps the mock block of the
+// proxy replaced, as PUT does for a document without one.
+func placeProxy(cfg *rules.Config, p rules.ProxySpec, keepMock bool) string {
 	for i := range cfg.Proxies {
 		if cfg.Proxies[i].Name == p.Name {
+			if keepMock {
+				p.Mock = cfg.Proxies[i].Mock
+			}
 			cfg.Proxies[i] = p
 			return fmt.Sprintf("proxies[%d]", i)
 		}

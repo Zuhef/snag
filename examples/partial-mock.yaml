@@ -1,0 +1,43 @@
+# A proxy in front of a real upstream with a few routes mocked. Requests no
+# route matches still go to the upstream (block_unmatched: false), so only
+# the endpoints you name are replaced.
+#
+#   python3 -m http.server 8000 --bind 127.0.0.1 &
+#   snag up -c examples/partial-mock.yaml --no-ui
+#   curl -s http://127.0.0.1:18091/v1/flags                         # mocked
+#   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18091/  # from the upstream
+#   snag mock on --proxy api payments-down                          # now 503 for /v1/payments/*
+version: 1
+seed: 7
+
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18091
+    upstream: 127.0.0.1:8000
+    mock:
+      block_unmatched: false     # true: answer unmatched requests with 404 instead
+      routes:
+        - name: feature-flags
+          match: { method: GET, path: /v1/flags }
+          responses:
+            - content_type: application/json
+              body: '{"new_checkout":true,"dark_mode":false}'
+
+        - name: payments-down
+          enabled: false         # turn on with "snag mock on --proxy api payments-down"
+          match: { path: /v1/payments/* }
+          responses:
+            - status: 503
+              headers: { Retry-After: "5" }
+              content_type: application/json
+              body: '{"error":"payments unavailable"}'
+
+rules:
+  # Rules apply on top of mocked responses as they do on upstream ones.
+  - name: slow-flags
+    proxy: api
+    enabled: false               # "snag rule on slow-flags"
+    match: { path: /v1/flags }
+    actions:
+      - delay: { ms: 1500 }

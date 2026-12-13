@@ -447,6 +447,13 @@ func mustCLI(t *testing.T, args ...string) string {
 // ends.
 func startInstance(t *testing.T, cfgYAML string) *instance {
 	t.Helper()
+	return startInstanceRoot(t, cfgYAML, nil)
+}
+
+// startInstanceRoot is startInstance with root as the files root (nil:
+// none).
+func startInstanceRoot(t *testing.T, cfgYAML string, root *os.Root) *instance {
+	t.Helper()
 	cfg, err := rules.Load([]byte(cfgYAML))
 	if err != nil {
 		t.Fatal(err)
@@ -455,7 +462,7 @@ func startInstance(t *testing.T, cfgYAML string) *instance {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := boot(context.Background(), bootOptions{cfg: cfg, listen: "127.0.0.1:0", token: tok})
+	in, err := boot(context.Background(), bootOptions{cfg: cfg, listen: "127.0.0.1:0", token: tok, filesRoot: root})
 	if err != nil {
 		t.Fatal(err)
 	}

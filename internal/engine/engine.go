@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -32,6 +34,7 @@ import (
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/internal/scenario"
 )
 
@@ -77,6 +80,11 @@ type Options struct {
 	// the rule set in force, base and running scenarios, in rule order. It
 	// runs like OnCommit, after it, under the same rules.
 	OnEffective func(enabled []string)
+	// FilesRoot is the directory body_file paths are read from, kept open
+	// for the engine's life. Nil: a config that references one is
+	// refused. FilesRootPath is its resolved path, for display.
+	FilesRoot     *os.Root
+	FilesRootPath string
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
@@ -144,6 +152,22 @@ type Engine struct {
 	// panic mode was turned on over the rule set that still holds the
 	// overlay; turning panic off recompiles first. Guarded by mu.
 	rollbackFailed bool
+
+	filesRoot *os.Root
+	// files holds every body_file path the committed config references,
+	// so a commit that adds no reference and changes no mock block (expiry,
+	// Reset, panic, rule edits) never touches the filesystem. Guarded by
+	// mu.
+	files map[string]fileEntry
+	// loadSlot admits one batch of body_file reads at a time; filesWait
+	// and readFile are swapped by tests.
+	loadSlot  chan struct{}
+	filesWait time.Duration
+	readFile  func(root *os.Root, name string, max int64) ([]byte, safefile.FileID, error)
+	// loadSeq numbers the batches in the order they read.
+	loadSeq atomic.Uint64
+
+	filesRootPath string
 }
 
 // New applies defaults to a copy of cfg, validates it, replaces seed 0 with
@@ -168,7 +192,12 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		clock:     opts.Clock,
 		onCommit:  opts.OnCommit,
 
-		onEffective: opts.OnEffective,
+		onEffective:   opts.OnEffective,
+		filesRoot:     opts.FilesRoot,
+		filesRootPath: opts.FilesRootPath,
+		loadSlot:      make(chan struct{}, 1),
+		filesWait:     filesWait,
+		readFile:      safefile.ReadConfined,
 	}
 	if e.logger == nil {
 		e.logger = slog.New(slog.DiscardHandler)
@@ -187,10 +216,25 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	for _, name := range dropped {
 		e.logger.Warn("rule expired before start; dropped", "rule", name)
 	}
+	files, err := e.mockFilesLocked(c, c, nil)
+	if need, ok := err.(*errNeedFiles); ok {
+		staged, lerr := e.loadFiles(need.refs)
+		if lerr != nil {
+			return nil, lerr
+		}
+		files, err = e.mockFilesLocked(c, c, staged)
+	}
+	if err != nil {
+		return nil, err
+	}
 	rs, err := e.compileLocked(c, nil, 1, nil, true)
 	if err != nil {
 		return nil, err
 	}
+	if rs, err = attachMocks(rs, c, files, nil); err != nil {
+		return nil, err
+	}
+	e.files = files
 	e.mono = mono
 	e.cfg.Store(c)
 	e.rs.Store(rs)
@@ -387,6 +431,10 @@ func (e *Engine) Reset() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Restarts every route's sequence; e.files covers next, so no I/O.
+	if rs, err = attachMocks(rs, next, e.files, nil); err != nil {
+		return 0, err
+	}
 	rs = rs.WithPanic(cur.Panic())
 	e.cfg.Store(next)
 	e.rs.Store(rs)
@@ -466,7 +514,9 @@ func (e *Engine) emitConfig(detail string, expired []string) {
 // port freed by this very Apply can touch running proxies.
 //
 // Proxy specs are compared deeply after defaults, an absent tls or pg
-// block counting as equal to an empty one.
+// block counting as equal to an empty one, and mock blocks ignored.
+//
+// mut may run more than once, as on ApplyReport.
 func (e *Engine) Apply(mut func(c *rules.Config) error) (uint64, error) {
 	res, err := e.ApplyReport(mut)
 	return res.Version, err
@@ -490,29 +540,65 @@ type ApplyResult struct {
 // ttl gets the deadline now+ttl (its ttl is dropped), a deadline written
 // by this mutation more than 168h ahead is a validation error, and every
 // rule whose deadline has passed is deleted.
+//
+// A commit that references body_file paths not read yet, or changes the
+// responses of a mock route, reads them outside the lock and then tries again: mut may run
+// more than once and may read engine state or time. A read that fails is
+// a ValidationErrors naming the field; ErrFilesBusy, ErrFilesTimeout and
+// ErrFilesChanged report a read that could not finish.
 func (e *Engine) ApplyReport(mut func(c *rules.Config) error) (ApplyResult, error) {
 	if mut == nil {
 		return ApplyResult{}, errors.New("engine: nil mutation")
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.closed {
-		return ApplyResult{}, errors.New("engine: closed")
+	return e.applyFiles(mut, commitApply, nil)
+}
+
+// applyFiles is ApplyReport for a commit of kind that starts with staged
+// already read.
+func (e *Engine) applyFiles(mut func(c *rules.Config) error, kind string, staged map[string]fileEntry) (ApplyResult, error) {
+	for loads := 0; ; loads++ {
+		res, err := func() (ApplyResult, error) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.closed {
+				return ApplyResult{}, errors.New("engine: closed")
+			}
+			return e.applyLocked(mut, kind, e.clock.Now(), staged)
+		}()
+		need, ok := err.(*errNeedFiles)
+		if !ok {
+			return res, err
+		}
+		if loads == maxFileLoads {
+			return ApplyResult{}, ErrFilesChanged
+		}
+		files, err := e.loadFiles(need.refs)
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		if staged == nil {
+			staged = files
+		} else {
+			maps.Copy(staged, files)
+		}
 	}
-	return e.applyLocked(mut, commitApply, e.clock.Now())
 }
 
 // Commit kinds of applyLocked.
 const (
 	commitApply  = "apply"
 	commitExpire = "expire"
+	// commitReload is followed by what was reloaded, for the event detail.
+	commitReload = "mock reload "
 )
 
 // applyLocked is the commit path of Apply and rule expiry: mutate a copy,
 // apply defaults, validate, normalize deadlines, compile (carrying trigger
 // state and panic mode over), swap, reconcile proxies, emit the config
-// event and run the post-commit hook. The caller holds e.mu.
-func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now time.Time) (ApplyResult, error) {
+// event and run the post-commit hook. staged holds body_file contents read
+// for this commit; it returns *errNeedFiles, without committing, when more
+// must be read. The caller holds e.mu.
+func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now time.Time, staged map[string]fileEntry) (ApplyResult, error) {
 	cur := e.cfg.Load()
 	next := cur.DeepCopy()
 	if err := mut(next); err != nil {
@@ -531,13 +617,21 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	files, err := e.mockFilesLocked(cur, next, staged)
+	if err != nil {
+		return ApplyResult{}, err
+	}
 	prev := e.rs.Load()
 	tab, changed := e.planApplyLocked(next, now)
 	rs, err := e.compileLocked(next, tab, prev.Version()+1, prev, true)
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if rs, err = attachMocks(rs, next, files, prev.Mocks()); err != nil {
+		return ApplyResult{}, err
+	}
 	commit := func() {
+		e.files = files
 		e.cfg.Store(next)
 		e.rs.Store(rs)
 		lc := next.Log
@@ -558,6 +652,8 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	if kind == commitExpire {
 		detail = fmt.Sprintf("expire v%d: deleted %s (ttl reached)", rs.Version(), strings.Join(expired, ","))
 		e.expiryPauseUntil = now.Add(minExpiryRearm)
+	} else if what, ok := strings.CutPrefix(kind, commitReload); ok {
+		detail = withExpired(fmt.Sprintf("mock reload v%d: %s", rs.Version(), what), expired)
 	} else {
 		detail = withExpired(applyDetail(rs.Version(), next, started, stopped), expired)
 	}
@@ -598,6 +694,9 @@ func specEqual(a, b rules.ProxySpec) bool {
 }
 
 func canonicalSpec(s rules.ProxySpec) rules.ProxySpec {
+	// The mock table is served from the rule set: a mock-only edit must
+	// not restart the listener.
+	s.Mock = nil
 	if s.TLS != nil && *s.TLS == (rules.TLSSpec{}) {
 		s.TLS = nil
 	}

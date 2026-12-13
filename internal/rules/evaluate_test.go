@@ -714,3 +714,37 @@ func TestCompileNilConfig(t *testing.T) {
 		t.Fatalf("Compile(nil) = %v (%T), want ValidationErrors", err, err)
 	}
 }
+
+var emptyHeaderCases = []struct {
+	path string
+	h    http.Header
+	want string
+}{
+	{"/x", http.Header{"X-A": {"v"}}, ""},
+	{"/x", http.Header{"X-A": {""}}, "a"},
+	{"/x", http.Header{}, ""},
+	{"/ab", http.Header{"X-B": {"v"}}, ""},
+	{"/ab", http.Header{"X-B": {""}}, "b"},
+}
+
+// A header pattern "" matches only a present, empty header. It once had
+// no glob of its own: alone it panicked, beside a path glob it reused that
+// glob's result.
+func TestEmptyHeaderGlob(t *testing.T) {
+	if g := MustCompileGlob("", false); !g.Match("") || g.Match("v") {
+		t.Fatal("the glob \"\" no longer matches only \"\"")
+	}
+	rs := mustRuleSet(t, `
+  - {name: a, proxy: web, match: {headers: {X-A: ""}}, actions: [drop]}
+  - {name: b, proxy: web, match: {path: "/a*", headers: {X-B: ""}}, actions: [drop]}
+`)
+	for _, c := range emptyHeaderCases {
+		got := ""
+		if fired := rs.Evaluate(webReq("GET", c.path, c.h)); len(fired) > 0 {
+			got = fired[0].Rule.Name
+		}
+		if got != c.want {
+			t.Errorf("rules: %s %v fired %q, want %q", c.path, c.h, got, c.want)
+		}
+	}
+}

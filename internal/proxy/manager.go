@@ -451,8 +451,15 @@ func (p *proxy) emit(e events.Event) {
 	p.m.opts.Emit(e)
 }
 
+// errNoUpstream is dial's error on a proxy without an upstream (an http
+// proxy answering from its mock block only).
+var errNoUpstream = errors.New("proxy: no upstream")
+
 // dial opens a plain TCP connection to the upstream.
 func (p *proxy) dial(ctx context.Context) (net.Conn, error) {
+	if p.spec.Upstream == "" {
+		return nil, errNoUpstream
+	}
 	d := net.Dialer{Timeout: p.m.opts.DialTimeout}
 	return d.DialContext(ctx, "tcp", p.spec.Upstream)
 }

@@ -40,7 +40,9 @@ think they do.
 
 ## Features
 
-**Protocols.** One proxy per upstream, each with its own listen address:
+**Protocols.** One proxy per upstream, each with its own listen address
+(an `http` proxy can also answer from mock routes alone, without an
+upstream):
 
 | Protocol | Client side | Upstream side |
 |---|---|---|
@@ -123,11 +125,13 @@ statement fingerprint, or Redis command) or per client connection.
 **Live control.** Every change goes through one control API and is applied
 atomically. A rule change never touches a listener or drops a connection.
 A proxy change restarts only that proxy's listener, and its in-flight
-connections get 2 seconds to finish. Changing a connection-level rule
+connections get 2 seconds to finish; a change to its mock routes alone
+never restarts it. Changing a connection-level rule
 (`latency`, `profile`, ...) also reshapes connections that are already open,
 so pooled connections see it too.
 
-- CLI: `snag rule add|set|on|off|rm`, `snag preset apply`, `snag panic`, ...
+- CLI: `snag rule add|set|on|off|rm`, `snag preset apply`, `snag mock`,
+  `snag panic`, ...
 - Terminal UI: `snag tui`
 - Web dashboard, embedded in the binary and served by `snag up`
 - REST API under `/v1` and a WebSocket event stream: [docs/API.md](docs/API.md)
@@ -164,6 +168,16 @@ the wait is over. Early retries show in the log (`retry_after=early:1.2s`),
 the statistics and metrics, and `max_retry_after_violations` makes them
 fail a `snag run`. With `refault: true`, an early retry to a 429 that snag
 injected is answered with 429 again.
+
+**Mock routes and upstream-less proxies.** An `http` proxy can answer matching requests itself
+from mock routes: fixed or templated responses, sequences such as two
+503s and then a 200, and bodies read from files under a
+[files root](docs/CONFIG.md#files-root). Unmatched requests go upstream,
+or get a fixed answer when the proxy has no upstream, so a dependency
+that does not exist yet can be stubbed. Rules apply to mocked responses
+as to real ones, and `max_mock_misses` fails a `snag run` when requests
+found no route. See [docs/CONFIG.md](docs/CONFIG.md#mock) and
+`snag mock`.
 
 **Deterministic decisions.** Each rule has its own random generator seeded
 from the global `seed` and the rule name. Per-request jitter and corruption
@@ -480,7 +494,32 @@ panic: on
 panic: off
 ```
 
-**11. Export** the running configuration, including the rules added from
+**11. Mock** a route that the upstream does not have, and stub a
+dependency that does not run at all:
+
+```sh
+snag proxy add --name stub --protocol http --listen :18001 --mock
+snag mock add --proxy stub --name hello --method GET --path /hello --body 'hello from snag'
+curl -s -w ' %{http_code}\n' http://127.0.0.1:18001/hello
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18001/other
+snag mock add --proxy web --name flags --path /flags --body '{"beta":true}' --content-type application/json
+curl -s -w ' %{http_code}\n' http://127.0.0.1:18000/flags
+```
+
+```
+added proxy stub (http) 127.0.0.1:18001 -> mock [listening]
+added mock route hello on stub: on, match GET /hello, 1 response
+hello from snag 200
+404
+added mock route flags on web: on, match /flags, 1 response
+{"beta":true} 200
+```
+
+`stub` has no upstream, so a request no route matches gets a 404; on
+`web` it goes to the Python server as before. `snag mock ls --proxy web`
+lists the routes with their hits.
+
+**12. Export** the running configuration, including the rules added from
 the CLI, as YAML that `snag up -c` or `snag import -f` accepts:
 
 ```sh
@@ -853,7 +892,8 @@ during the run, `--no-expect` skips the block. See
 The JSON report has the snag version, seed, start and finish times, the
 command, `snag run`'s own exit status (`exit_code`) and the command's
 (`command_exit_code`), per-proxy statistics (requests, passes, faults,
-errors, connections, latency histogram, faults by action) and, for every
+errors, connections, latency histogram, faults by action, mocked
+responses and mock misses) and, for every
 rule, how often it fired by action. Its `lifetime` field counts rule fires
 over the whole run, also across resets, `expectations` holds the
 verdict and every check, and `scenarios` the last run of every scenario
@@ -1176,8 +1216,10 @@ Docker is contacted. Without one, snag runs with no proxies.
   (`MaxPublishedPorts`).
 - Paths in the config are read inside the container. `tls.ca_file` must
   be an absolute path there: `WithAsset(hostPath, "ca.pem")` copies a file
-  to `/etc/snag/snag-files/ca.pem`, and the config names that path. An
-  asset is read once, when the option is applied, and is at most 8 MiB;
+  to `/etc/snag/snag-files/ca.pem`, and the config names that path. That
+  directory is also the container's
+  [files root](docs/CONFIG.md#files-root), so a mock route's `body_file`
+  names an asset by its relative path (`ca.pem`). An asset is read once, when the option is applied, and is at most 8 MiB;
   at most 256 assets and 64 MiB in total. `Run` holds the config and the
   assets in memory until they are copied, which peaks near 80 MiB with the
   largest inputs. `log.file` must be writable by the image's user, for
@@ -1614,6 +1656,25 @@ hosts, so its control API is locked to the local user by default.
   refused. They never wait for a FIFO reader: a FIFO nobody has opened
   for reading yet is an error, so start the reader first. The TUI export
   refuses anything but a regular file.
+- **Mock files.** A mock response's `body_file` is read only under the
+  files root: `--files-root DIR`, or else a `snag-files` directory next
+  to the `-c` config. snag refuses a root that is a symbolic link, not a
+  directory, writable by everyone, `/`, your home directory or a
+  directory that contains it. Paths must be relative and stay inside the
+  root; a path component starting with a dot (`.env`, `.git`) and `.har`
+  files are refused, and only regular files are read, without waiting on
+  a FIFO, at most 8 MiB each. Anyone holding the token can serve any
+  other file under the root to whoever can reach the proxy, so keep only
+  fixtures there. See [docs/CONFIG.md](docs/CONFIG.md#files-root).
+- **Mock templates.** Templated bodies and `X-*` headers can echo the
+  request's method, path, host, query parameters and headers. Sensitive
+  header and parameter names (the redaction list above, and parameters
+  named `code` or `sig` or containing `session`, `credential` or
+  `signature`) are refused when the route is added. Values are escaped
+  for JSON; in plain text, event streams and headers, `<`, `>`, `&` and
+  quotes become U+FFFD and control characters are removed, and templates
+  are refused for HTML and other content types, so a templated mock does
+  not reflect credentials or markup.
 - **Signals.** Client commands such as `snag export` cancel their request
   on SIGINT or SIGTERM, and `snag run` forwards them to its command. When
   a client command, or `snag run` after its command has exited, is still
@@ -1623,8 +1684,9 @@ hosts, so its control API is locked to the local user by default.
 - **Terminal output.** Rule and proxy fields, preset text and captured
   traffic can contain terminal control characters. The CLI replaces
   control and format characters with `?` in tables and text lines, the
-  TUI strips them, YAML output (`rule get`, `export`) escapes control
-  characters, and `--json` output (`rule ls`, `rule get`, `proxy ls`,
+  TUI strips them, YAML output (`rule get`, `mock get`, `export`,
+  `mock export`) escapes control characters, and `--json` output
+  (`rule ls`, `rule get`, `mock ls`, `mock get`, `proxy ls`,
   `preset ls`, `log`) writes DEL, the C1 controls U+0080-U+009F (8-bit CSI
   and OSC) and format characters such as bidi overrides as `\uXXXX`
   escapes, so printing it cannot send escape sequences to the terminal.
@@ -1632,13 +1694,14 @@ hosts, so its control API is locked to the local user by default.
   characters again, and the `snag run --report` file, which is written
   for other programs, keeps them as they are.
 - **HTTP proxy Host check.** An `http` proxy answers `421 Misdirected
-  Request` and does not contact the upstream when the request's `Host` is
+  Request`, and neither contacts the upstream nor answers from a mock
+  route, when the request's `Host` is
   not an IP address, `localhost` or a name under `.localhost` (with any
   port). Without this check, a web page that rebinds its own DNS name to
   `127.0.0.1` could read upstream responses through the proxy: snag sends
   the upstream its own address as `Host`, which defeats Host allowlists
   such as Vite's or webpack-dev-server's, and would expose upstreams that
-  only your machine can reach (VPN, TLS-only). `allow_remote: true` on a
+  only your machine can reach (VPN, TLS-only), and mock fixture files. `allow_remote: true` on a
   proxy turns the check off for that proxy. Refused requests produce an
   `error` event.
 - **Upstream TLS** verifies certificates by default (system roots, or
@@ -1681,8 +1744,11 @@ hosts, so its control API is locked to the local user by default.
   (counted once per field; identical globs on the same field, such as a
   YAML alias or header names that differ only in case, are matched once
   per request, and each header is looked up once), they are matched only
-  against values of at most 64 KiB, and a rule may list at most 64
-  `match.headers`. A config at those limits costs up to about one to
+  against values of at most 64 KiB, and a rule or mock route may list
+  at most 64 `match.headers`. Mock route globs count towards the same
+  budget; a glob that a rule and a mock route share is counted once but
+  matched by both, so the worst case per request can be up to twice
+  that. A config at those limits costs up to about one to
   two seconds of CPU per request (measured: 0.25 to 1 s); ordinary globs
   cost microseconds. The
   `scope: route` key, which for Postgres and MySQL fingerprints the whole
@@ -1979,6 +2045,11 @@ loopback API instead.
   as Redis does, and a `mysql` proxy closes it before anything reaches
   the server). Proxies with
   `allow_remote: true` accept any `Host`.
+- Mock routes exist for `http` proxies only (not `grpc`, `pg`, `redis`,
+  `mysql` or `tcp`). They match on method, path, host and headers, never on the
+  request body or query string; a mock never reads the request body.
+  A fixture file is read again only when its route is added or its
+  responses change, or on `snag mock reload`.
 - Requests that Go's HTTP server rejects before snag's handler runs
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
   the server and produce no event.
@@ -2384,6 +2455,8 @@ internal/resp/            RESP request and reply framing (bounded, streaming), R
 internal/adapters/mysql/  MySQL and MariaDB wire-protocol relay and fault injection (mysqltest/: test client and server)
 internal/sqllex/mysql/    MySQL statement lexer: normalized text, fingerprints, transaction class
 internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres, Redis and MySQL fault bridges
+internal/safefile/        reads mock fixture files confined to the files root (no symlinks out, no FIFOs, size cap)
+internal/redact/          names of headers and query parameters that carry credentials
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)

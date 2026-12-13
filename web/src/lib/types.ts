@@ -24,11 +24,20 @@ export interface ProxySpec {
   mysql?: { client_tls?: string };
 }
 
+/** Summary of a proxy's mock block; the block itself is not in views. */
+export interface MockStatusSummary {
+  routes: number;
+  enabled_routes: number;
+  block_unmatched: boolean;
+  upstream_less: boolean;
+}
+
 export interface ProxyStatus {
   listening: boolean;
   addr: string;
   active_conns: number;
   error: string;
+  mock?: MockStatusSummary;
 }
 
 export interface ProxyView extends ProxySpec {

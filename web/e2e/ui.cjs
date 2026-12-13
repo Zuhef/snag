@@ -1420,6 +1420,29 @@ async function main() {
   await poll('proxy deleted', async () => !(await api('GET', '/v1/state')).proxies.some((p) => p.name === 'extra'));
   log('proxy create/delete ok');
 
+  // An upstream-less mock proxy: Upstream is optional in its dialog, and
+  // saving it (views carry no mock block) keeps the block.
+  const stubPort = await freePort();
+  await api('POST', '/v1/proxies', {
+    name: 'stub',
+    protocol: 'http',
+    listen: `127.0.0.1:${stubPort}`,
+    mock: { routes: [{ name: 'hi', enabled: true, match: { path: '/hi' }, responses: [{ status: 200, body: 'hi' }] }] },
+  });
+  await nav.getByText('stub', { exact: true }).click();
+  await page.getByRole('button', { name: 'Edit proxy' }).click();
+  const smDlg = page.getByRole('dialog', { name: 'Edit proxy stub' });
+  assert(!(await smDlg.getByLabel('Upstream', { exact: true }).evaluate((el) => el.required)), 'upstream optional for a mock proxy');
+  await smDlg.getByText('Optional: without one').waitFor();
+  await smDlg.getByLabel('Max connections (0 = unlimited)').fill('3');
+  await smDlg.getByRole('button', { name: 'Save proxy' }).click();
+  await smDlg.waitFor({ state: 'hidden' });
+  const sm = await api('GET', '/v1/proxies/stub');
+  assert(sm.max_conns === 3 && sm.mock === undefined && sm.status.mock?.routes === 1 && sm.status.mock.upstream_less, 'mock block kept on dialog save');
+  await api('DELETE', '/v1/proxies/stub');
+  await nav.getByText('stub', { exact: true }).waitFor({ state: 'hidden' });
+  log('mock proxy edit ok');
+
   // 13. Delete a rule with confirmation; reset.
   await nav.getByText('web', { exact: true }).click();
   await page.getByRole('button', { name: 'Delete rule e2e-delay' }).click();

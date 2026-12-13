@@ -1,7 +1,8 @@
 // Package httpx is snag's HTTP/1.1 reverse proxy. It implements
 // adapter.Factory: New builds a Handler that serves the client connections
 // the proxy manager hands it and forwards every request to the proxy's
-// upstream, applying the request-phase rules of the current RuleSet.
+// upstream (or answers it from the proxy's mock block, see Mocks),
+// applying the request-phase rules of the current RuleSet.
 //
 // # Serving
 //
@@ -142,6 +143,40 @@
 // without fix_length cut it). Validators such as ETag are left as they
 // are. Body actions do not apply to responses without a body (HEAD, 1xx,
 // 204, 304) or to 101 Switching Protocols.
+//
+// # Mocks
+//
+// A proxy with a mock block answers matching requests itself, in the
+// transport: after the Host check, the Retry-After check and the
+// request-phase rules, so abort, rate_limit and drop answer first and the
+// route's hit count does not move. The table comes from the RuleSet the
+// request's rules were evaluated against. The first enabled route whose
+// method, path, host and headers match (trigger headers hidden) answers
+// with its next response. Static bodies are shared, never copied;
+// templated ones are rendered per request, and their Content-Type and
+// X-Content-Type-Options: nosniff are restored after the rules' header
+// edits, with the note "mock: content-type kept on templated response"
+// when an edit changed them. Matching and templates read the request as
+// the client sent it: request-side set_headers and remove_headers edit
+// only a forwarded request, so a mocked request does not count them as
+// applied. Every response action then applies as to an upstream response,
+// and a mocked response arms the Retry-After checker as an upstream one
+// does. An unmatched request goes upstream unless the block sets
+// block_unmatched or the proxy has no upstream: then the block's
+// unmatched response answers it. A proxy without an upstream never dials.
+// The terminal event names the route in mock, with the note
+// "mock <route> #<k>" (k the response's position in the route), or sets
+// mock_miss with the note "mock: no route matched"; neither is an
+// upstream error. A proxy without an upstream answers a request
+// ReverseProxy refuses before the transport with 405 (CONNECT) or 400 (an
+// Upgrade token that is not printable ASCII), not as an upstream error.
+// Panic mode turns rules off, not mocks.
+//
+// snag does not read the body of a mocked request; net/http reads up to
+// 256 KiB of it before it writes the answer, with no time limit (there is
+// no ReadTimeout), so the answer to a request whose small body has not
+// arrived waits for it; a larger declared body, or one the client holds
+// back for 100 Continue, gets the answer and Connection: close.
 //
 // # Event streams
 //

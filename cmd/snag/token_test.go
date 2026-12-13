@@ -29,6 +29,11 @@ func TestClientCommandsNeverPrintToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	exported := filepath.Join(home, "export.yaml")
+	mockFile := filepath.Join(home, "mock.yaml")
+	routeFile := filepath.Join(home, "route.yaml")
+	if err := os.WriteFile(routeFile, []byte("responses: [{body: y}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmds := [][]string{
 		{"proxy", "ls"}, {"proxy", "ls", "--json"},
 		{"proxy", "add", "--name", "x", "--protocol", "tcp", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1"},
@@ -43,6 +48,14 @@ func TestClientCommandsNeverPrintToken(t *testing.T) {
 		{"panic"}, {"panic", "on"}, {"panic", "off"},
 		{"log"}, {"log", "--json"}, {"export"}, {"export", "-o", exported}, {"import", "-f", exported},
 		{"reset"}, {"tui"},
+		{"mock", "add", "--proxy", "web", "--name", "m", "--body", "x"}, {"mock", "ls", "--proxy", "web"},
+		{"mock", "ls", "--proxy", "web", "--json"}, {"mock", "get", "--proxy", "web", "m"},
+		{"mock", "set", "--proxy", "web", "m", "responses[0].status=201"}, {"mock", "off", "--proxy", "web", "m"},
+		{"mock", "on", "--proxy", "web", "m"}, {"mock", "block", "--proxy", "web", "on"}, {"mock", "export", "--proxy", "web"},
+		{"mock", "replace", "--proxy", "web", "m", "-f", routeFile}, {"mock", "export", "--proxy", "web", "-o", mockFile},
+		{"mock", "import", "--proxy", "web", "-f", mockFile}, {"mock", "import", "--proxy", "web", "-f", routeFile},
+		{"mock", "reset", "--proxy", "web"}, {"mock", "reload", "--proxy", "web"}, {"mock", "rm", "--proxy", "web", "m"},
+		{"mock", "drop", "--proxy", "web"}, {"mock", "ls", "--proxy", "web"},
 		{"proxy", "ls", "--api", strings.TrimPrefix(in.baseURL(), "http://")},
 	}
 	for _, args := range cmds {

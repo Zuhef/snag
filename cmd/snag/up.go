@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/pkg/client"
 )
 
@@ -30,6 +31,7 @@ type upOptions struct {
 	seed           uint64
 	noUI           bool
 	allowRemoteAPI bool
+	filesRoot      string
 }
 
 // newUpCmd builds "snag up".
@@ -51,7 +53,13 @@ shows <token> instead of the token, followed by where to find it (for
 logs others can read, such as a container's).
 
 With --allow-remote-api a token from SNAG_TOKEN must be at least 32
-characters.`,
+characters.
+
+Mock responses read body_file paths from the files root: --files-root DIR,
+else the directory snag-files next to the -c file when it exists (none for
+stdin). The root must be a directory, not a symbolic link, not
+world-writable, not / and not the home directory or one containing it;
+otherwise snag up does not start.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger, err := g.logger(cmd.ErrOrStderr(), slog.LevelInfo)
@@ -67,6 +75,7 @@ characters.`,
 	f.Uint64Var(&o.seed, "seed", 0, "global seed for fault decisions (overrides the config; 0 = random)")
 	f.BoolVar(&o.noUI, "no-ui", false, "do not serve the web dashboard")
 	f.BoolVar(&o.allowRemoteAPI, "allow-remote-api", false, "allow the control API on a non-loopback address (dangerous)")
+	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
 	return cmd
 }
 
@@ -99,6 +108,13 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		listen = rules.DefaultAPIListen
 	}
 	token := strings.TrimSpace(os.Getenv(client.EnvToken))
+	root, _, err := safefile.ResolveRoot(o.filesRoot, o.config)
+	if err != nil {
+		return err
+	}
+	if root != nil {
+		defer root.Close() // runs after in.close; opened once, never per reload
+	}
 
 	ctx := cmd.Context()
 	in, err := boot(ctx, bootOptions{
@@ -108,6 +124,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		token:       token,
 		serveUI:     !o.noUI,
 		logger:      logger,
+		filesRoot:   root,
 	})
 	if err != nil {
 		return err
@@ -173,7 +190,7 @@ func printProxies(w io.Writer, in *instance) {
 	t := newTable(w, "PROXY", "PROTOCOL", "LISTEN", "UPSTREAM", "STATUS")
 	for _, p := range cfg.Proxies {
 		st := status[p.Name]
-		t.row(p.Name, string(p.Protocol), listenAddr(p.Listen, st), upstreamLabel(p), st.label(p.Enabled))
+		t.row(p.Name, string(p.Protocol), listenAddr(p.Listen, st), upstreamLabel(p, p.Mock != nil), st.label(p.Enabled))
 	}
 	_ = t.flush()
 }
@@ -209,12 +226,23 @@ func listenAddr(spec string, st statusInfo) string {
 	return spec
 }
 
-// upstreamLabel shows the upstream, marking TLS.
-func upstreamLabel(p rules.ProxySpec) string {
-	if p.TLS != nil && p.TLS.Upstream {
-		return p.Upstream + " (tls)"
+// upstreamLabel shows the upstream, marking TLS and a mock block
+// (" +mock"); a mocked proxy without an upstream is "mock", any other
+// "-".
+func upstreamLabel(p rules.ProxySpec, mocked bool) string {
+	s := p.Upstream
+	switch {
+	case s == "" && mocked:
+		return "mock"
+	case s == "":
+		return "-"
+	case p.TLS != nil && p.TLS.Upstream:
+		s += " (tls)"
 	}
-	return p.Upstream
+	if mocked {
+		s += " +mock"
+	}
+	return s
 }
 
 // itoa formats an int64.

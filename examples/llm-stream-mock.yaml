@@ -1,0 +1,30 @@
+# A stand-in for an LLM streaming API: the event stream comes from a fixture
+# file (examples/snag-files/llm/chat-stream.sse), and a rule cuts one stream
+# in five after three events, so a client's handling of a broken stream can
+# be tested without a provider. Point the SDK's base URL at
+# http://127.0.0.1:18092/v1.
+#
+#   snag up -c examples/llm-stream-mock.yaml --no-ui
+#   curl -sN -X POST http://127.0.0.1:18092/v1/chat/completions
+#   snag log --proxy llm --kind fault
+version: 1
+seed: 7
+
+proxies:
+  - name: llm
+    protocol: http
+    listen: 127.0.0.1:18092
+    mock:
+      routes:
+        - name: chat-stream
+          match: { method: POST, path: /v1/chat/completions }
+          responses:
+            - content_type: text/event-stream
+              body_file: llm/chat-stream.sse
+
+rules:
+  - name: stream-cut
+    proxy: llm
+    trigger: { percent: 20 }
+    actions:
+      - sse_truncate: { after_events: 3, end: abort }

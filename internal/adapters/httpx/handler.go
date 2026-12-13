@@ -37,8 +37,8 @@ type handler struct {
 	env      *adapter.Env
 	log      *slog.Logger
 	scheme   string // "http" or "https"
-	upstream string // host:port dialed (informational; Dial ignores it)
-	host     string // Host header sent upstream
+	upstream string // host:port dialed (informational; Dial ignores it); "" for none
+	host     string // Host header sent upstream (unused without an upstream)
 
 	ln        *chanListener
 	srv       *http.Server
@@ -60,9 +60,14 @@ func New(env *adapter.Env) (adapter.Handler, error) {
 	if env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("httpx: env must set RuleSet, Emit, Dial and NextReqID")
 	}
-	host, port, err := net.SplitHostPort(env.Spec.Upstream)
-	if err != nil || host == "" || port == "" {
-		return nil, fmt.Errorf("httpx: invalid upstream %q: want host:port", env.Spec.Upstream)
+	// An upstream-less proxy answers from its mock block only.
+	var host, port string
+	if env.Spec.Upstream != "" {
+		var err error
+		host, port, err = net.SplitHostPort(env.Spec.Upstream)
+		if err != nil || host == "" || port == "" {
+			return nil, fmt.Errorf("httpx: invalid upstream %q: want host:port", env.Spec.Upstream)
+		}
 	}
 	logger := env.Logger
 	if logger == nil {
@@ -106,7 +111,7 @@ func New(env *adapter.Env) (adapter.Handler, error) {
 
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite:        h.rewrite,
-		Transport:      h.transport,
+		Transport:      mockTransport{h: h, next: h.transport},
 		FlushInterval:  -1,
 		BufferPool:     copyBuffers,
 		ErrorLog:       slog.NewLogLogger(logger.Handler(), slog.LevelDebug),

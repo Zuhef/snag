@@ -101,6 +101,7 @@ type harness struct {
 	rs     atomic.Pointer[rules.RuleSet]
 	lc     atomic.Pointer[rules.LogConfig]
 	conns  atomic.Int64
+	dials  atomic.Int64
 	reqIDs atomic.Uint64
 	client *http.Client
 	cancel context.CancelFunc
@@ -116,6 +117,9 @@ type harnessOpts struct {
 	// ruleSet, when set, is the handler's live rule set in place of the
 	// harness's own (an engine's RuleSet, for example).
 	ruleSet func() *rules.RuleSet
+	// rs, when set, is the harness's first rule set in place of one
+	// compiled from the rules YAML.
+	rs *rules.RuleSet
 }
 
 // compileRules compiles a rules YAML fragment (list items) for proxy
@@ -149,7 +153,11 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		o.wrapL4 = true
 	}
 	hs := &harness{t: t, rec: newRecorder()}
-	hs.rs.Store(compileRules(t, upstream, rulesYAML))
+	if o.rs != nil {
+		hs.rs.Store(o.rs)
+	} else {
+		hs.rs.Store(compileRules(t, upstream, rulesYAML))
+	}
 	lc := o.log
 	hs.lc.Store(&lc)
 	env := &adapter.Env{
@@ -158,6 +166,7 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		Log:     func() rules.LogConfig { return *hs.lc.Load() },
 		Emit:    hs.rec.emit,
 		Dial: func(ctx context.Context) (net.Conn, error) {
+			hs.dials.Add(1)
 			var d net.Dialer
 			return d.DialContext(ctx, "tcp", upstream)
 		},
