@@ -63,11 +63,22 @@ func (b *Bus) WritePrometheus(w io.Writer) error {
 			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Violations, 10) }},
 		{"snag_retry_after_refaults_total", "counter", "Early retries answered again with the status that armed the deadline.",
 			func(ps ProxyStats) string { return strconv.FormatUint(ps.RetryAfter.Refaulted, 10) }},
+		{"snag_mock_misses_total", "counter", "Requests no mock route matched that the unmatched response answered.",
+			func(ps ProxyStats) string { return strconv.FormatUint(ps.MockMisses, 10) }},
 	}
 	for _, m := range perProxy {
 		p.family(m.name, m.typ, m.help)
 		for _, name := range proxies {
 			p.sample(m.name, []string{"proxy", name}, m.val(s.Proxies[name]))
+		}
+	}
+
+	p.family("snag_mock_responses_total", "counter", "Requests a mock route answered, by proxy and route.")
+	for _, name := range proxies {
+		ps := s.Proxies[name]
+		for _, r := range sortedKeys(ps.MockRoutes) {
+			p.sample("snag_mock_responses_total", []string{"proxy", name, "route", r},
+				strconv.FormatUint(ps.MockRoutes[r], 10))
 		}
 	}
 

@@ -1,6 +1,7 @@
 package events
 
 import (
+	"maps"
 	"sort"
 	"time"
 )
@@ -63,6 +64,16 @@ type Snapshot struct {
 // event. Latency observes DurMS of requests. RequestsWithErrors counts the
 // requests whose terminal event has UpstreamError set; Errors counts error
 // events, of which one request can have several.
+//
+// A request a mock answered is a request like any other: it counts in
+// Requests, Passes or Faults (by its event's kind), Latency and Rates
+// with the status it was given. The mock itself (a match or a miss) never
+// sets UpstreamError or emits an error event, so it never adds to
+// RequestsWithErrors; error events from response actions on a mocked body
+// count in Errors as they do for an upstream body. Mocked counts those a
+// mock route answered, split by route in
+// MockRoutes (so Mocked is the sum of MockRoutes); MockMisses counts
+// those no route matched that the unmatched response answered.
 type ProxyStats struct {
 	Requests           uint64            `json:"requests"`
 	Passes             uint64            `json:"passes"`
@@ -80,6 +91,11 @@ type ProxyStats struct {
 	// RetryAfter counts what the Retry-After checker saw (HTTP proxies
 	// covered by retry_after; omitted while all zero).
 	RetryAfter RetryAfterStats `json:"retry_after,omitzero"`
+	// Mocked, MockMisses and MockRoutes count the requests mocks answered
+	// (HTTP proxies with a mock block; each omitted while zero).
+	Mocked     uint64            `json:"mocked,omitempty"`
+	MockMisses uint64            `json:"mock_misses,omitempty"`
+	MockRoutes map[string]uint64 `json:"mock_routes,omitempty"`
 }
 
 // RetryAfterStats counts terminal events by their RetryAfter field:
@@ -166,6 +182,8 @@ type proxyAgg struct {
 	histCount                                    uint64
 	win                                          rateWindow
 	retry                                        RetryAfterStats
+	mocked, mockMisses                           uint64
+	mockRoutes                                   map[string]uint64
 }
 
 type ruleAgg struct {
@@ -268,7 +286,7 @@ func (st *statsState) proxy(name string) *proxyAgg {
 	k := boundedKey(st.proxies, name)
 	p := st.proxies[k]
 	if p == nil {
-		p = &proxyAgg{byAction: make(map[string]uint64)}
+		p = &proxyAgg{byAction: make(map[string]uint64), mockRoutes: make(map[string]uint64)}
 		st.proxies[k] = p
 	}
 	return p
@@ -337,6 +355,7 @@ func (st *statsState) observe(e *Event, now time.Time) {
 			p.reqErrors++
 		}
 		p.retry.observe(e.RetryAfter)
+		p.mock(e)
 		p.win.slot(sec).req++
 	case KindFault:
 		p.faults++
@@ -353,6 +372,7 @@ func (st *statsState) observe(e *Event, now time.Time) {
 				p.reqErrors++
 			}
 			p.retry.observe(e.RetryAfter)
+			p.mock(e)
 			s.req++
 		} else {
 			p.connFaults++
@@ -384,6 +404,17 @@ func (p *proxyAgg) request(durMS float64) {
 	p.histCount++
 }
 
+// mock counts a terminal request a mock answered.
+func (p *proxyAgg) mock(e *Event) {
+	switch {
+	case e.Mock != "":
+		p.mocked++
+		incr(p.mockRoutes, e.Mock)
+	case e.MockMiss:
+		p.mockMisses++
+	}
+}
+
 func (st *statsState) snapshot(now time.Time) Snapshot {
 	s := Snapshot{
 		Time:    now,
@@ -413,6 +444,9 @@ func (st *statsState) snapshot(now time.Time) Snapshot {
 			},
 			Rates:      p.win.rates(sec),
 			RetryAfter: p.retry,
+			Mocked:     p.mocked,
+			MockMisses: p.mockMisses,
+			MockRoutes: maps.Clone(p.mockRoutes),
 		}
 		for k, v := range p.byAction {
 			ps.FaultsByAction[k] = v
@@ -462,7 +496,7 @@ func (st *statsState) fold(src *statsState, withActive bool) {
 		k := foldKey(st.proxies, name)
 		p := st.proxies[k]
 		if p == nil {
-			p = &proxyAgg{byAction: make(map[string]uint64)}
+			p = &proxyAgg{byAction: make(map[string]uint64), mockRoutes: make(map[string]uint64)}
 			st.proxies[k] = p
 		}
 		p.requests += sp.requests
@@ -484,6 +518,9 @@ func (st *statsState) fold(src *statsState, withActive bool) {
 		p.histSum += sp.histSum
 		p.histCount += sp.histCount
 		p.retry.add(sp.retry)
+		p.mocked += sp.mocked
+		p.mockMisses += sp.mockMisses
+		addAll(p.mockRoutes, sp.mockRoutes)
 	}
 	for name, sr := range src.rules {
 		k := foldKey(st.rules, name)

@@ -51,6 +51,7 @@ type RuleSet struct {
 	// and retryProxies the proxies it covers.
 	retry        *RetryTracker
 	retryProxies map[string]bool
+	mocks        *MockTables // attached by WithMocks; Compile leaves it nil
 }
 
 type headerGlob struct {

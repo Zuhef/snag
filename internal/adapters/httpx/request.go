@@ -106,6 +106,15 @@ type reqState struct {
 	sseCut atomic.Bool
 	// notes are Detail notes about steps that did not take effect.
 	notes []string
+
+	// The mock stage (mock.go): req is the client's request and host its
+	// Facts host; mockReply answered the request (nil: not mocked) from
+	// route mockRoute, or as Unmatched when mockMiss is set.
+	req       *http.Request
+	host      string
+	mockReply *rules.MockReply
+	mockRoute string
+	mockMiss  bool
 }
 
 type stateKey struct{}
@@ -194,6 +203,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Header:   headerAccessor(r),
 		Now:      st.start,
 	}
+	st.req, st.host = r, facts.Host
 	for _, f := range st.rs.Evaluate(&facts) {
 		for _, a := range f.Actions {
 			s := &step{rule: f.Rule.Name, kind: a.Kind(), act: a}
@@ -282,6 +292,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// chunk, fewer bytes than Content-Length).
 		_ = http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)
+	}
+}
+
+// unforwarded marks the request-side header edits as not applied: rewrite
+// made them on a request that is answered without being sent.
+func (st *reqState) unforwarded() {
+	for _, s := range st.reqHeaderOps {
+		s.effective = false
 	}
 }
 
@@ -470,7 +488,22 @@ func (h *handler) errorHandler(w http.ResponseWriter, r *http.Request, err error
 		status, body = http.StatusBadRequest, "Bad Request\n"
 		w.Header().Set("Connection", "close")
 	}
-	if st != nil {
+	switch {
+	case st == nil:
+	case h.upstream == "":
+		// Nothing was dialed: ReverseProxy refused the request before the
+		// transport (CONNECT, or an Upgrade token that is not printable
+		// ASCII), so the client gets the blame, not an upstream.
+		status, body = http.StatusBadRequest, "Bad Request\n"
+		note := "request refused: invalid Upgrade"
+		if r.Method == http.MethodConnect {
+			status, body = http.StatusMethodNotAllowed, "Method Not Allowed\n"
+			note = "request refused: CONNECT not supported"
+		}
+		st.status = status
+		st.unforwarded()
+		st.notes = append(st.notes, note)
+	default:
 		st.status = status
 		h.upstreamFailed(st, err)
 	}
@@ -584,10 +617,18 @@ func (h *handler) emitTerminal(st *reqState) {
 		// Set only by upstreamFailed: the client was not the cause and
 		// snag's own decisions never get here.
 		UpstreamError: st.upstreamErr,
+		Mock:          st.mockRoute,
+		MockMiss:      st.mockMiss,
 	}
 	// The event-stream stage writes its step notes first.
 	sseInfo, sseNotes := st.finishSSE()
 	var notes []string
+	switch {
+	case st.mockMiss:
+		notes = append(notes, "mock: no route matched")
+	case st.mockReply != nil:
+		notes = append(notes, "mock "+st.mockRoute+" #"+strconv.Itoa(st.mockReply.Index))
+	}
 	for _, s := range st.steps {
 		if !s.effective {
 			continue

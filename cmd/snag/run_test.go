@@ -5,12 +5,15 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zuhef/snag/pkg/client"
 )
@@ -447,5 +450,76 @@ expect:
 	r := runCLI(t, "validate", "-c", p)
 	if r.code != codeFailure || !strings.Contains(r.stdout, "expect.proxies[0].min_requests: only http, grpc and pg proxies") {
 		t.Fatalf("exit %d stdout %q stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+// TestRunCountsInFlightRequests: a request still in flight when the
+// command exits is counted in the report, since the statistics are read
+// only after the proxies drained.
+func TestRunCountsInFlightRequests(t *testing.T) {
+	isolateHome(t)
+	// The proxy sends the upstream's address as Host, so the upstream
+	// learns the proxy's from a port picked here.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := ln.Addr().String()
+	ln.Close()
+	arrived := make(chan struct{})
+	var slow sync.WaitGroup
+	hc := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}
+	defer hc.CloseIdleConnections()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gate":
+			// The child's answer waits until a second request is in
+			// flight through the proxy.
+			slow.Go(func() {
+				if resp, err := hc.Get("http://" + listen + "/slow"); err == nil {
+					resp.Body.Close()
+				}
+			})
+			select {
+			case <-arrived:
+			case <-time.After(10 * time.Second):
+			}
+		case "/slow":
+			close(arrived)
+			time.Sleep(500 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "snag.yaml")
+	if err := os.WriteFile(cfg, []byte("version: 1\nproxies:\n  - {name: web, protocol: http, listen: "+listen+", upstream: "+srv.Listener.Addr().String()+"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(dir, "report.json")
+	t.Setenv(envChild, "env")
+	t.Setenv(envChildOut, filepath.Join(dir, "child.txt"))
+	t.Setenv(envChildExit, "0")
+	t.Setenv(envChildHTTP, "web:1:/gate")
+	r := runCLI(t, "run", "-c", cfg, "--report", report, "--", self, "-test.run=^$")
+	slow.Wait()
+	if r.code != 0 {
+		t.Fatalf("exit %d %q", r.code, r.stderr)
+	}
+	b, err := os.ReadFile(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep struct {
+		Proxies map[string]struct{ Requests uint64 } `json:"proxies"`
+	}
+	if err := json.Unmarshal(b, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if got := rep.Proxies["web"].Requests; got != 2 {
+		t.Fatalf("requests %d, want 2 (the one in flight at exit included)", got)
 	}
 }

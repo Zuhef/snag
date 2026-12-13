@@ -14,6 +14,7 @@ import (
 
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/internal/scenario"
 	"github.com/zuhef/snag/pkg/client"
 )
@@ -31,6 +32,8 @@ type runOptions struct {
 
 	// scenarios are started before the command.
 	scenarios []string
+
+	filesRoot string
 }
 
 // newRunCmd builds "snag run".
@@ -64,11 +67,16 @@ changes the exit status. For --fail-unfired, a rule counts as enabled
 when it was on in the rules in force (a scenario phase included) at any
 time the command could send traffic.
 
+Mock responses read body_file paths from the files root: --files-root DIR,
+else the directory snag-files next to the -c file when it exists. A root
+that is a symbolic link, not a directory, world-writable, / or the home
+directory (or one containing it) fails the run before the command starts.
+
 Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
-      proxy cannot measure, conflicting flags, a port in use, command not
-      found, a --scenario that could not start, a report that could not be
-      written);
+      proxy cannot measure, a refused files root, conflicting flags, a
+      port in use, command not found, a --scenario that could not start, a
+      report that could not be written);
   the command's own status when it is not 0 (128+N when it was killed by
       signal N);
   122 when the command exited 0 and at least one expectation FAILED;
@@ -106,6 +114,7 @@ expectations.verdict tell the cases apart.`,
 	f.StringVar(&o.inconclusive, "inconclusive", "", "policy for INCONCLUSIVE expectations: fail (exit 121) or pass (overrides expect.inconclusive)")
 	f.BoolVar(&o.noExpect, "no-expect", false, "do not evaluate the expect block")
 	f.StringSliceVar(&o.scenarios, "scenario", nil, "start this scenario of the config before the command (repeatable)")
+	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return withCode(codeRunFailure, err) })
 	return cmd
 }
@@ -156,7 +165,7 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	// may replace the config, but not what it is checked against.
 	var startExpect *rules.Expect
 	if !o.noExpect {
-		if ve := rules.CheckExpectRefs(cfg); ve != nil {
+		if ve := append(rules.CheckExpectRefs(cfg), rules.CheckMockExpectRefs(cfg)...); ve != nil {
 			return fail(ve)
 		}
 		startExpect = cfg.Expect.DeepCopy()
@@ -173,12 +182,19 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	if err != nil {
 		return fail(err)
 	}
+	root, _, err := safefile.ResolveRoot(o.filesRoot, o.config)
+	if err != nil {
+		return fail(err)
+	}
+	if root != nil {
+		defer root.Close() // runs after the engine closes; opened once per run
+	}
 
 	sigs := make(chan os.Signal, 4)
 	stopSignals := notifySignals(sigs)
 	defer stopSignals()
 
-	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames})
+	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root})
 	if err != nil {
 		return fail(err)
 	}
@@ -246,17 +262,18 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	// shuts down, and the rollback below, do not count as enabling.
 	enabled.arm(false)
 
-	// Stop the API first so the child cannot change anything any more,
-	// then read the statistics before the engine closes the bus.
+	// Stop the API first so the child cannot change anything any more.
+	// The statistics are read after Close drained the proxies: a request
+	// already answered publishes its event only when its handler returns.
 	apiErr := in.stopAPI()
 	writeScenarioSummary(cmd.ErrOrStderr(), in.eng.EndScenarios(scenario.ResultCommandExited))
 	scenarios := scenarioReports(in.eng)
-	snap := in.eng.Bus().Stats()
-	life := in.eng.Bus().Lifetime()
 	final := in.eng.Config()
 	seed := in.eng.Seed()
 	engErr := in.eng.Close()
 	closed = true
+	snap := in.eng.Bus().Stats()
+	life := in.eng.Bus().Lifetime()
 	if err := errors.Join(apiErr, engErr); err != nil {
 		logger.Warn("shutdown", "err", err)
 	}

@@ -689,7 +689,8 @@ func TestNewRejectsBadEnv(t *testing.T) {
 	if _, err := New(&adapter.Env{Spec: rules.ProxySpec{Upstream: "127.0.0.1:1"}}); err == nil {
 		t.Fatal("env without callbacks accepted")
 	}
-	for _, u := range []string{"", "nohost", "127.0.0.1", ":80"} {
+	// "" is an upstream-less proxy (mock_test.go).
+	for _, u := range []string{"nohost", "127.0.0.1", ":80"} {
 		if h, err := New(testEnv(u)); err == nil {
 			h.Shutdown(context.Background())
 			t.Fatalf("upstream %q accepted", u)

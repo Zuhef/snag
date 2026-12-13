@@ -138,6 +138,16 @@ func TestCookieCSRFSimpleRequests(t *testing.T) {
 		{http.MethodPut, "/v1/config", "text/plain", "version: 1\n"},
 		{http.MethodDelete, "/v1/rules/slow", "", ``},
 		{http.MethodPatch, "/v1/rules/slow", "text/plain", `{"enabled":false}`},
+		{http.MethodPost, "/v1/proxies/db/mock/routes", "text/plain", `{"name":"r","responses":[{}]}`},
+		{http.MethodPost, "/v1/proxies/db/mock/reset", "text/plain", ``},
+		{http.MethodPost, "/v1/proxies/db/mock/reload", "text/plain", ``},
+		{http.MethodPut, "/v1/proxies/db/mock", "text/plain", `{"routes":[]}`},
+		{http.MethodDelete, "/v1/proxies/db/mock", "", ``},
+		{http.MethodPut, "/v1/proxies/db/mock/routes/r", "text/plain", `{"name":"r","responses":[{}]}`},
+		{http.MethodPatch, "/v1/proxies/db/mock/routes/r", "text/plain", `{"enabled":false}`},
+		{http.MethodDelete, "/v1/proxies/db/mock/routes/r", "", ``},
+		{http.MethodPost, "/v1/proxies/db/mock/routes/r/enable", "text/plain", ``},
+		{http.MethodPost, "/v1/proxies/db/mock/routes/r/disable", "text/plain", ``},
 	} {
 		r := h.do(c.method, c.path, c.body, withCookie(cookie), withHeader("Content-Type", c.ct))
 		expect(t, r, http.StatusForbidden)

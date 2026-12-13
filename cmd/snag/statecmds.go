@@ -122,22 +122,28 @@ func newExportCmd(cf *clientFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if output == "" || output == "-" {
-				_, err := cmd.OutOrStdout().Write(data)
-				return err
-			}
-			// The configuration can hold secrets (set_headers values,
-			// for example), so a new file is readable by the owner only.
-			if err := writeFileAtomic(output, data, 0o600); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "exported configuration to %s\n", output)
-			return nil
+			return writeExported(cmd, output, data, "configuration")
 		}),
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write to FILE instead of stdout")
 	addClientFlags(cmd, cf)
 	return cmd
+}
+
+// writeExported writes data to stdout, or to the file output unless it is
+// "" or "-"; what names the data in the line printed on stderr.
+func writeExported(cmd *cobra.Command, output string, data []byte, what string) error {
+	if output == "" || output == "-" {
+		_, err := cmd.OutOrStdout().Write(data)
+		return err
+	}
+	// The configuration can hold secrets (set_headers values, for
+	// example), so a new file is readable by the owner only.
+	if err := writeFileAtomic(output, data, 0o600); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "exported %s to %s\n", what, output)
+	return nil
 }
 
 // newImportCmd builds "snag import".

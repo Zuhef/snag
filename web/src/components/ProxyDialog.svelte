@@ -70,6 +70,8 @@
   }
 
   const editing = $derived(proxy !== null);
+  // An http proxy with a mock block may have no upstream; saving keeps the block.
+  const upstreamOptional = $derived(protocol === 'http' && !!proxy?.status.mock);
   const nameHint = $derived(/^[a-z0-9][a-z0-9-]{0,62}$/.test(name) || name === '' ? '' : 'Use lowercase letters, digits and dashes (max 63).');
   const listenHint = $derived(
     /^(\[[0-9a-fA-F:.]+\]|[^:\s]*):\d{1,5}$/.test(listen) || listen === '' ? '' : 'Use host:port or :port (for example 127.0.0.1:18080).',
@@ -153,8 +155,8 @@
       </div>
       <div class="field">
         <label for={ids.upstream}>Upstream</label>
-        <input id={ids.upstream} type="text" bind:value={upstream} placeholder="127.0.0.1:8080" required spellcheck="false" aria-invalid={!!fe('upstream')} />
-        {#if fe('upstream')}<span class="field-error">{fe('upstream')}</span>{/if}
+        <input id={ids.upstream} type="text" bind:value={upstream} placeholder="127.0.0.1:8080" required={!upstreamOptional} spellcheck="false" aria-invalid={!!fe('upstream')} />
+        {#if fe('upstream')}<span class="field-error">{fe('upstream')}</span>{:else if upstreamOptional}<span class="hint">Optional: without one, requests no mock route matches get the unmatched answer.</span>{/if}
       </div>
       <div class="field">
         <label for={ids.maxConns}>Max connections (0 = unlimited)</label>

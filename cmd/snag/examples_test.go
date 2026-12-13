@@ -17,6 +17,12 @@ func TestExamplesValidate(t *testing.T) {
 	if len(files) < 2 {
 		t.Fatalf("expected the example configs, found %v", files)
 	}
+	root := filepath.Join("..", "..", "examples", "snag-files")
+	for _, want := range []string{"mock-api.yaml", "partial-mock.yaml", "llm-stream-mock.yaml"} {
+		if _, err := os.Stat(filepath.Join("..", "..", "examples", want)); err != nil {
+			t.Errorf("example %s: %v", want, err)
+		}
+	}
 	for _, f := range files {
 		t.Run(filepath.Base(f), func(t *testing.T) {
 			data, err := os.ReadFile(f)
@@ -30,9 +36,16 @@ func TestExamplesValidate(t *testing.T) {
 			if _, err := rules.Compile(cfg, 1); err != nil {
 				t.Fatalf("compile: %v", err)
 			}
-			r := runCLI(t, "validate", "-c", f)
+			r := runCLI(t, "validate", "-c", f, "--files-root", root)
 			if r.code != 0 || !strings.Contains(r.stdout, ": ok (") {
 				t.Fatalf("snag validate: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+			}
+			// The fixtures must really be read: an empty root fails.
+			if len(rules.MockFileRefs(cfg)) > 0 {
+				r := runCLI(t, "validate", "-c", f, "--files-root", t.TempDir())
+				if r.code != 1 || !strings.Contains(r.stdout, "body_file: cannot read") {
+					t.Fatalf("snag validate with an empty files root: exit %d\n%s%s", r.code, r.stdout, r.stderr)
+				}
 			}
 		})
 	}

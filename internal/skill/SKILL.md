@@ -170,6 +170,21 @@ is inconclusive), for example a rule the command adds:
 snag preset apply http-429-retry-after --proxy api --name t-x-429 --ttl 10m
 ```
 
+Stub a dependency response with a mock route on an `http` proxy (it
+answers instead of the upstream; other requests go upstream unless the
+proxy's mock block answers unmatched requests):
+
+```sh
+snag mock ls --proxy api
+snag mock add --proxy api --name t-x-stub --path /v1/thing --body '{"ok":true}' --content-type application/json
+snag mock rm --proxy api t-x-stub
+```
+
+Mock routes have no `--ttl`: always remove yours. If `snag mock ls`
+first said `no mock block` (exit 1), remove the block your add created
+with `snag mock drop --proxy api` instead. Never `snag mock import`,
+`block` or `drop` a block you did not create.
+
 ## Commands
 
 | Command | Use |

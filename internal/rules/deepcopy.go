@@ -33,6 +33,7 @@ func (c *Config) DeepCopy() *Config {
 // DeepCopy returns a copy of the proxy spec that shares no memory with p.
 func (p ProxySpec) DeepCopy() ProxySpec {
 	out := p
+	out.Mock = p.Mock.DeepCopy()
 	if p.TLS != nil {
 		t := *p.TLS
 		out.TLS = &t

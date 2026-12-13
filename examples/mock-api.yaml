@@ -1,0 +1,51 @@
+# An HTTP proxy without an upstream: snag answers every request itself.
+# body_file paths are read from the files root, here examples/snag-files
+# (the snag-files directory next to this file).
+#
+#   snag up -c examples/mock-api.yaml --no-ui
+#   curl -s http://127.0.0.1:18090/users/1
+#   curl -s -X POST -w ' %{http_code}\n' http://127.0.0.1:18090/orders   # 503, 503, then 201
+#   curl -s -H 'X-Trace-Id: abc' http://127.0.0.1:18090/echo/hello
+#   snag mock ls --proxy api
+version: 1
+seed: 7
+
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18090
+    mock:
+      # A proxy without an upstream always answers unmatched requests itself.
+      unmatched:
+        status: 404
+        content_type: application/json
+        body: '{"error":"no mock route for this request"}'
+      routes:                    # tried in order; the first enabled match answers
+        # A fixture file, served as it is on disk.
+        - name: get-user
+          match: { method: GET, path: /users/1 }
+          responses:
+            - content_type: application/json
+              body_file: users/1.json
+
+        # A sequence: two 503s with Retry-After, then 201 for every later hit
+        # (the last response repeats). "snag mock reset" starts it over.
+        - name: create-order
+          match: { method: POST, path: /orders }
+          responses:
+            - status: 503
+              times: 2
+              headers: { Retry-After: "1" }
+            - status: 201
+              content_type: application/json
+              body: '{"id":"order-1","status":"created"}'
+
+        # A template: request values are escaped for the content type, and
+        # request-derived placeholders must sit inside a JSON string.
+        - name: echo
+          match: { method: GET, path: /echo/* }
+          responses:
+            - content_type: application/json
+              template: true
+              headers: { X-Mock-Route: "{{mock.route}}" }
+              body: '{"path":"{{request.path}}","trace":"{{request.header.x-trace-id}}","hit":{{mock.hit}}}'

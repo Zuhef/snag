@@ -115,16 +115,20 @@ rules:
     actions:
       - latency: { ms: 1 }
 `
+	return startHarness(t, up, doc, engine.Options{}, opts...)
+}
+
+// startHarness starts an engine with doc and eo (logger and timings set
+// here), an API server on 127.0.0.1:0 and a client.
+func startHarness(t *testing.T, up, doc string, eo engine.Options, opts ...func(*api.Options)) *harness {
+	t.Helper()
 	cfg, err := rules.Load([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.DiscardHandler)
-	eng, err := engine.New(cfg, engine.Options{
-		Logger:        logger,
-		ShutdownGrace: 100 * time.Millisecond,
-		PollInterval:  10 * time.Millisecond,
-	})
+	eo.Logger, eo.ShutdownGrace, eo.PollInterval = logger, 100*time.Millisecond, 10*time.Millisecond
+	eng, err := engine.New(cfg, eo)
 	if err != nil {
 		t.Fatal(err)
 	}

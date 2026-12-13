@@ -156,6 +156,7 @@ func (c *Config) Validate() error {
 	validateExpect(c.Expect, &errs)
 	validateRetryAfter(c.RetryAfter, proxies, &errs)
 	validateScenarios(c, proxies, &errs)
+	validateMocks(c, &errs)
 	if len(errs) == 0 {
 		return nil
 	}
@@ -211,7 +212,7 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 	} else if !IsLoopbackHost(host) && !p.AllowRemote {
 		errs.addf(path+".listen", "%q is not a loopback address; set allow_remote: true to listen on it", host)
 	}
-	if _, _, msg := checkHostPort(p.Upstream, false); msg != "" {
+	if _, _, msg := checkHostPort(p.Upstream, false); msg != "" && !(p.Upstream == "" && p.Protocol == ProtocolHTTP && p.Mock != nil) {
 		errs.add(path+".upstream", msg)
 	}
 	if p.MaxConns < 0 || p.MaxConns > maxConns {

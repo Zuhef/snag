@@ -9,6 +9,7 @@ rules and configs is in [CONFIG.md](CONFIG.md).
 - [Authentication](#authentication)
 - [Request rules and errors](#request-rules-and-errors)
 - [Endpoints](#endpoints)
+- [Mock routes](#mock-routes)
 - [Examples](#examples)
 - [Events](#events)
 - [WebSocket stream](#websocket-stream)
@@ -153,15 +154,16 @@ used.
 | 400 | Malformed body, unknown field or wrong type (`field` names it), YAML body over 1 MiB after alias expansion, bad query parameter. |
 | 401 | Missing or wrong credentials. |
 | 403 | Foreign `Origin`, missing `X-Snag-CSRF`, `/auth` subresource request. |
-| 404 | Unknown proxy or rule name, unknown `/v1` path, service worker script fetch. |
+| 404 | Unknown proxy, rule or mock route name, a proxy without a mock block (`no mock block`), unknown `/v1` path, service worker script fetch. |
 | 405 | Method not allowed on that path. |
-| 409 | Name already in use, or a listener could not be bound (the reason is in `error`). |
-| 413 | Body over 1 MiB. |
+| 409 | Name already in use, or a listener could not be bound (the reason is in `error`), or the config kept changing while mock fixtures were read (`config changed while reading mock files; retry`). |
+| 413 | Body over 1 MiB (on mock endpoints the message adds `use body_file for large bodies`). |
 | 415 | Unsupported Content-Type (for example YAML on PATCH). |
 | 421 | `Host` not allowed. |
 | 422 | The document decoded but failed validation. |
 | 426 | `/v1/events` requested without a WebSocket upgrade. |
 | 429 | Failed-authentication limit reached. |
+| 503 | snag is shutting down, or reading mock fixtures did not finish (`reading mock files timed out`, `reading mock files: another read is still in progress`). |
 
 A 422 lists every problem. `field` repeats the first one. For endpoints
 that address one proxy or rule, paths are relative to that object; for
@@ -201,11 +203,11 @@ its container this way: its client connects to the mapped port and sends
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule]}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
+| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule], files_root}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `files_root` is the directory `body_file` fixtures are read from (`""` when there is none, see [CONFIG.md](CONFIG.md#files-root)); `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
 | GET | `/v1/proxies` | | `[ProxyView]` |
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
-| PUT | `/v1/proxies/{name}` | ProxySpec (JSON or YAML; `name` empty or equal) | ProxyView |
+| PUT | `/v1/proxies/{name}` | ProxySpec (JSON or YAML; `name` empty or equal) | ProxyView; a body without a `mock` member keeps the proxy's mock block (see [Mock routes](#mock-routes)) |
 | DELETE | `/v1/proxies/{name}` | | 204; 422 if rules or `retry_after.proxies` still reference it |
 | GET | `/v1/rules` | | `[Rule]` in evaluation order |
 | POST | `/v1/rules` | Rule (JSON or YAML) | 201 Rule (appended); 409 if the name exists |
@@ -219,28 +221,36 @@ its container this way: its client connects to the mapped port and sends
 | POST | `/v1/reset` | | `{version}`: every rule disabled, counters and statistics reset, proxies kept |
 | GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
 | PUT | `/v1/config` | Config (YAML or JSON) | `{version, expired}`: the whole config replaced in one step; `expired` lists rules dropped because their deadline had passed |
-| POST | `/v1/validate` | config, rule or proxy (JSON or YAML) | always 200: `{ok, kind, errors: [{field, error}]}` |
+| POST | `/v1/validate` | config, rule, proxy, scenario, mock block or mock route (JSON or YAML); query `kind`, `proxy` | 200: `{ok, kind, errors: [{field, error}]}`; 400 for an unknown `kind`, 404 for an unknown `proxy` |
 | GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...]}` |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
 | GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `scenario`, `since_seq` |
 | GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario` |
+| | `/v1/proxies/{name}/mock`... | | see [Mock routes](#mock-routes) |
 | | `/v1/scenarios`... | | see [Scenarios](#scenarios) |
 | GET | `/metrics` | | Prometheus text format 0.0.4 |
 | GET | `/auth?t=<token>` | | 303 to `/#session_key=<key>` with the session cookie |
 | GET | `/`, `/assets/*` | | dashboard (not with `--no-ui` or under `snag run`); unknown non-API paths serve the dashboard's `index.html` |
 
-`ProxyView` is a ProxySpec plus its runtime status:
+`ProxyView` is a ProxySpec without its `mock` block, plus its runtime
+status. For a proxy with a mock block, `status.mock` summarizes it:
+`routes`, `enabled_routes`, `block_unmatched` (the effective value: `true`
+also when the proxy has no upstream) and `upstream_less`:
 
 ```json
 {"name":"web","protocol":"http","listen":"127.0.0.1:18000","upstream":"127.0.0.1:8000","enabled":true,
  "status":{"listening":true,"addr":"127.0.0.1:18000","active_conns":0,"error":""}}
+{"name":"api","protocol":"http","listen":"127.0.0.1:18130","upstream":"","enabled":true,
+ "status":{"listening":true,"addr":"127.0.0.1:18130","active_conns":0,"error":"",
+           "mock":{"routes":1,"enabled_routes":0,"block_unmatched":true,"upstream_less":true}}}
 ```
 
 Every successful change records one `config` event and increases the
 rule-set `version` (`/v1/panic` does not, unless it ends running
 scenarios or recompiles after a failed scenario rollback: see
 [Scenarios](#scenarios); a scenario run records one `config` event per run
-it changes). Changes are
+it changes). `POST /v1/proxies/{name}/mock/reset` is the other exception:
+it changes no config and leaves the version as it is. Changes are
 atomic: a change that fails validation or cannot bind a listener leaves
 everything as it was.
 
@@ -292,11 +302,25 @@ after a restart. A config is applied as of now: `ttl`s start from the
 request and rules whose `expires_at` has passed are dropped and listed in
 `expired` (a GET → PUT round trip keeps every other deadline).
 
-**POST /v1/validate** decides what it got by shape: an object with a
-top-level `actions` key is a rule, one with `protocol`, `upstream` or
-`listen` is a proxy, anything else is a whole config. A rule or proxy is
+**POST /v1/validate** takes the kind of document in the `kind` query
+parameter: `config`, `rule`, `proxy`, `scenario`, `mock` (a whole mock
+block) or `mock_route` (one route); another value answers 400
+`unknown kind`. Without `kind` it decides by shape: an object with a
+top-level `actions` key is a rule, one with `phases` a scenario, one with
+`responses` a mock route, one with `protocol`, `upstream` or `listen` a
+proxy, anything else a whole config; a mock block needs `kind=mock`. A
+document that is not an object (`null` included) is not ok
+(`document must be a JSON or YAML object`). A rule or proxy is
 validated inside a copy of the current config (replacing the one with the
-same name, else appended), so references to proxies resolve. Deadlines are
+same name, else appended), so references to proxies resolve; a proxy
+document without `mock` keeps the block of the proxy it replaces, as PUT
+does. A mock block or route is checked as the block of a new
+upstream-less `http` proxy, or, with `proxy=NAME`, in place of that
+proxy's block or of its route with the same name, so the config-wide
+limits count as they would for the write (`proxy` with another kind
+answers 400, an unknown proxy 404). Because a same-named route is
+replaced, validate says ok for a route that `POST .../mock/routes` would
+refuse with 409. Validation never reads `body_file` fixtures. Deadlines are
 checked as the matching write would check them: a rule's `expires_at`
 (without `ttl`) must lie ahead and at most 168h ahead, as for POST; in a
 config, an `expires_at` that differs from the running rule's must be at
@@ -319,6 +343,88 @@ bodies (the ring keeps them, and the WebSocket stream sends each body as it
 arrives), and if the events do not fit even without bodies, the oldest are
 left out; with `since_seq`, the newest are left out instead, so the next
 page (`since_seq` = the last `seq` received) continues without a gap.
+
+## Mock routes
+
+The mock block of an `http` proxy (see [CONFIG.md](CONFIG.md#mock)) has
+its own endpoints. Bodies are JSON or YAML by Content-Type, as for proxies
+and rules (PATCH: JSON merge patch only). A document that is not an
+object, `null` included, is refused with 400. Every change below except
+`reset` is one atomic commit with one `config` event and a new `version`,
+and never restarts the proxy's listener. Errors of a change name fields
+relative to the block or the route (`routes[0].responses[1].status`,
+`responses[0].body_file`).
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/proxies/{name}/mock` | | MockView; 404 `no mock block` |
+| PUT | `/v1/proxies/{name}/mock` | MockSpec | MockView: the block created or replaced in one step; 422 `only http proxies support mock` on another protocol |
+| DELETE | `/v1/proxies/{name}/mock` | | 204; 422 with field `upstream` (`required`) on a proxy without an upstream, which must keep its block |
+| GET | `/v1/proxies/{name}/mock/routes` | | `[MockRoute]` in match order |
+| POST | `/v1/proxies/{name}/mock/routes` | MockRoute | 201 MockRoute, appended, or inserted before the route named by `?before=ROUTE` (422 `before: route not found`); 409 `route already exists`; a proxy without a block gets one |
+| GET | `/v1/proxies/{name}/mock/routes/{route}` | | MockRoute; 404 `route not found` |
+| PUT | `/v1/proxies/{name}/mock/routes/{route}` | MockRoute (`name` empty or equal) | MockRoute, position kept |
+| PATCH | `/v1/proxies/{name}/mock/routes/{route}` | RFC 7396 merge patch (JSON only) | MockRoute; `responses` is replaced whole, `headers` maps merge; the name cannot change |
+| DELETE | `/v1/proxies/{name}/mock/routes/{route}` | | 204 |
+| POST | `/v1/proxies/{name}/mock/routes/{route}/enable`, `/disable` | | MockRoute |
+| POST | `/v1/proxies/{name}/mock/reset` | | `{version}`: every route's sequence starts over; the version does not change; one `config` event `mock reset NAME` |
+| POST | `/v1/proxies/{name}/mock/reload` | | `{version}`: the block's `body_file` fixtures are read again (a commit; event `mock reload vN: NAME, K files`) |
+
+`MockView` is the block plus its runtime status:
+
+```json
+{"routes":[{"name":"get-user","enabled":true,"match":{"method":"GET","path":"/users/*"},
+            "responses":[{"status":503,"times":2},{"content_type":"application/json","body":"{\"id\":1}"}]}],
+ "status":{"block_unmatched_effective":true,"upstream_less":true,
+           "routes":[{"name":"get-user","hits":1,"next_response":1}],"mocked":1,"mock_misses":1}}
+```
+
+`hits` counts the requests a route answered since its sequence started,
+and `next_response` is the 1-based response its next hit gets. `mocked`
+and `mock_misses` are the proxy's statistics (below): a mock reset does
+not clear them, `POST /v1/reset` does. `GET` and `PUT` of the block use
+`MockView`; send only the block back (the `status` member is not part of
+a MockSpec and is refused as an unknown field).
+
+**PUT /v1/proxies/{name} keeps the block.** Proxy views never contain
+`mock`, so a client that reads a proxy and writes it back must not lose
+its routes: a PUT body without a `mock` member keeps the committed block,
+`"mock": null` deletes it (422 on a proxy without an upstream) and
+`"mock": {}` empties it. `PUT /v1/config` still replaces everything,
+blocks included. Changing a mocked proxy to another protocol without
+`"mock": null` answers 422 `mock: only http proxies support mock`.
+
+Fixtures are read when a route that names them is added or its
+`responses` change. Re-sending an identical block reads nothing, so after
+editing a fixture on disk, call `reload` (or `snag mock reload`). `reset`
+restarts sequences only; it neither re-reads fixtures nor clears
+statistics.
+
+`GET /v1/config` includes every mock block. A Go client built before
+mock support decodes that config strictly and fails with
+`unknown field "mock"` once a proxy has a block; its `State`, `Proxies`,
+`Proxy` and `PutProxy` keep working, because views omit the block and PUT
+keeps it.
+
+Add a route, then read the block:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"get-user","match":{"method":"GET","path":"/users/*"},"responses":[{"status":503,"times":2},{"content_type":"application/json","body":"{\"id\":1}"}]}' \
+  $API/v1/proxies/api/mock/routes
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/proxies/api/mock
+```
+
+Check a route against the block it would join, without applying it:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"hello","responses":[{"status":700}]}' "$API/v1/validate?kind=mock_route&proxy=api"
+```
+
+```json
+{"ok":false,"kind":"mock_route","errors":[{"field":"responses[0].status","error":"must be 200..599 (0 = default)"}]}
+```
 
 ## Examples
 
@@ -485,6 +591,7 @@ same event object:
 | `upstream_error` | `true` on the terminal event of an HTTP request or gRPC call whose upstream could not be reached, failed in the middle of the response or answered with a malformed response (absent otherwise). It can be set on `pass` and `fault` events alike. An `abort` action, a refused `host` override, a body over the mutation cap and a request body the client sent malformed or short do not set it. |
 | `retry_after` | Retry-After checker result on the terminal event of an HTTP request on a proxy covered by the [`retry_after`](CONFIG.md#retry_after) block (absent otherwise): `armed_ms` (the wait this request's own response asked for, at least 1), `violation` with `early_ms` (the retry came this long before the deadline minus the tolerance), `honored` with `waited_ms` (time since the arming response), `armed_req_id` (the request whose response armed the deadline) and `refaulted` (snag answered the early retry again). A violation alone does not make the event a `fault`; a refault does, with `{"rule": "_retry_after", "action": "retry_after_refault"}`. Header values used in the route key never appear. |
 | `sse` | What the [event-stream actions](CONFIG.md#event-stream-sse-actions) did, on the terminal event of an HTTP request for which one fired and the response was an event stream (absent otherwise): `events_in` and `events_out` (data events received and sent; sent counts duplicates and an injected error event, each once its first byte went out), `dropped`, `duplicated`, `stripped`, `delayed_ms` (total time events were held back), `error_injected` (`<provider>/<type or code>`), `cut` (why snag ended the stream: `events`, `time` or `error`), `end` (`clean` or `abort`) and `passthrough` (why the rest of the stream, or all of it, went through untouched: `encoded`, `oversize`, `budget`, `panic` or `rule_inactive`). Counts of zero and empty values are left out, except the two event counts. A cut stream emits no `error` event. |
+| `mock`, `mock_miss` | On the terminal event of an HTTP request a [mock](CONFIG.md#mock) answered: `mock` names the route (the detail notes `mock <route> #<k>`, k the 1-based response), or `mock_miss` is `true` when no route matched and the block's `unmatched` response answered (detail `mock: no route matched`). Neither makes the event a `fault` or sets `upstream_error`, and a miss produces no `error` event. Absent otherwise. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
 A `config` event records every change of the configuration or panic mode.
@@ -564,7 +671,9 @@ always present), `conns_opened`, `conns_closed`, `conns_active`, `bytes`,
 `sum_ms`; `count`), `rates` (`requests`, `faults`, `errors` per second:
 counts of the last 60 seconds divided by 60) and `retry_after`
 (`armed`, `honored`, `violations`, `refaulted`; absent while all four are
-0). Refaults also count in `faults_by_action` as `retry_after_refault` and
+0), and for proxies with a mock block `mocked` (requests a mock route
+answered), `mock_misses` (requests the `unmatched` response answered) and
+`mock_routes` (`mocked` by route name), each absent while 0 or empty. Refaults also count in `faults_by_action` as `retry_after_refault` and
 under the rule `_retry_after`. Per rule: `fired`,
 `by_action` and `last_fired`. Each map holds at most 4096 keys; later keys
 are counted under `_other`.
@@ -579,8 +688,9 @@ names prefixed `snag_`: `snag_events_total`, `snag_sink_dropped_total`,
 `snag_faults_by_action_total`, the histogram `snag_request_duration_ms`,
 `snag_rule_fired_total`, `snag_rule_last_fired_timestamp_seconds`, and
 per proxy `snag_retry_after_armed_total`,
-`snag_retry_after_honored_total`, `snag_retry_after_violations_total` and
-`snag_retry_after_refaults_total`.
+`snag_retry_after_honored_total`, `snag_retry_after_violations_total`,
+`snag_retry_after_refaults_total` and `snag_mock_misses_total`, and per
+proxy and route `snag_mock_responses_total`.
 After them come the standard process gauges: `go_goroutines`,
 `go_memstats_heap_inuse_bytes`, `process_start_time_seconds` and, on Linux
 only, `process_open_fds` and `process_resident_memory_bytes`. They are

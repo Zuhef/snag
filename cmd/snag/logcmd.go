@@ -158,6 +158,11 @@ func formatEvent(e *client.Event) string {
 		b.WriteString(" [" + e.Rule + "/" + e.Action + "]")
 	}
 	b.WriteString(scenarioToken(e))
+	if e.Mock != "" {
+		b.WriteString(" mock=" + e.Mock)
+	} else if e.MockMiss {
+		b.WriteString(" mock_miss")
+	}
 	if e.Method != "" || e.Path != "" {
 		b.WriteString(" " + strings.TrimSpace(e.Method+" "+e.Path))
 	}

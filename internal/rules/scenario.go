@@ -391,6 +391,7 @@ func validateBudgets(c *Config, errs *ValidationErrors) {
 			}
 		}
 	}
+	all, paths = appendMockMatches(c, all, paths)
 	var tmp ValidationErrors
 	validateStatements(all, &tmp)
 	validateGlobs(all, &tmp)

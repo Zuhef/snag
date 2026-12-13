@@ -258,11 +258,24 @@ type ProxyStatus struct {
 	ActiveConns int64 `json:"active_conns"`
 	// Error is why the proxy is not listening, if it failed.
 	Error string `json:"error"`
+	// Mock summarizes the proxy's mock block; nil when it has none.
+	Mock *MockStatusSummary `json:"mock,omitempty"`
+}
+
+// MockStatusSummary summarizes a proxy's mock block (ProxyStatus.Mock).
+// BlockUnmatched is the effective value: true also when the proxy has no
+// upstream.
+type MockStatusSummary struct {
+	Routes         int  `json:"routes"`
+	EnabledRoutes  int  `json:"enabled_routes"`
+	BlockUnmatched bool `json:"block_unmatched"`
+	UpstreamLess   bool `json:"upstream_less"`
 }
 
 // ProxyView is a proxy as the API returns it: its spec plus its runtime
 // status. It encodes as the spec's JSON object with an extra "status"
-// member.
+// member. Views never carry the mock block, so Mock is always nil: read it
+// with Mock, and Status.Mock for its summary.
 type ProxyView struct {
 	ProxySpec
 	Status ProxyStatus `json:"status"`
@@ -319,6 +332,9 @@ type State struct {
 	// running scenarios hold their managed rules, by rule name.
 	Scenarios     []ScenarioSummary            `json:"scenarios,omitempty"`
 	ScenarioRules map[string]ScenarioRuleState `json:"scenario_rules,omitempty"`
+	// FilesRoot is the directory body_file paths are read from, "" when
+	// there is none.
+	FilesRoot string `json:"files_root"`
 }
 
 // PanicState is the result of SetPanic and SetPanicFor.
@@ -343,22 +359,28 @@ type ConfigResult struct {
 	Expired []string `json:"expired,omitempty"`
 }
 
-// Validation kinds reported by Validate.
+// Validation kinds reported by Validate and taken by ValidateKind.
 const (
 	ValidateKindConfig = "config"
 	ValidateKindRule   = "rule"
 	ValidateKindProxy  = "proxy"
+	// ValidateKindMock is a mock block, checked as the block of a new
+	// upstream-less http proxy in the current config.
+	ValidateKindMock = "mock"
+	// ValidateKindMockRoute is one mock route, checked like a mock block
+	// holding only it.
+	ValidateKindMockRoute = "mock_route"
 )
 
 // ValidateResult is the result of Validate.
 type ValidateResult struct {
 	// OK reports whether the document is valid.
 	OK bool `json:"ok"`
-	// Kind is what the server took the document for: ValidateKindConfig,
-	// ValidateKindRule or ValidateKindProxy.
+	// Kind is what the server took the document for: one of the
+	// ValidateKind constants.
 	Kind string `json:"kind"`
-	// Errors lists every problem. For a rule or proxy, paths are relative
-	// to it; for a config they are absolute.
+	// Errors lists every problem. For a config paths are absolute; for
+	// any other kind they are relative to the document.
 	Errors []FieldError `json:"errors"`
 }
 

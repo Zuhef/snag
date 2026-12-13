@@ -59,6 +59,10 @@ func (c *Client) AddProxy(ctx context.Context, spec ProxySpec) (*ProxyView, erro
 // PutProxy replaces the proxy called name (PUT /v1/proxies/{name}). The
 // spec's Name must be empty or equal to name. Only a changed listener is
 // restarted.
+//
+// A spec with a nil Mock keeps the proxy's mock block (views never carry
+// it, so writing back an edited Proxy result keeps the block and its
+// response sequences). PutProxy cannot delete the block: use DeleteMock.
 func (c *Client) PutProxy(ctx context.Context, name string, spec ProxySpec) (*ProxyView, error) {
 	path, err := namePath("/v1/proxies", "proxy", name)
 	if err != nil {
@@ -441,14 +445,54 @@ func (c *Client) putConfigResult(ctx context.Context, doc []byte, ct string) (*C
 // reads it as JSON when it starts with '{' and as YAML otherwise. Any
 // other value (a Rule, ProxySpec, *Config, map...) is JSON-encoded. The
 // server decides the kind by shape: a top-level "actions" key is a rule;
-// "protocol", "upstream" or "listen" a proxy; anything else a config.
+// "phases" a scenario; "responses" a mock route; "protocol", "upstream" or
+// "listen" a proxy; anything else a config. A mock block has no such key:
+// check it with ValidateKind.
 //
 // An invalid document is not an error: check ValidateResult.OK.
 func (c *Client) Validate(ctx context.Context, doc any) (*ValidateResult, error) {
+	return c.validate(ctx, nil, doc)
+}
+
+// ValidateKind is Validate with the kind of doc given instead of guessed
+// from its shape (POST /v1/validate?kind=): one of the ValidateKind
+// constants, or "" to guess. An unknown kind is a 400 APIError.
+func (c *Client) ValidateKind(ctx context.Context, kind string, doc any, opts ...ValidateOption) (*ValidateResult, error) {
+	var o validateOptions
+	for _, f := range opts {
+		if f != nil {
+			f(&o)
+		}
+	}
+	q := url.Values{}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
+	if o.proxy != "" {
+		q.Set("proxy", o.proxy)
+	}
+	return c.validate(ctx, q, doc)
+}
+
+// ValidateOption configures ValidateKind.
+type ValidateOption func(*validateOptions)
+
+type validateOptions struct {
+	proxy string
+}
+
+// ForProxy checks a mock block or route in place of proxy's block or
+// same-named route, so budgets count it as PUT or AddMockRoute would. An
+// unknown proxy is a 404 APIError; any other kind of document a 400.
+func ForProxy(proxy string) ValidateOption {
+	return func(o *validateOptions) { o.proxy = proxy }
+}
+
+func (c *Client) validate(ctx context.Context, query url.Values, doc any) (*ValidateResult, error) {
 	if doc == nil {
 		return nil, fmt.Errorf("snag client: nil document")
 	}
-	req := request{method: http.MethodPost, path: "/v1/validate"}
+	req := request{method: http.MethodPost, path: "/v1/validate", query: query}
 	switch d := doc.(type) {
 	case []byte:
 		req.body = d

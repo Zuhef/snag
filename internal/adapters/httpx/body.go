@@ -42,6 +42,20 @@ func (h *handler) modifyResponse(resp *http.Response) error {
 func (h *handler) shapeResponse(st *reqState, resp *http.Response) error {
 	st.status = resp.StatusCode
 	applyRespHeaderOps(st, resp.Header)
+	if rep := st.mockReply; rep != nil && rep.Templated() {
+		// Reflected values are escaped for the reply's own media type: no
+		// rule may relabel it or let the client sniff another.
+		ct := rep.Header.Get("Content-Type")
+		if resp.Header.Get("Content-Type") != ct || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			if ct != "" {
+				resp.Header.Set("Content-Type", ct)
+			} else {
+				resp.Header.Del("Content-Type")
+			}
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			st.notes = append(st.notes, "mock: content-type kept on templated response")
+		}
+	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return nil
 	}

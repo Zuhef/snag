@@ -12,7 +12,7 @@ import (
 func FuzzTopLevelKeys(f *testing.F) {
 	for _, s := range []string{
 		"version: 1\n", `{"actions":[]}`, "a: &a [*a]", "? [a]\n: b", "- 1\n- 2", "x: [[[[", "\x00\xff",
-		"a: &a [x,x]\nb: &b [*a,*a]\nc: [*b,*b]\n", "!!binary aGk=", "%YAML 1.1\n---\na: b", `{"phases":[]}`,
+		"a: &a [x,x]\nb: &b [*a,*a]\nc: [*b,*b]\n", "!!binary aGk=", "%YAML 1.1\n---\na: b", `{"phases":[]}`, `{"responses":[]}`, "null",
 	} {
 		f.Add([]byte(s), true)
 		f.Add([]byte(s), false)
@@ -23,7 +23,7 @@ func FuzzTopLevelKeys(f *testing.F) {
 			t.Fatal("keys without ok")
 		}
 		switch validateKind(keys) {
-		case ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario:
+		case ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario, ValidateKindMockRoute:
 		default:
 			t.Fatal("unknown kind")
 		}

@@ -31,6 +31,7 @@ snag: bad.yaml: 5 problem(s)
 - [api](#api)
 - [log](#log)
 - [proxies](#proxies)
+- [mock](#mock) (routes a proxy answers itself) and the [files root](#files-root)
 - [rules](#rules) ([expiry](#expiry))
 - [match](#match)
 - [trigger](#trigger)
@@ -57,7 +58,8 @@ snag: bad.yaml: 5 problem(s)
   mappings and `!!seq` on lists. Any other tag (`!!binary`, `!!timestamp`,
   `!!set`, `!local`, `!!python/...`), a mismatched tag (`name: !!int 8`) or a
   value its tag cannot hold (`!!int n8`) is an error naming the field.
-- `enabled` on proxies and rules defaults to `true` when omitted.
+- `enabled` on proxies, rules and mock routes defaults to `true` when
+  omitted.
 - A listen address written as a bare `:port` is rewritten to
   `127.0.0.1:port`. Any other listen address needs an explicit host.
 - A document is at most 8 MiB, at most 200,000 values and 16 MiB of keys
@@ -144,6 +146,7 @@ proxies:
       ca_file: ""
       insecure_skip_verify: false
     pg: { client_tls: deny }
+    mock: {}        # http only; see mock below
 ```
 
 | Field | Type | Default | Notes |
@@ -151,7 +154,7 @@ proxies:
 | `name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique among proxies. |
 | `protocol` | string | required | `tcp`, `http`, `grpc` or `pg`. |
 | `listen` | host:port | required | Port `0..65535` (`0` = any free port; the bound address is shown by `snag proxy ls`). A bare `:port` means `127.0.0.1:port`. `localhost` binds `127.0.0.1` without a name lookup. A host that is not `localhost` or a loopback IP needs `allow_remote: true`; without it, a listener that ends up on a non-loopback address is refused. |
-| `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. |
+| `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. May be empty (or left out) only on an `http` proxy with a `mock` block: such a proxy answers every request itself and never dials. |
 | `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
 | `max_conns` | int | `0` | Maximum concurrent client connections, `0..1000000`. `0` means unlimited. A connection over the limit is closed at once and produces an `error` event. |
 | `enabled` | bool | `true` | `false` means no listener: connections are refused by the OS ("down"). |
@@ -159,12 +162,17 @@ proxies:
 | `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
 | `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
+| `mock` | object | absent | `http` proxies only: routes the proxy answers itself instead of forwarding. See [mock](#mock). |
 | `pg.client_tls` | string | `deny` | `pg` proxies only. `deny`: answer the client's SSLRequest and GSSENCRequest with "no", so the session is plaintext between client and snag and statements can be inspected. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
 
 Validation:
 
 - `tls.server_name`, `tls.ca_file` and `tls.insecure_skip_verify` need
   `tls.upstream: true`.
+- An empty `upstream` is `upstream: required` unless the proxy is `http`
+  and has a `mock` block; such a proxy may not set `tls`
+  (`tls: needs an upstream`). `mock` on another protocol is
+  `mock: only http proxies support mock`.
 - `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
   be combined with `tls.upstream: true`.
 - On `grpc` proxies, upstream TLS negotiates HTTP/2 (ALPN `h2`). On `pg`
@@ -172,8 +180,9 @@ Validation:
   never falls back to plaintext.
 
 Changing a proxy at runtime restarts only that proxy's listener. Its
-in-flight connections get 2 seconds to finish. Changing rules never
-restarts a listener.
+in-flight connections get 2 seconds to finish. Changing rules, or only a
+proxy's `mock` block, never restarts a listener. Adding or removing the
+upstream of a mocked proxy is a proxy change and restarts it.
 
 In a container (the image, or `modules/snagtc` in Go tests), a proxy
 reached through a published port must listen on `0.0.0.0:PORT` with
@@ -181,7 +190,243 @@ reached through a published port must listen on `0.0.0.0:PORT` with
 outside it. Paths such as `tls.ca_file` are read inside the container, so
 use an absolute path there; `modules/snagtc` copies files given with
 `WithAsset` to `/etc/snag/snag-files/`. See
-[Testcontainers (Go)](../README.md#testcontainers-go).
+[Testcontainers (Go)](../README.md#testcontainers-go). The image starts
+`snag up -c /etc/snag/snag.yaml`, so `/etc/snag/snag-files`, when it
+exists, is also the [files root](#files-root): a `body_file` can name an
+asset copied there.
+
+## mock
+
+An `http` proxy with a `mock` block answers matching requests itself
+instead of forwarding them, from responses written in the config or read
+from fixture files. A proxy without an `upstream` answers every request
+this way. Mocks stand in for the upstream; they are not faults, so rules
+still apply on top of them (see [How mocks and rules combine](#how-mocks-and-rules-combine)).
+[examples/mock-api.yaml](../examples/mock-api.yaml),
+[examples/partial-mock.yaml](../examples/partial-mock.yaml) and
+[examples/llm-stream-mock.yaml](../examples/llm-stream-mock.yaml) show
+the three common setups.
+
+```yaml
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18090
+    upstream: ""                  # empty: every request is answered here
+    mock:
+      block_unmatched: false      # with an upstream: true answers unmatched requests too
+      unmatched:                  # the answer to an unmatched request that is not forwarded
+        status: 404
+        body: "snag: no mock route matched\n"
+        content_type: text/plain; charset=utf-8
+      routes:                     # tried in order; the first enabled match answers
+        - name: get-user
+          enabled: true
+          match:                  # method, path, host and headers only
+            method: GET
+            path: /users/*
+            headers: { accept: "application/json*" }
+          responses:              # served in order, each `times` times; the last repeats
+            - status: 503
+              times: 2
+              headers: { Retry-After: "1" }
+            - status: 200
+              content_type: application/json
+              template: true
+              body: '{"path":"{{request.path}}","trace":"{{request.header.x-trace-id}}"}'
+        - name: report
+          match: { path: /reports/latest }
+          responses:
+            - content_type: application/json
+              body_file: reports/latest.json   # a path under the files root
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `block_unmatched` | bool | `false` | `true`: a request no route matches gets the `unmatched` answer instead of going upstream. A proxy without an upstream always answers unmatched requests (the effective value is `true`); the stored value is kept as written, so adding an upstream later forwards them again. |
+| `unmatched.status` | int | `404` | `200..599` (`0` = default). |
+| `unmatched.body` | string | `snag: no mock route matched` and a newline | At most 4096 bytes, valid UTF-8. |
+| `unmatched.content_type` | string | `text/plain; charset=utf-8` when the body is not empty | |
+| `routes[].name` | string | required | `[a-z0-9][a-z0-9-]{0,62}`, unique within the proxy. |
+| `routes[].enabled` | bool | `true` | A disabled route is skipped. |
+| `routes[].match` | object | match anything | `method`, `path`, `host` and `headers`, with the meaning and glob rules of a rule's [match](#match). Any other match field is an error (`match.statement: not valid for mock routes`). |
+| `routes[].responses` | list | required | `1..64` responses. |
+| `responses[].status` | int | `200` | `200..599` (`0` = 200). 1xx statuses are refused. |
+| `responses[].times` | int | `1` | `0..2147483647` (`0` = 1): how many hits in a row this response answers. On the last response it changes nothing: the last response repeats. |
+| `responses[].headers` | map | | At most 64. `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Proxy-Connection`, `TE` and `Trailer` are refused; values may not hold control characters other than tab. `Content-Type` here and `content_type` together are an error. |
+| `responses[].content_type` | string | `text/plain; charset=utf-8` when the body is not empty | |
+| `responses[].body` | string | `""` | At most 64 KiB, valid UTF-8. Binary content and larger bodies go in `body_file`. |
+| `responses[].body_file` | path | | A file under the [files root](#files-root), served as it is (at most 8 MiB). Exclusive with `body`. |
+| `responses[].template` | bool | `false` | Expand placeholders in `body` and in `X-*` header values (see [Templates](#templates)). |
+
+A 204 or 304 response has no body: `body`, `body_file`, `content_type`
+and `template` are errors with those statuses
+(`responses[0].body: not allowed with status 204`). A `HEAD` request gets
+the headers without the body.
+
+**Sequences.** Each route counts its hits. Hit `n` (from 1) gets the first
+response whose running total of `times` reaches `n`; after the end of the
+list the last response repeats. A route keeps its count across commits as
+long as its proxy, name, `match` and `responses` stay the same; editing
+any of them, `snag mock reset` (`POST /v1/proxies/{name}/mock/reset`) or
+a global reset (`snag reset`, `POST /v1/reset`) starts it over.
+`snag mock ls` shows each route's hits and the response its next hit gets.
+Which response a request gets depends only on the order requests arrive.
+
+**Matching.** Routes are matched against the request as the client sent
+it: request-side `set_headers` and `remove_headers` of rules do not change
+what a route sees, and the trigger headers of `header` triggers are hidden
+from routes and templates. A mocked request's body is never read.
+
+### Templates
+
+With `template: true`, `{{ NAME }}` placeholders (spaces inside the braces
+are optional) are replaced once per request. `{{open}}` writes a literal
+`{{`; a `}}` outside a placeholder is literal. Every other `{{` must start
+a valid placeholder, and an unterminated one is an error. Substituted
+values are never scanned again. There are no expressions, functions, time
+or random values.
+
+| Placeholder | Value |
+|---|---|
+| `request.method` | The request method. |
+| `request.path` | The decoded URL path. |
+| `request.host` | The request host, lower-cased, without the port. |
+| `request.query.NAME` | The first value of query parameter NAME (`[A-Za-z0-9._~-]`, at most 128 characters), `""` when absent. |
+| `request.header.NAME` | The header's values joined with `, `, `""` when absent. |
+| `request.id` | snag's request ID. |
+| `mock.route` | The route name. |
+| `mock.hit` | The route's hit count for this request, from 1. |
+
+Credentials cannot be reflected. A header placeholder is refused for the
+headers the event log never records (`Authorization`,
+`Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and names
+containing `token`, `secret`, `key`, `auth` or `password`), and a query
+placeholder for parameters named exactly `code` or `sig`, or whose names
+contain `token`, `secret`, `key`, `auth`, `password`, `session`,
+`credential` or `signature`:
+`placeholder at byte 0: header "authorization" is sensitive and is never reflected`.
+
+Where templates are allowed:
+
+- **Body:** an inline `body` with an explicit `content_type` of
+  `application/json`, `application/*+json`, `text/plain` or
+  `text/event-stream` (parameters such as `charset` are fine). Any other
+  type is an error (`template: not allowed with content_type text/html`).
+  A `body_file` is never templated.
+- **Headers:** values of headers whose names start with `X-`, except
+  `X-Content-Type-Options`, `X-Frame-Options` and `X-XSS-Protection`. A
+  `{{` in any other header of a templated response is an error
+  (`headers.Location: templates are only allowed in X-* headers; write {{open}} for a literal {{`).
+- At most 64 placeholders per response.
+
+Escaping. Each value is first cut to 1024 bytes (at a character boundary;
+invalid UTF-8 becomes U+FFFD), then escaped so that it can never add
+markup, JSON structure, an event-stream field or a header line:
+
+- JSON bodies: the value is escaped as the inside of a JSON string, with
+  `<`, `>`, `&`, `'` and `"` written as `\u` escapes. Placeholders that
+  carry request data must therefore sit inside a JSON string literal
+  (`"{{request.path}}"`); outside one they are an error
+  (`placeholder at byte 5: must be inside a JSON string ("...")`).
+  `request.id`, `mock.route` and `mock.hit` may stand outside quotes, for
+  example as a number.
+- `text/plain` and `text/event-stream` bodies: there is no lossless
+  escape, so CR, LF, other control characters and DEL are removed and
+  each of `<`, `>`, `&`, `'` and `"` becomes U+FFFD.
+- `X-*` headers: control characters other than tab are removed, `<`,
+  `>`, `&`, `'` and `"` become U+FFFD, and the value is cut to 8192 bytes.
+
+A templated response always carries `X-Content-Type-Options: nosniff`, and
+its `Content-Type` and `nosniff` header are restored if a rule's
+`set_headers` or `remove_headers` changed them (the event notes
+`mock: content-type kept on templated response`).
+
+### How mocks and rules combine
+
+- The `Host` check of `http` proxies runs first, for mocked requests too
+  (`allow_remote: true` turns it off for mocks as well).
+- Rules are evaluated before a mock answers: `delay` waits, and `abort`,
+  `rate_limit` and `drop` answer the request themselves (the route's hit
+  count does not move). Response actions (`truncate`, `corrupt_body`,
+  `json_mutate`, `delay_body`, `set_headers`, the `sse_*` actions) apply to
+  a mocked response as to an upstream one, so a mocked
+  `text/event-stream` body can be cut or slowed with the event-stream
+  actions, without a real provider.
+- Panic mode bypasses rules, not mocks: mock routes keep answering.
+- A mocked request that no rule acted on is a `pass` event; mocks never
+  count as faults or upstream errors.
+- A mocked 429 or 503 with `Retry-After` arms the
+  [Retry-After checker](#retry_after) like an upstream response.
+
+Editing a `mock` block never restarts the proxy's listener, so open
+connections are kept. A `body_file` is
+read when the config is loaded and again only when a commit adds a route
+that names it or changes the `responses` of such a route; toggling,
+rematching, moving or deleting a route, and re-sending an identical block,
+read nothing, so an edited fixture is served only after
+`snag mock reload` (`POST /v1/proxies/{name}/mock/reload`) or such an
+edit. A fixture deleted from disk keeps being served and does not fail
+commits that read nothing; adding a route that names it, changing the
+`responses` of one, or `snag mock reload` fails until it is back. Reads
+happen outside the engine's lock, one batch at a time, and wait at most
+5 seconds: a slow or hung filesystem fails the change (API 503
+`reading mock files timed out`, or `reading mock files: another read is
+still in progress`) but never blocks other changes, rule expiry or panic
+mode.
+
+`snag export`, `GET /v1/config` and `snag import` carry `mock` blocks
+unchanged; a `body_file` stays a path. Importing a config whose fixtures
+are missing on that host fails at the first reference
+(`...body_file: cannot read: ...`).
+
+## Files root
+
+`body_file` paths are read from one directory, the files root, chosen when
+snag starts. A config, or an API client, can name a file in it but cannot
+choose the directory.
+
+- `snag up`, `snag run` and `snag validate` take `--files-root DIR`.
+- Without it, the directory `snag-files` next to the `-c` file is used
+  when it exists. With `-c -` (stdin), or for `snag up` and `snag run`
+  without a config, there is no default; `snag validate` without `-c`
+  reads `snag.yaml` and uses the `snag-files` next to it.
+- Otherwise there is no files root, and a `body_file` is refused:
+  `...body_file: no files root (create <config dir>/snag-files or start snag with --files-root DIR)`.
+- `GET /v1/state` (`files_root`) and `snag mock ls` show the root in use.
+  A directory created after the start is not picked up; restart snag.
+
+The chosen directory is refused, and snag does not start (`snag up` and
+`snag validate` exit 1, `snag run` exits 125), when it is:
+
+| Refused | Message |
+|---|---|
+| a symbolic link (its parent directories may be links) | `files root DIR: must not be a symbolic link` |
+| not a directory | `files root DIR: not a directory` |
+| world-writable (sticky or not) | `files root DIR: must not be world-writable` |
+| `/` | `files root /: must not be the filesystem root` |
+| the home directory or a directory that contains it | `files root DIR: must not be the home directory or contain it` |
+
+Its owner is not checked (in a container the mounted directory often
+belongs to a host user).
+
+A `body_file` path must be relative, at most 1024 bytes of valid UTF-8,
+without NUL or backslash, and stay inside the root
+(`must be a relative path inside the files root`). No path component may
+be empty, start with a dot (so `.env` and `.git/...` are refused) or end
+with a dot or space, or contain `~` followed by a digit (a Windows short
+name). Paths ending in `.har` are refused (`HAR files are never
+served`). These checks need no filesystem, so `POST /v1/validate` never
+reads a fixture.
+
+The file is opened through the root, so neither `..` nor a symbolic link
+can leave it, without waiting on a FIFO, and must be a regular file
+(`...body_file: cannot read: NAME: not a regular file`) of at most 8 MiB.
+A config may name at most 256 distinct files and 64 MiB of them in total.
+
+Put only fixtures in the files root: any file there can be served to
+whoever reaches the proxy port, and to any web page when a mock or a rule
+adds an `Access-Control-Allow-Origin` header.
 
 ## rules
 
@@ -926,6 +1171,7 @@ expect:
       max_latency:             # http and grpc
         - {quantile: 0.99, max_ms: 1000}
       max_retry_after_violations: 0  # http; the proxy must be covered by retry_after
+      max_mock_misses: 0       # http with a mock block: requests no mock route answered
 ```
 
 | Field | Type | Default | Notes |
@@ -942,6 +1188,7 @@ expect:
 | `proxies[].max_error_rate` | float | | `0..1`. Share of requests that failed because of the upstream (see below). |
 | `proxies[].min_fault_rate`, `max_fault_rate` | float | | `0..1`, `max_fault_rate >= min_fault_rate`. Share of requests that got a fault. |
 | `proxies[].max_retry_after_violations` | int | | `0..2^53`. At most this many early retries (see [retry_after](#retry_after)). The proxy must be `http` and covered by the `retry_after` block of the file. |
+| `proxies[].max_mock_misses` | int | | `0..2^53`. At most this many requests no mock route matched (answered with the block's `unmatched` response, see [mock](#mock)). The proxy must be `http` and have a `mock` block in the file. |
 | `proxies[].max_latency` | list | | At most 4 entries `{quantile, max_ms}`: `quantile` `0.5..0.999` with at most 3 decimals, `max_ms` one of `1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000`. Quantiles are unique per proxy. |
 
 Optional numbers keep an explicit `0` (`min_fired: 0` round-trips); no
@@ -966,6 +1213,7 @@ during the run does not clear.
 | `fault_rate` (`min_fault_rate`, `max_fault_rate`) | requests that got a fault / requests | inside / outside | requests `< min_samples`; the proxy is `tcp`; proxy statistics overflowed |
 | `latency` (`max_latency`) | latency histogram (below) | see below | observations `< min_samples`; the proxy is `pg` or `tcp`; the protocol is unknown (the proxy is in neither the start nor the final config); proxy statistics overflowed |
 | `retry_after_violations` (`max_retry_after_violations`) | early retries (`retry_after.violations`) | `<=` / `>` (an exact count: FAIL needs no `min_samples`) | not FAIL and no retry was ever checked (no honoured retry and no violation); the proxy is not `http`; proxy statistics overflowed |
+| `mock_misses` (`max_mock_misses`) | requests the `unmatched` response answered (`mock_misses`) | `<=` / `>` (an exact count: FAIL needs no `min_samples`, and a proxy with no traffic passes) | proxy statistics overflowed; not FAIL and the proxy is not `http`, or is in neither the start nor the final config |
 
 "Proxy statistics overflowed" means more than 4096 proxy names had
 traffic during the run, so the proxy's traffic was counted under `_other`
@@ -1000,7 +1248,17 @@ proxies have this check (proxy "db" is pg)`. Proxies the command adds
 are only known at the end; there such a check is INCONCLUSIVE (`not
 measured for tcp proxies`), never FAIL. `max_retry_after_violations` on a
 proxy of the file is an error unless the proxy is `http` and covered by
-`retry_after` (`proxy "api" is not covered by retry_after`).
+`retry_after` (`proxy "api" is not covered by retry_after`), and so is
+`max_mock_misses` unless the proxy is `http` with a `mock` block
+(`expect.proxies[0].max_mock_misses: proxy has no mock block`).
+
+`max_mock_misses` counts misses exactly, so counted misses over the limit
+are a FAIL even for a proxy the command added and removed again. Without
+misses over the limit, a proxy that is in neither the start nor the final
+config (a mistyped name, for instance) is INCONCLUSIVE: `snag validate`
+does not check names it cannot find in the file and prints `ok` for a
+mistyped one. A proxy the command added without a mock block counts 0
+misses and passes.
 
 Retry-After violations are counted per route key, so concurrent clients
 that share a key can produce false violations; see
@@ -1197,17 +1455,24 @@ only if it is on again (the run ended) before the command exits.
 | `expires_at` | when written by a change: at most 168h ahead; years 2000..9999 |
 | Timed panic mode (`snag panic on --ttl`) | 10ms..24h |
 | `retry_after_s` | 0..86,400 |
+| Mock routes | 256 per proxy, 512 per config |
+| Mock responses | 1..64 per route, 2048 per config; `times` 0..2,147,483,647 |
+| Mock response headers | 64 per response, values 8192 bytes |
+| Mock `body` / `unmatched.body` | 64 KiB / 4096 bytes, valid UTF-8 |
+| All `mock` blocks together | 393,216 bytes (384 KiB) as compact JSON (`mock blocks exceed 393216 bytes encoded; move bodies to body_file`) |
+| `body_file` | path 1024 bytes; file 8 MiB; 256 distinct files and 64 MiB per config |
+| Mock template placeholders | 64 per response; a substituted value 1024 bytes before escaping |
 | `retry_after.max_keys` | 1..16,384 (default 4096) |
 | `retry_after.statuses`, `key_headers` | 16 and 4 entries |
 | `retry_after.tolerance_ms` | 0..60,000 |
 | `Retry-After` value armed | one value, at most one day; refault window 300s |
 | `expect.rules` | 256 entries |
 | `expect.proxies` | 64 entries, 4 `max_latency` entries each |
-| `expect` counts (`min_fired`, `max_fired`, `min_requests`) | 0..2^53 |
+| `expect` counts (`min_fired`, `max_fired`, `min_requests`, `max_retry_after_violations`, `max_mock_misses`) | 0..2^53 |
 | `expect` `min_samples` | 1..1,000,000,000 |
 | Header values in actions | 8192 bytes |
-| Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob): together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
-| `match.headers` | 64 entries per rule |
+| Glob patterns | 1024 characters. Globs other than literal, prefix, suffix and `*` (and every `host` glob), of rules and mock routes alike: together at most 4096 words of 64 characters, counted once per distinct glob and field; matched against values of at most 64 KiB (a longer value does not match). |
+| `match.headers` | 64 entries per rule or mock route |
 | `match.statement` | 4096 bytes. The distinct patterns of a config together (identical patterns count once): at most 32 KiB; at most 64 `-` characters followed by `\` or a non-ASCII character (a character-class range with an escaped or non-ASCII upper end, which case folding expands code point by code point; the count is textual, so `--\s` counts too); at most 8192 RE2 instructions when compiled (counted repetitions are expanded: `[^z]{1000}` is about 1000 instructions, `.{0,200}` about 400). Matched against the first 16 KiB of each statement. |
 | `json_mutate` paths | 1024 bytes, 64 elements, index at most 2^20 |
 | `json_mutate` response body | 8 MiB and 262,144 values (not configurable) |

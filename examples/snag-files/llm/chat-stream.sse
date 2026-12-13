@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"content":" from"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"content":" a"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"content":" mock."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-example","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
