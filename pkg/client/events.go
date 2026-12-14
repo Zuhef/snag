@@ -82,6 +82,7 @@ type filterMessage struct {
 	Kind  string `json:"kind,omitempty"`
 
 	Scenario string `json:"scenario,omitempty"`
+	TraceID  string `json:"trace_id,omitempty"`
 }
 
 // Stream is a live connection to the server's event stream
@@ -276,6 +277,9 @@ func filterQuery(f Filter) string {
 	if f.Scenario != "" {
 		q.Set("scenario", f.Scenario)
 	}
+	if f.TraceID != "" {
+		q.Set("trace_id", f.TraceID)
+	}
 	return q.Encode()
 }
 
@@ -288,12 +292,15 @@ func checkFilter(f Filter) error {
 	if len(f.Scenario) > events.MaxScenarioBytes {
 		return fmt.Errorf("snag client: the scenario filter must be at most %d bytes", events.MaxScenarioBytes)
 	}
+	if f.TraceID != "" && !events.ValidTraceID(f.TraceID) {
+		return errors.New("snag client: the trace ID filter must be 32 lowercase hex characters")
+	}
 	return nil
 }
 
 // sendFilter writes a filter message.
 func (s *Stream) sendFilter(ctx context.Context, f Filter) error {
-	data, err := json.Marshal(filterMessage{Type: "filter", Proxy: f.Proxy, Rule: f.Rule, Kind: f.Kind, Scenario: f.Scenario})
+	data, err := json.Marshal(filterMessage{Type: "filter", Proxy: f.Proxy, Rule: f.Rule, Kind: f.Kind, Scenario: f.Scenario, TraceID: f.TraceID})
 	if err != nil {
 		return fmt.Errorf("snag client: encoding filter: %w", err)
 	}
@@ -415,6 +422,9 @@ func matchFilter(f Filter, e *Event) bool {
 		return false
 	}
 	if f.Kind != "" && f.Kind != e.Kind {
+		return false
+	}
+	if f.TraceID != "" && f.TraceID != e.TraceID {
 		return false
 	}
 	if f.Scenario != "" && f.Scenario != e.Scenario && !slices.ContainsFunc(e.Applied, func(a events.Applied) bool { return a.Scenario == f.Scenario }) {

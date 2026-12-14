@@ -346,10 +346,12 @@ func (s *Server) captureStats() map[string]events.CaptureStats {
 	return out
 }
 
-// stats returns the bus statistics with the captures' counters.
+// stats returns the bus statistics with the captures' counters and the
+// trace exporter's status.
 func (s *Server) stats() events.Snapshot {
 	st := s.eng.Bus().Stats()
 	st.Captures = s.captureStats()
+	st.OTel = s.otelStats()
 	return st
 }
 

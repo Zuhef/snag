@@ -811,6 +811,7 @@ func TestL4Wrapped(t *testing.T) {
 		"mid_body":       TestUpstreamDiesMidBody,
 		"trunc_stall":    TestTruncateKnownLengthDoesNotWaitForUpstream,
 		"trailers":       TestTrailersAndHopByHop,
+		"otel":           TestOTelPropagation,
 	} {
 		t.Run(name, f)
 	}
@@ -852,6 +853,8 @@ func TestHARWrapped(t *testing.T) {
 		"mock_sse":          TestMockSSE,
 		"upgrade_close":     TestUpgradeUpstreamCloseReachesClient,
 		"early_hints":       TestUpstreamEarlyHintsForwarded,
+		"otel":              TestOTelPropagation,
+		"otel_answered":     TestOTelAnsweredBySnag,
 	} {
 		before := forcedHAR.Load()
 		t.Run(name, f)

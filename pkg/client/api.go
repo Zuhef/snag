@@ -559,13 +559,17 @@ func (c *Client) Log(ctx context.Context, q LogQuery) ([]Event, error) {
 	if q.Scenario != "" {
 		v.Set("scenario", q.Scenario)
 	}
+	if q.TraceID != "" {
+		v.Set("trace_id", q.TraceID)
+	}
 	var out logView
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/log", v, nil, &out); err != nil {
 		return nil, err
 	}
-	// A server without scenarios ignores the scenario query.
-	if q.Scenario != "" {
-		out.Events = slices.DeleteFunc(out.Events, func(e Event) bool { return !matchFilter(Filter{Scenario: q.Scenario}, &e) })
+	// A server without scenarios or trace IDs ignores those queries.
+	if q.Scenario != "" || q.TraceID != "" {
+		f := Filter{Scenario: q.Scenario, TraceID: q.TraceID}
+		out.Events = slices.DeleteFunc(out.Events, func(e Event) bool { return !matchFilter(f, &e) })
 	}
 	if out.Events == nil {
 		out.Events = []Event{}

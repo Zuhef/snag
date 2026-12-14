@@ -162,6 +162,7 @@ func (c *Config) Validate() error {
 	validateScenarios(c, proxies, &errs)
 	validateMocks(c, &errs)
 	validateCaptures(c, proxies, &errs)
+	validateOTel(c, &errs)
 	if len(errs) == 0 {
 		return nil
 	}

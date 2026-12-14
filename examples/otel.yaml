@@ -1,0 +1,36 @@
+# Export a span for each sampled request snag proxies to a local OpenTelemetry
+# receiver over OTLP/HTTP. Spans carry the rule and action that fired, so
+# a trace shows which faults snag injected and where. snag continues the
+# caller's traceparent and forwards one naming its own span, so the
+# upstream's spans hang under snag's.
+#
+# Only the request path, method, status and snag's own decisions leave the
+# process: no query string, headers or bodies (do not put secrets in
+# paths). Remove the otel block to turn export off. "snag otel" shows what
+# was sent; "snag otel test" sends one test span.
+#
+#   snag up -c examples/otel.yaml
+#
+# The endpoint must be loopback unless snag is started with
+# --allow-remote-otel=HOST:PORT naming the destination.
+version: 1
+seed: 7
+
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18094
+    upstream: 127.0.0.1:8000
+
+rules:
+  - name: slow-api
+    proxy: api
+    trigger: {percent: 20}
+    actions:
+      - delay: {ms: 300}
+
+otel:                                   # presence turns trace export on
+  endpoint: http://127.0.0.1:4318       # OTLP/HTTP receiver (a local Collector, Jaeger, ...); posts to /v1/traces
+  sampler: parent_based                 # keep the caller's sampling decision; always_on samples every request
+  propagate: true                       # forward traceparent naming snag's span
+  sql_commenter: true                   # pg/mysql: continue the trace of a trailing /*traceparent='...'*/ comment

@@ -33,6 +33,7 @@ import (
 	"github.com/zuhef/snag/internal/clock"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/har"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
@@ -93,6 +94,12 @@ type Options struct {
 	// rules.MaxCaptureBytesTotal: a config whose captures do not leave
 	// room for it is refused. Nil: none.
 	RunRecorder *har.CaptureConfig
+	// OTelRemote are the non-loopback trace export destinations the
+	// operator allowed (at most rules.MaxOTelRemote, each as
+	// rules.ParseHostPort returns it). A config cannot widen them.
+	OTelRemote []rules.HostPort
+	// Version is the build version exported spans carry. Empty: "dev".
+	Version string
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
@@ -179,6 +186,15 @@ type Engine struct {
 	filesRootPath string
 	// runReserve is the run recorder's max_bytes, 0 without one.
 	runReserve int64
+
+	// exp is the bus tap that exports spans; tapErr is why it could not be
+	// installed (another engine's tap is on the bus), which refuses any
+	// otel block.
+	exp        *otel.Exporter
+	tapErr     error
+	otelRemote []rules.HostPort
+	// otelFault, set by tests only, makes CheckOTel fail with its error.
+	otelFault error
 }
 
 // New applies defaults to a copy of cfg, validates it, replaces seed 0 with
@@ -224,6 +240,10 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		}
 		e.runReserve = r.MaxBytes
 	}
+	if err := rules.CheckOTelRemote(opts.OTelRemote); err != nil {
+		return nil, fmt.Errorf("engine: %w", err)
+	}
+	e.otelRemote = opts.OTelRemote
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -302,6 +322,18 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		return nil, err
 	}
 	e.mgr = mgr
+	e.exp = otel.NewExporter(otel.ExporterOptions{Clock: e.clock, Logger: e.logger, Version: opts.Version,
+		Remote: e.otelRemote, OwnAddrs: e.ownAddrs})
+	e.tapErr = e.bus.SetTap(e.exp)
+	if err := e.CheckOTel(c.OTel); err != nil {
+		e.bus.ClearTap(e.exp)
+		mgr.Close()
+		if e.ownBus {
+			e.bus.Close()
+		}
+		return nil, err
+	}
+	e.exp.Start()
 	e.mu.Lock()
 	if len(dropped) > 0 {
 		e.emitConfig("start: dropped expired rules "+strings.Join(dropped, ","), dropped)
@@ -379,6 +411,9 @@ func (e *Engine) Close() error {
 		e.shutdownRunsLocked()
 		e.mu.Unlock()
 		e.closeErr = e.mgr.Close()
+		// In-flight requests have published their spans: flush them.
+		e.exp.Shutdown(context.Background())
+		e.bus.ClearTap(e.exp)
 		if e.ownBus {
 			if err := e.bus.Close(); err != nil && e.closeErr == nil {
 				e.closeErr = err
@@ -643,6 +678,13 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	}
 	if err := e.checkRunReserve(next); err != nil {
 		return ApplyResult{}, err
+	}
+	// Only a changed block is checked: rule expiry and unrelated changes
+	// must not fail over a block that was accepted before.
+	if !reflect.DeepEqual(next.OTel, cur.OTel) {
+		if err := e.CheckOTel(next.OTel); err != nil {
+			return ApplyResult{}, err
+		}
 	}
 	expired, mono, err := normalizeTTL(next, cur, now, e.mono)
 	if err != nil {

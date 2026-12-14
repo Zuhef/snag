@@ -218,6 +218,7 @@ FILE` records every `http` proxy of the run instead.
 | `snag log --json --rule NAME` | Events of one rule (`--follow` to stream). |
 | `snag panic on` / `snag panic off` | Bypass every rule at once / resume. |
 | `snag capture download NAME -o FILE` | Write a capture to a HAR file. |
+| `snag otel status` | Is trace export (the config's `otel` block) working? |
 | `snag run -c FILE -- CMD` | Private instance for one command (CI). |
 | `snag validate -c FILE` | Check a config file without starting anything. |
 

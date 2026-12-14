@@ -118,6 +118,8 @@ type StateView struct {
 	FilesRoot string `json:"files_root"`
 	// Captures lists every capture of the config with its status.
 	Captures []CaptureView `json:"captures"`
+	// OTel is the trace exporter's state; nil without an otel block.
+	OTel *OTelStateView `json:"otel,omitempty"`
 }
 
 // VersionView is the body of responses to whole-config mutations.
@@ -192,7 +194,15 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		ScenarioRules:  s.eng.ScenarioRules(),
 		FilesRoot:      s.eng.FilesRootPath(),
 		Captures:       s.captureViews(cfg),
+		OTel:           otelState(s.otelStats()),
 	})
+}
+
+func otelState(st *events.OTelStats) *OTelStateView {
+	if st == nil {
+		return nil
+	}
+	return &OTelStateView{State: st.State}
 }
 
 // panicExpiresAt returns the end of timed panic mode, or nil.
@@ -1283,6 +1293,13 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 		}
 		*f.dst = v
 	}
+	if v := q.Get(FilterParamTraceID); v != "" {
+		if !events.ValidTraceID(v) {
+			writeError(w, http.StatusBadRequest, FilterParamTraceID, errTraceID.Error())
+			return
+		}
+		query.TraceID = v
+	}
 	writeLog(w, s.eng.Bus().Recent(query), query.SinceSeq > 0)
 }
 
@@ -1297,6 +1314,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	writeScenarioMetrics(&buf, s.eng.Scenarios())
 	writeCaptureMetrics(&buf, s.eng.Captures())
+	writeOTelMetrics(&buf, s.eng.OTelStats())
 	writeProcessMetrics(&buf)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

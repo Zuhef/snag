@@ -41,6 +41,7 @@ snag: bad.yaml: 5 problem(s)
 - [expect](#expect) (checks of `snag run`)
 - [scenarios](#scenarios) (timelines of rule phases)
 - [captures](#captures) (redacted HAR recording of http proxies)
+- [otel](#otel) (OpenTelemetry trace export)
 - [Limits](#limits)
 
 ## Decoding rules
@@ -78,8 +79,8 @@ snag: bad.yaml: 5 problem(s)
 - `snag export` and `GET /v1/config` write the config back with defaults
   filled in (`version`, `seed`, `api.listen`, `log.max_body_bytes`, `scope`,
   `enabled`, `pg.client_tls`, `mysql.client_tls`, and `retry_after.statuses`, `source` and
-  `max_keys` when the `retry_after` block is present). The output loads
-  again unchanged.
+  `max_keys` when the `retry_after` block is present, and every field of a
+  present `otel` block). The output loads again unchanged.
 
 ## Top level
 
@@ -93,6 +94,7 @@ rules: []       # see rules below
 retry_after: {} # optional; see retry_after below (checks clients honour Retry-After)
 expect: {}      # optional; see expect below (only snag run evaluates it)
 captures: []    # optional; see captures below (records http traffic as redacted HAR)
+otel: {}        # optional; present turns on trace export (see otel below)
 ```
 
 | Field | Type | Default | Notes |
@@ -106,6 +108,7 @@ captures: []    # optional; see captures below (records http traffic as redacted
 | `retry_after` | object | absent | Checks that clients wait as long as `Retry-After` asks. See [retry_after](#retry_after). |
 | `expect` | object | absent | What `snag run` checks when its command exits. See [expect](#expect). |
 | `captures` | list | `[]` | At most 16. Records the traffic of http proxies as redacted HAR entries. See [captures](#captures). |
+| `otel` | object | absent | Present: export trace spans over OTLP/HTTP. See [otel](#otel). |
 
 How the seed is used: every rule has its own random generator seeded with
 `fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
@@ -651,6 +654,10 @@ retry skips rule evaluation, so later counters and random draws shift);
 `sse_disconnect` (where the time-based cut lands); and SSE pass-through
 for lack of buffer budget (it depends on other concurrent streams). SSE
 drop, duplicate, jitter, truncate and error placement are deterministic.
+snag's span IDs and the trace IDs of the traces it starts (with an
+[otel](#otel) block) are random and differ between runs; a continued
+trace keeps the caller's trace ID and parent span ID. They never influence
+decisions.
 On Redis connections: which commands are inspected once more than 1024
 await their replies on one connection (it depends on how fast replies
 arrive), when a `redis_delay` ends early because panic mode turned on or
@@ -680,7 +687,9 @@ and `delay=2000` sets `delay.ms`. Several values are separated by commas
 Headers that carry protocol framing cannot be trigger headers: `host`,
 `content-length`, `transfer-encoding`, `connection`, `keep-alive`,
 `proxy-connection`, `te`, `trailer`, `upgrade`, `content-type`,
-`content-encoding`, `expect` and every `grpc-*` name.
+`content-encoding`, `expect` and every `grpc-*` name. While an
+[otel](#otel) block propagates trace context, `traceparent` and
+`tracestate` cannot be trigger headers either.
 
 ```yaml
 trigger: { every_nth: 4 }
@@ -1971,6 +1980,303 @@ reserved by snag run --har)`). `snag validate` cannot know about
 - Timestamps and timings are wall-clock times, so they differ between
   runs with the same seed.
 
+## otel
+
+The `otel` block turns on OpenTelemetry trace export: snag sends one span
+per sampled HTTP request, gRPC call, Postgres statement and MySQL
+statement to an OTLP/HTTP receiver (an OpenTelemetry Collector, Jaeger,
+...) as binary protobuf. Spans name the rules and actions that fired, so
+a trace shows where snag injected a fault. snag also continues the
+caller's W3C `traceparent` and, on http and grpc proxies, forwards one
+that names its own span, so the upstream's spans hang under snag's.
+
+The block's presence turns export on; remove it to turn export off.
+There is no `enabled` field. `snag up --otel[=URL]` and `snag run
+--otel[=URL]` add the block at start ([CLI](CLI.md#snag-otel)); at
+runtime it changes with the rest of the config (`snag import`,
+`PUT /v1/config`).
+
+```yaml
+otel:                              # presence turns trace export on
+  endpoint: http://127.0.0.1:4318  # OTLP/HTTP receiver; "" or "/" path posts to /v1/traces
+  sampler: parent_based            # or always_on
+  propagate: true                  # forward a traceparent naming snag's span (http, grpc)
+  sql_commenter: true              # continue the trace a pg/mysql sqlcommenter comment names
+  service_name: snag
+  batch_timeout: 1s                # 100ms..60s
+  max_queue_spans: 2048            # 64..16384
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `endpoint` | URL | `http://127.0.0.1:4318` | At most 512 bytes of printable ASCII. `http://` only: `https` is refused (`otel.endpoint: only http:// endpoints are supported; export to a local collector that forwards over TLS`). No user information, query or fragment. The host is `localhost`, an IP address or a DNS name (a numeric host such as `127.1` must be a dotted quad); the port defaults to 80. An empty path or `/` posts to `/v1/traces`; any other path is used as written. See [Destinations](#otel-destinations). |
+| `sampler` | string | `parent_based` | `parent_based` or `always_on`. See [Sampling](#otel-sampling). |
+| `propagate` | bool | `true` | Forward a `traceparent` naming snag's span on http and grpc requests. See [Propagation](#otel-propagation). |
+| `sql_commenter` | bool | `true` | Continue the trace a trailing sqlcommenter comment of a pg or mysql statement names. See [Postgres and MySQL](#otel-postgres-and-mysql). |
+| `service_name` | string | `snag` | `service.name` of every span. At most 128 bytes, valid UTF-8 without control or format characters. |
+| `batch_timeout` | duration | `1s` | How long a span may wait for its batch. `100ms..60s`. (The OpenTelemetry SDK default is 5 s; snag is interactive.) |
+| `max_queue_spans` | int | `2048` | Spans waiting for export, the batch being sent included. `64..16384`. A span that does not fit is dropped and counted (`queue_full`). |
+
+When the block is present, `GET /v1/config` and `snag export` show every
+field with its default filled in, and the output loads again unchanged.
+An absent block stays absent. `otel: {}` turns export on with the
+defaults.
+
+**Validation.** Besides the field checks above:
+
+- While `propagate` is on, no rule and no scenario phase may use
+  `traceparent` or `tracestate` as its `trigger.header`
+  (`rules[0].trigger.header: traceparent is used for trace propagation
+  while otel.propagate is on`): snag removes trigger headers from every
+  forwarded request, which would remove the traceparent it adds.
+  `match.headers` on them is allowed and sees the client's value.
+- The endpoint must not be snag's own API or proxy listen address
+  (`otel.endpoint: points at snag's own listener web`; `localhost` and
+  `127.0.0.1` count as the same host). When a batch is sent, snag also
+  refuses to connect to any address one of its proxies is bound to.
+
+Export never produces events. Whether it works shows in `snag otel`,
+`GET /v1/otel`, the `otel` member of `GET /v1/stats` and WebSocket
+`stats` frames, the `snag_otel_*` metrics and snag's own log
+([API](API.md#otel)).
+
+<a id="otel-destinations"></a>
+### Destinations
+
+Spans leave the process, so where they may go is decided by the
+operator who starts snag, not by the config:
+
+- Without process flags, the endpoint's host must be `localhost` or a
+  loopback address (`127.0.0.0/8`, `::1`).
+- Any other destination needs `snag up` or `snag run` started with
+  `--allow-remote-otel=HOST[:PORT]` naming that host and port exactly
+  (port 4318 when left out, IPv6 in brackets, at most 8 flags). Without
+  it the config is refused (`otel.endpoint: non-loopback endpoint
+  refused; start snag with --allow-remote-otel=HOST:PORT to allow this
+  destination`). A config, `PUT /v1/config` or `POST /v1/otel/test` cannot
+  widen the list.
+- Unspecified, `0.0.0.0/8`, link-local (`169.254.0.0/16`, `fe80::/10`),
+  multicast and broadcast addresses are always refused: as literals in
+  the endpoint and in `--allow-remote-otel`, and as the resolved and
+  connected addresses of an allowed DNS name (IPv4-mapped IPv6 addresses
+  are unmapped first).
+- No redirect is followed, no proxy from the environment (`HTTP_PROXY`,
+  ...) is used, and every attempt opens its own connection and sends
+  `Connection: close`.
+
+`snag validate` is offline and cannot know the process flags: it warns
+on stderr about an endpoint that is not loopback and exits 0. `POST
+/v1/validate` to a running snag applies the real check.
+
+Export is plain HTTP. Remote export is meant for a trusted bridge or
+container network, or for a collector on the same machine that forwards
+over TLS. A receiver on `127.0.0.1:4318` may belong to another user of the
+same machine; on a shared host, point snag at a collector port of your
+own.
+
+<a id="otel-sampling"></a>
+### Sampling
+
+| Incoming `traceparent` | Trace | Parent | Sampled |
+|---|---|---|---|
+| none | new | none | yes |
+| valid | the caller's | the caller's span | `parent_based`: the caller's sampled flag; `always_on`: yes |
+| invalid, or more than one value | new | none | yes |
+
+A valid value is version `00` with exactly 55 bytes of lowercase hex and
+non-zero IDs, or a later version (`01`..`fe`) whose first 55 bytes parse
+that way and that ends there or continues with `-`; at most 512 bytes are read, and uppercase hex is invalid. Two
+`traceparent` header values, or one with a comma, count as invalid.
+
+Only sampled requests get IDs in their events and a span. snag still
+picks a new span ID for an unsampled request, and forwards it with the
+caller's sampled flag (`-00`), so propagation behaves the same either way.
+
+With `always_on`, a caller's unsampled (`-00`) parent leaves snag as
+sampled (`-01`), so downstream SDKs that sample by parent start recording
+the trace too. Use `parent_based` to keep the caller's decision.
+
+<a id="otel-propagation"></a>
+### Propagation (http and grpc)
+
+With `propagate: true`, for each request:
+
+1. snag decides the span from the client's headers, before any rule
+   edits them, so `match.headers` and header triggers see the client's
+   values.
+2. It sets `traceparent: 00-<trace>-<snag's span>-<01|00>` on the
+   forwarded request. Only the sampled flag is forwarded. A request
+   without a `traceparent` gets one.
+3. `tracestate` is forwarded unchanged only when the incoming
+   `traceparent` was valid. Without one, or with an invalid or repeated
+   one, every `tracestate` value is removed, since it belonged to a
+   parent snag did not continue.
+4. Request-side `set_headers` and `remove_headers` of rules apply
+   afterwards, so a rule can drop or forge `traceparent` on purpose.
+
+With `propagate: false`, spans still continue the caller's trace, and
+headers are forwarded as they came. In [panic mode](CLI.md#snag-panic)
+snag also forwards them unchanged (spans are still recorded and
+exported): if the rewritten `traceparent` is what breaks an upstream,
+for example one checking HTTP message signatures, panic releases it.
+Panic is read per request, like the rules.
+
+Requests snag answers itself (`abort`, `rate_limit`, `deadline`, `drop`,
+mock routes, the 421 `Host` guard, a Retry-After refault) get a span and
+propagate nothing. A WebSocket upgrade is propagated like any request,
+and its span covers the relayed session.
+
+<a id="otel-postgres-and-mysql"></a>
+### Postgres and MySQL
+
+The Postgres and MySQL protocols carry no trace context, so with
+`sql_commenter: true` snag reads it from a trailing
+[sqlcommenter](https://google.github.io/sqlcommenter/) comment, as ORMs
+and drivers write it:
+
+```sql
+SELECT * FROM users WHERE id = $1 /*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'*/
+```
+
+- The comment must end the statement (only whitespace and `;` may follow,
+  at most 256 bytes) and start within its last 1024 bytes, without a
+  nested `/*`. It holds at most 16 `key='value'` pairs separated by
+  commas, percent-decoded, `\'` allowed, keys at most 64 bytes and values
+  at most 512 bytes after decoding. Only `traceparent` is used, read as
+  above. Anything else, or a malformed comment, means no parent: the
+  statement starts a new trace, and nothing is reported.
+- The statement is never changed: rules, `scope: route` and the logged
+  text see it as sent.
+- With the extended protocol (pg) and prepared statements (mysql), the
+  text is the one the statement was prepared with. Clients that cache
+  prepared statements send the first preparation's comment, so later
+  executions may name a stale parent.
+- `sql_commenter: false` starts a new trace for every statement.
+- snag forwards nothing to the database: pg and mysql spans have no
+  child.
+
+A pg span starts when snag decides the statement and lasts as long as
+the injected delay (`pg_delay`), not the statement. A mysql span covers
+the whole statement, until its response is relayed. Startup-phase
+faults and connection-level faults have no span.
+
+<a id="otel-spans"></a>
+### Spans
+
+Every span is a SERVER span. HTTP, gRPC and MySQL spans end when the
+event is published, at the end of the exchange, and start `dur_ms`
+earlier; a pg span starts when its event is published. IDs and status:
+
+| Field | Value |
+|---|---|
+| trace, span and parent IDs | as in the event's `trace_id`, `span_id` and `parent_span_id` |
+| flags | sampled; "has is-remote", and "is remote" when the parent came from the caller |
+| `trace_state` | not exported |
+| name | HTTP: the method, or `HTTP` for an unknown method. gRPC: `pkg.Service/Method`, or `grpc` for another path. pg: `postgresql`. mysql: `mysql` |
+| status | ERROR when `error.type` is set, else UNSET |
+
+Attributes of every span:
+
+| Attribute | Type | When |
+|---|---|---|
+| `snag.proxy`, `snag.protocol` | string | always |
+| `snag.conn_id`, `snag.req_id`, `snag.event_seq` | int | always |
+| `snag.fault.injected` | bool | always: `true` for a `fault` event |
+| `snag.rule`, `snag.action` | string | a fault: the event's `rule` and `action` |
+| `snag.fault.rules`, `snag.fault.actions` | string[] | a fault: every rule and action that took effect (at most 64), in parallel |
+| `snag.fault.applied_omitted` | int | more than 64 took effect |
+| `snag.detail` | string | http and grpc, when the event has a `detail` |
+| `snag.bytes` | int | when non-zero |
+| `snag.upstream_error` | bool | when the upstream failed |
+| `snag.scenario`, `snag.scenario_phase` | string | while a [scenario](#scenarios) ran |
+| `snag.mock.route` | string | answered by a mock route |
+| `snag.mock.miss` | bool | no mock route matched and the `unmatched` response answered |
+| `snag.retry_after.armed_ms`, `.armed_req_id` | int | [retry_after](#retry_after) armed a wait |
+| `snag.retry_after.violation`, `.honored`, `.refaulted` | bool | when true |
+| `snag.retry_after.early_ms`, `.waited_ms` | double | when non-zero |
+| `snag.sse.events_in`, `.events_out` | int | an event stream |
+| `snag.sse.dropped`, `.duplicated`, `.stripped` | int | when non-zero |
+| `snag.sse.delayed_ms` | double | when non-zero |
+| `snag.sse.error_injected`, `.cut`, `.end`, `.passthrough` | string | when set |
+
+| Protocol | Attributes |
+|---|---|
+| http | `http.request.method` (`_OTHER` for an unknown method, with `http.request.method_original`), `url.path`, `url.scheme` (`http`), `http.response.status_code` (when there is one), `error.type`: the status for 5xx, `_OTHER` for a `drop` |
+| grpc | `rpc.system.name` (`grpc`), `rpc.method`, `rpc.status_code` (`OK` ... `UNAUTHENTICATED`, or the number), `error.type`: the code name for UNKNOWN, DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE and DATA_LOSS |
+| pg | `db.system.name` (`postgresql`), `db.response.status_code` (the SQLSTATE), `error.type` (the SQLSTATE, for classes `02` and up), `db.query.text` |
+| mysql | `db.system.name` (`mysql`), `db.response.status_code` and `error.type` (the error number, for any error), `db.query.text` |
+
+`db.query.text` is sent only with [`log.pg_statements` or
+`log.mysql_statements`](#log) on, and is the normalized text of the event
+`detail` (literals replaced by `?`).
+
+Span events: one `snag.fault` per rule and action that took effect (at
+most 64), with `snag.rule`, `snag.action`, and `snag.scenario` and
+`snag.scenario_phase` while a scenario ran; and one
+`snag.retry_after.violation` for an early retry. They carry the span's
+start time, because actions are decided when the request starts; body
+and stream actions take effect later.
+
+Resource: `service.name`, `service.version` (snag's version),
+`service.instance.id` (random, chosen at start) and `snag.seed` (the seed
+the span was recorded with). Scope: `github.com/zuhef/snag` with snag's
+version. Both schema URLs are
+`https://opentelemetry.io/schemas/1.45.0`. Nothing else about the host,
+process or environment is sent.
+
+`snag.*` names are snag's own, not OpenTelemetry semantic conventions.
+Where snag departs from the conventions on purpose:
+
+- Spans are SERVER spans for pg and mysql too, since the client
+  library's span is the CLIENT span; there is no `db.namespace`.
+- `url.query`, headers, bodies, cookies, `client.address`,
+  `user_agent.original` and `server.*` are never exported. `url.path` is,
+  so do not put secrets in paths, or leave the block out.
+- A 4xx stays UNSET (server-span rule), and so does an injected gRPC code
+  that is not a server error, such as RESOURCE_EXHAUSTED; `snag.fault.injected`
+  marks it.
+
+Not sampled, and so without a span: unsampled requests, `conn_open`,
+`conn_close`, `error` and `config` events, connection-level (L4) faults
+(they lengthen the request spans they delay), pg and mysql startup
+faults, `tcp` proxies, pg `client_tls: passthrough` and `redis` proxies
+(RESP has no place for trace context, so every command would be a
+separate trace). The paired `error` event of a request (upstream failure,
+421) carries the request's IDs, so `snag log --trace` finds both.
+
+### Export
+
+Spans queue in memory and one background sender posts them in batches of
+at most 512 spans and 4 MiB, when `batch_timeout` passes for the oldest
+queued span or 512 are queued. The queue holds at most `max_queue_spans`
+spans and 16 MiB. Each batch has 10 seconds for all its attempts:
+connection errors, timeouts and HTTP 408, 429, 502, 503 and 504 are
+retried after a random wait of up to 250 ms, doubling per attempt to at
+most 5 s, or after the collector's `Retry-After` when it ends within the
+budget; other answers and redirects are not retried. A failed batch is dropped and counted, and the next waits for a
+cool-down (`batch_timeout` doubled per failed batch, at most 5 s, or up to
+60 s when `Retry-After` asks). The collector's answer is read up to 64
+KiB, and a partial success counts its rejected spans. snag logs one
+warning when export starts failing, at most one a minute while it lasts,
+and one line when it recovers.
+
+When the block is removed, what is queued gets one last attempt (at most
+2 s). When snag stops, queued spans are sent first (at most 5 s), so
+`snag run` exits after its spans are out. Each queued batch gets one
+attempt: a collector that accepts the connection but does not answer adds
+up to those 5 s at exit, and a refused connection adds nothing (the spans
+are dropped). The exit code does not change. `POST /v1/reset`
+leaves the exporter's counters alone.
+
+snag's span IDs, and the trace IDs of the traces it starts, are random
+(not drawn from the seed) and differ between runs: two runs with one seed
+would otherwise collide in the trace backend. A continued trace keeps the
+caller's trace ID and parent span ID. They never influence a decision; the same
+seed and traffic give the same faults with export on or off.
+
+snag does not read `OTEL_*` environment variables, and the command of
+`snag run` keeps its own environment.
+
 ## Limits
 
 | Limit | Value |
@@ -2035,4 +2341,10 @@ reserved by snag run --har)`). `snag validate` cannot know about
 | MySQL half-close | the server's remaining responses are still relayed for at most 30 s |
 | Event-stream buffer | 1 MiB per event, 64 MiB for all streams of the process (not configurable) |
 | `log.max_body_bytes` | 0..64 MiB |
+| `otel.endpoint` | 512 bytes |
+| `otel.service_name` | 128 bytes |
+| `otel.batch_timeout` | 100ms..60s (default 1s) |
+| `otel.max_queue_spans` | 64..16,384 (default 2048) |
+| `--allow-remote-otel` destinations | 8 |
+| Trace export (not configurable) | 16 MiB of queued spans; batches of 512 spans and 4 MiB; 10 s per batch, retries included; collector answer read up to 64 KiB; `traceparent` read up to 512 bytes; sqlcommenter comment within the last 256 + 1024 bytes, 16 pairs; flush at exit 5 s, after removing the block 2 s |
 | Config document | 8 MiB, 200,000 values and 16 MiB of keys and values after alias expansion, depth 64 (through the API: 1 MiB body, 1 MiB of keys and values after alias expansion) |

@@ -74,6 +74,8 @@ type harJSON struct {
 		RequestHeadersTruncated  bool   `json:"request_headers_truncated"`
 		ResponseHeadersTruncated bool   `json:"response_headers_truncated"`
 		BodyOmitted              string `json:"body_omitted"`
+		TraceID                  string `json:"trace_id"`
+		SpanID                   string `json:"span_id"`
 	} `json:"_snag"`
 }
 

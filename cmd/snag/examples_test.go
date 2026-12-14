@@ -26,7 +26,7 @@ func TestExamplesValidate(t *testing.T) {
 		t.Fatalf("expected the example configs, found %v", files)
 	}
 	root := filepath.Join("..", "..", "examples", "snag-files")
-	for _, want := range []string{"mock-api.yaml", "partial-mock.yaml", "llm-stream-mock.yaml", "capture.yaml"} {
+	for _, want := range []string{"mock-api.yaml", "partial-mock.yaml", "llm-stream-mock.yaml", "capture.yaml", "otel.yaml"} {
 		if _, err := os.Stat(filepath.Join("..", "..", "examples", want)); err != nil {
 			t.Errorf("example %s: %v", want, err)
 		}
@@ -43,6 +43,9 @@ func TestExamplesValidate(t *testing.T) {
 			}
 			if _, err := rules.Compile(cfg, 1); err != nil {
 				t.Fatalf("compile: %v", err)
+			}
+			if filepath.Base(f) == "otel.yaml" && cfg.OTel == nil {
+				t.Error("otel.yaml has no otel block")
 			}
 			// A redact name an example adds must not be hidden already.
 			for _, c := range cfg.Captures {

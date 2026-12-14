@@ -1,0 +1,43 @@
+{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "string_value": "snag"
+            }
+          }
+        ]
+      },
+      "schema_url": "",
+      "scope_spans": [
+        {
+          "schema_url": "",
+          "scope": {
+            "name": "github.com/zuhef/snag",
+            "version": ""
+          },
+          "spans": [
+            {
+              "attributes": [],
+              "end_time_unix_nano": "1765000000250000000",
+              "events": [],
+              "flags": 0,
+              "kind": 2,
+              "name": "GET",
+              "span_id": "xTLLQJisPdI=",
+              "start_time_unix_nano": "1765000000000000000",
+              "status": {
+                "code": 0,
+                "message": ""
+              },
+              "trace_id": "W9Zu9QlTacew0fj0vTNxag=="
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

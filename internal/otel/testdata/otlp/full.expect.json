@@ -1,0 +1,191 @@
+{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "string_value": "snag"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "string_value": "1.2.3"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "string_value": "0123456789abcdef0123456789abcdef"
+            }
+          },
+          {
+            "key": "snag.seed",
+            "value": {
+              "string_value": "42"
+            }
+          }
+        ]
+      },
+      "schema_url": "https://opentelemetry.io/schemas/1.45.0",
+      "scope_spans": [
+        {
+          "schema_url": "https://opentelemetry.io/schemas/1.45.0",
+          "scope": {
+            "name": "github.com/zuhef/snag",
+            "version": "1.2.3"
+          },
+          "spans": [
+            {
+              "attributes": [
+                {
+                  "key": "http.request.method",
+                  "value": {
+                    "string_value": "POST"
+                  }
+                },
+                {
+                  "key": "url.path",
+                  "value": {
+                    "string_value": "/v1/orders/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  }
+                },
+                {
+                  "key": "http.response.status_code",
+                  "value": {
+                    "int_value": "503"
+                  }
+                },
+                {
+                  "key": "snag.req_id",
+                  "value": {
+                    "int_value": "9223372036854775807"
+                  }
+                },
+                {
+                  "key": "negative",
+                  "value": {
+                    "int_value": "-7"
+                  }
+                },
+                {
+                  "key": "zero",
+                  "value": {
+                    "int_value": "0"
+                  }
+                },
+                {
+                  "key": "snag.fault.injected",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "false",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "snag.retry_after.early_ms",
+                  "value": {
+                    "double_value": 12.5
+                  }
+                },
+                {
+                  "key": "zero.double",
+                  "value": {
+                    "double_value": 0
+                  }
+                },
+                {
+                  "key": "empty",
+                  "value": {
+                    "string_value": ""
+                  }
+                },
+                {
+                  "key": "snag.fault.rules",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "slow"
+                        },
+                        {
+                          "string_value": "boom"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "empty.array",
+                  "value": {
+                    "array_value": {
+                      "values": []
+                    }
+                  }
+                }
+              ],
+              "end_time_unix_nano": "1765000000500000000",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "snag.rule",
+                      "value": {
+                        "string_value": "slow"
+                      }
+                    },
+                    {
+                      "key": "snag.action",
+                      "value": {
+                        "string_value": "delay"
+                      }
+                    }
+                  ],
+                  "name": "snag.fault",
+                  "time_unix_nano": "1765000000000000000"
+                },
+                {
+                  "attributes": [],
+                  "name": "snag.fault",
+                  "time_unix_nano": "1765000000000000000"
+                }
+              ],
+              "flags": 769,
+              "kind": 2,
+              "name": "POST",
+              "parent_span_id": "sbKztLW2t7g=",
+              "span_id": "oaKjpKWmp6g=",
+              "start_time_unix_nano": "1765000000000000000",
+              "status": {
+                "code": 2,
+                "message": "503"
+              },
+              "trace_id": "AQIDBAUGBwgJCgsMDQ4PEA=="
+            },
+            {
+              "attributes": [],
+              "end_time_unix_nano": "1765000000000000000",
+              "events": [],
+              "flags": 257,
+              "kind": 2,
+              "name": "grpc",
+              "span_id": "wcLDxMXGx8g=",
+              "start_time_unix_nano": "1765000000000000000",
+              "status": {
+                "code": 1,
+                "message": ""
+              },
+              "trace_id": "AQIDBAUGBwgJCgsMDQ4PEA=="
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

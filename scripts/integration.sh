@@ -37,6 +37,9 @@
 #                     directory, and the test skips when that one is not
 #                     usable)
 #   SNAG_SOAK         e.g. 2m to include the soak test
+#   SNAG_TEST_OTELCOL an OpenTelemetry Collector binary (otelcol) for the
+#                     trace export test through a real collector; without
+#                     it that test skips
 #   SNAG_TEST_IMAGE   snag image for the modules/snagtc tests, built with
 #                     "docker build -t snag:test ."; without it those tests
 #                     skip

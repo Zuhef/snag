@@ -58,6 +58,10 @@ type bootOptions struct {
 	// runRecorder, when set, records every http proxy for snag run --har
 	// (engine.Options.RunRecorder).
 	runRecorder *har.CaptureConfig
+
+	// otelRemote are the destinations --allow-remote-otel allows
+	// (engine.Options.OTelRemote).
+	otelRemote []rules.HostPort
 }
 
 // instance is a running engine and control API.
@@ -75,7 +79,8 @@ func boot(ctx context.Context, o bootOptions) (*instance, error) {
 		rootPath = o.filesRoot.Name()
 	}
 	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit, OnEffective: o.onEffective,
-		FilesRoot: o.filesRoot, FilesRootPath: rootPath, RunRecorder: o.runRecorder})
+		FilesRoot: o.filesRoot, FilesRootPath: rootPath, RunRecorder: o.runRecorder, Version: version,
+		OTelRemote: o.otelRemote})
 	if err != nil {
 		return nil, err
 	}

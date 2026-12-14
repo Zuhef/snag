@@ -91,6 +91,8 @@
 //	POST   /v1/captures/{name}/disable   -> CaptureView
 //	POST   /v1/captures/{name}/clear[?through=SEQ]   -> CaptureView (version unchanged)
 //	GET    /v1/captures/{name}/har   HAR 1.2 document, streamed; X-Snag-Capture-Seq (HEAD: headers only)
+//	GET    /v1/otel                  OTelView
+//	POST   /v1/otel/test             -> events.OTelTestResult (409 without an otel block, 429 while a test runs)
 //	GET    /v1/rules                 []Rule
 //	POST   /v1/rules                 Rule (JSON or YAML) -> 201 Rule (409 duplicate)
 //	GET    /v1/rules/{name}          Rule
@@ -106,8 +108,8 @@
 //	POST   /v1/validate              ?kind=config|rule|proxy|scenario|mock|mock_route|capture -> ValidateView
 //	GET    /v1/presets               rules.PresetCatalog
 //	GET    /v1/stats                 events.Snapshot
-//	GET    /v1/log                   ?limit&proxy&rule&kind&since_seq -> LogView
-//	GET    /v1/events                ?proxy&rule&kind, WebSocket (see below)
+//	GET    /v1/log                   ?limit&proxy&rule&kind&scenario&trace_id&since_seq -> LogView
+//	GET    /v1/events                ?proxy&rule&kind&scenario&trace_id, WebSocket (see below)
 //	GET    /metrics                  Prometheus text format 0.0.4
 //	GET    /auth?t=<token>           303 to /#session_key=<key> with the session cookie
 //	GET    /, /assets/*              dashboard (when Options.ServeUI)

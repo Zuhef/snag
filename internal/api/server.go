@@ -387,6 +387,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/v1/captures/{name}/disable", s.handleCaptureToggle(false))
 	mux.HandleFunc("/v1/captures/{name}/clear", s.handleCaptureClear)
 	mux.HandleFunc("/v1/captures/{name}/har", s.handleCaptureHAR)
+	mux.HandleFunc("/v1/otel", s.handleOTel)
+	mux.HandleFunc("/v1/otel/test", s.handleOTelTest)
 	mux.HandleFunc("/v1", notFound)
 	mux.HandleFunc("/v1/", notFound)
 	mux.HandleFunc("/metrics", s.handleMetrics)

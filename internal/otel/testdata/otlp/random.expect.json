@@ -1,0 +1,687 @@
+{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "a�b",
+            "value": {
+              "double_value": -1.5
+            }
+          },
+          {
+            "key": "",
+            "value": {
+              "int_value": "0"
+            }
+          },
+          {
+            "key": "GET",
+            "value": {
+              "double_value": 0.9278107175107462
+            }
+          }
+        ]
+      },
+      "schema_url": "a",
+      "scope_spans": [
+        {
+          "schema_url": "�",
+          "scope": {
+            "name": "日本語",
+            "version": "�"
+          },
+          "spans": [
+            {
+              "attributes": [
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": []
+                    }
+                  }
+                },
+                {
+                  "key": "😀",
+                  "value": {
+                    "int_value": "-9223372036854775808"
+                  }
+                },
+                {
+                  "key": "",
+                  "value": {
+                    "double_value": 5e-324
+                  }
+                },
+                {
+                  "key": "a",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "x�",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "",
+                  "value": {
+                    "double_value": 0.5456168159503938
+                  }
+                }
+              ],
+              "end_time_unix_nano": "18446744073709551615",
+              "events": [
+                {
+                  "attributes": [],
+                  "name": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong",
+                  "time_unix_nano": "1"
+                }
+              ],
+              "flags": 0,
+              "kind": 0,
+              "name": "é",
+              "span_id": "5IB4OQKmElE=",
+              "start_time_unix_nano": "1",
+              "status": {
+                "code": 1,
+                "message": "�"
+              },
+              "trace_id": "0vC0JOcJC4fUFo3XxVTndg=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "�",
+                  "value": {
+                    "double_value": 5e-324
+                  }
+                },
+                {
+                  "key": "x�",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "a",
+                  "value": {
+                    "int_value": "0"
+                  }
+                },
+                {
+                  "key": "é",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "日本語",
+                  "value": {
+                    "double_value": 0
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "snag.rule",
+                  "value": {
+                    "bool_value": false
+                  }
+                }
+              ],
+              "end_time_unix_nano": "18446744073709551615",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "",
+                      "value": {
+                        "bool_value": false
+                      }
+                    },
+                    {
+                      "key": "é",
+                      "value": {
+                        "string_value": "😀"
+                      }
+                    },
+                    {
+                      "key": "�",
+                      "value": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "string_value": "😀"
+                            },
+                            {
+                              "string_value": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong"
+                            },
+                            {
+                              "string_value": "�"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "name": "日本語",
+                  "time_unix_nano": "0"
+                }
+              ],
+              "flags": 257,
+              "kind": 2,
+              "name": "�",
+              "span_id": "ZUJan7bqfJs=",
+              "start_time_unix_nano": "13644392694176392968",
+              "status": {
+                "code": 1,
+                "message": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong"
+              },
+              "trace_id": "+WH+nZGL/H1N/0eni4JWWA=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "GET",
+                  "value": {
+                    "array_value": {
+                      "values": []
+                    }
+                  }
+                },
+                {
+                  "key": "a�b",
+                  "value": {
+                    "int_value": "0"
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "x�",
+                  "value": {
+                    "double_value": 0
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": []
+                    }
+                  }
+                }
+              ],
+              "end_time_unix_nano": "18446744073709551615",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "GET",
+                      "value": {
+                        "bool_value": true
+                      }
+                    },
+                    {
+                      "key": "snag.rule",
+                      "value": {
+                        "bool_value": true
+                      }
+                    },
+                    {
+                      "key": "a",
+                      "value": {
+                        "int_value": "728272709461324574"
+                      }
+                    }
+                  ],
+                  "name": "�",
+                  "time_unix_nano": "7609289557916437099"
+                }
+              ],
+              "flags": 257,
+              "kind": 0,
+              "name": "a",
+              "parent_span_id": "wPiZV+O/7H8=",
+              "span_id": "tJc11qtCYeQ=",
+              "start_time_unix_nano": "1",
+              "status": {
+                "code": 1,
+                "message": "�"
+              },
+              "trace_id": "8bQM7yv8IaXf3Z95NgISpw=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": ""
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong",
+                  "value": {
+                    "string_value": "�"
+                  }
+                },
+                {
+                  "key": "a�b",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "�"
+                        },
+                        {
+                          "string_value": "😀"
+                        },
+                        {
+                          "string_value": "�"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "GET",
+                  "value": {
+                    "string_value": "�"
+                  }
+                }
+              ],
+              "end_time_unix_nano": "7520887610460672096",
+              "events": [],
+              "flags": 0,
+              "kind": 5,
+              "name": "日本語",
+              "span_id": "bOlUN9Vdw6s=",
+              "start_time_unix_nano": "7083484945027973819",
+              "status": {
+                "code": 1,
+                "message": "a"
+              },
+              "trace_id": "ZgFFtR0GVLVChx8LJEjMGw=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong"
+                        },
+                        {
+                          "string_value": ""
+                        },
+                        {
+                          "string_value": "GET"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "�"
+                        },
+                        {
+                          "string_value": "é"
+                        },
+                        {
+                          "string_value": "a�b"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "a"
+                        },
+                        {
+                          "string_value": ""
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "GET",
+                  "value": {
+                    "bool_value": false
+                  }
+                },
+                {
+                  "key": "a",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "é"
+                        },
+                        {
+                          "string_value": "�"
+                        },
+                        {
+                          "string_value": "�"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "string_value": "日本語"
+                  }
+                }
+              ],
+              "end_time_unix_nano": "9930585385717949262",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "snag.rule",
+                      "value": {
+                        "array_value": {
+                          "values": [
+                            {
+                              "string_value": "日本語"
+                            },
+                            {
+                              "string_value": "a�b"
+                            },
+                            {
+                              "string_value": "😀"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "key": "x�",
+                      "value": {
+                        "bool_value": true
+                      }
+                    }
+                  ],
+                  "name": "GET",
+                  "time_unix_nano": "1"
+                },
+                {
+                  "attributes": [
+                    {
+                      "key": "",
+                      "value": {
+                        "int_value": "2312226098430140927"
+                      }
+                    },
+                    {
+                      "key": "a",
+                      "value": {
+                        "string_value": ""
+                      }
+                    },
+                    {
+                      "key": "x�",
+                      "value": {
+                        "bool_value": false
+                      }
+                    }
+                  ],
+                  "name": "�",
+                  "time_unix_nano": "1"
+                },
+                {
+                  "attributes": [],
+                  "name": "�",
+                  "time_unix_nano": "15636597911356806553"
+                }
+              ],
+              "flags": 1,
+              "kind": 0,
+              "name": "😀",
+              "span_id": "gYqxdK6nEVs=",
+              "start_time_unix_nano": "1",
+              "status": {
+                "code": 0,
+                "message": "é"
+              },
+              "trace_id": "U/sA5kOCk9MK5W4rX8E9Hg=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "�",
+                  "value": {
+                    "double_value": 5e-324
+                  }
+                },
+                {
+                  "key": "",
+                  "value": {
+                    "double_value": 0
+                  }
+                },
+                {
+                  "key": "snag.rule",
+                  "value": {
+                    "double_value": 0
+                  }
+                }
+              ],
+              "end_time_unix_nano": "0",
+              "events": [],
+              "flags": 1,
+              "kind": 5,
+              "name": "😀",
+              "span_id": "wTTTDGddHK0=",
+              "start_time_unix_nano": "5267884364625710318",
+              "status": {
+                "code": 0,
+                "message": "a"
+              },
+              "trace_id": "laVPSdYM9+/5vUzkN9Wonw=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "😀",
+                  "value": {
+                    "bool_value": true
+                  }
+                },
+                {
+                  "key": "a�b",
+                  "value": {
+                    "double_value": 1e+300
+                  }
+                },
+                {
+                  "key": "é",
+                  "value": {
+                    "int_value": "2319712525111946820"
+                  }
+                },
+                {
+                  "key": "GET",
+                  "value": {
+                    "int_value": "4364708024234752778"
+                  }
+                },
+                {
+                  "key": "a�b",
+                  "value": {
+                    "string_value": "a�b"
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "string_value": "�"
+                  }
+                },
+                {
+                  "key": "é",
+                  "value": {
+                    "array_value": {
+                      "values": []
+                    }
+                  }
+                }
+              ],
+              "end_time_unix_nano": "18446744073709551615",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "x�",
+                      "value": {
+                        "string_value": "�"
+                      }
+                    },
+                    {
+                      "key": "é",
+                      "value": {
+                        "int_value": "0"
+                      }
+                    },
+                    {
+                      "key": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong",
+                      "value": {
+                        "string_value": "�"
+                      }
+                    }
+                  ],
+                  "name": "😀",
+                  "time_unix_nano": "0"
+                }
+              ],
+              "flags": 769,
+              "kind": 2,
+              "name": "a�b",
+              "parent_span_id": "XrYi/LUslpM=",
+              "span_id": "ZaZOBUnfWc0=",
+              "start_time_unix_nano": "18446744073709551615",
+              "status": {
+                "code": 2,
+                "message": "�"
+              },
+              "trace_id": "B4c+WS9zHe1yA8kaS/jD+w=="
+            },
+            {
+              "attributes": [
+                {
+                  "key": "longlonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglonglong",
+                  "value": {
+                    "int_value": "0"
+                  }
+                },
+                {
+                  "key": "",
+                  "value": {
+                    "double_value": 0.6223572058329503
+                  }
+                },
+                {
+                  "key": "�",
+                  "value": {
+                    "int_value": "-9223372036854775808"
+                  }
+                }
+              ],
+              "end_time_unix_nano": "0",
+              "events": [
+                {
+                  "attributes": [],
+                  "name": "😀",
+                  "time_unix_nano": "18446744073709551615"
+                },
+                {
+                  "attributes": [],
+                  "name": "�",
+                  "time_unix_nano": "8231765368910832372"
+                },
+                {
+                  "attributes": [
+                    {
+                      "key": "�",
+                      "value": {
+                        "string_value": "日本語"
+                      }
+                    }
+                  ],
+                  "name": "日本語",
+                  "time_unix_nano": "2929950741129989681"
+                }
+              ],
+              "flags": 769,
+              "kind": 0,
+              "name": "�",
+              "span_id": "yHP73Eu/nd8=",
+              "start_time_unix_nano": "1546184274888854881",
+              "status": {
+                "code": 0,
+                "message": "GET"
+              },
+              "trace_id": "f3mFkLp2Qe0/8xoBE3kGAg=="
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

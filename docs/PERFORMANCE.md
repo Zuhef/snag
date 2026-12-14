@@ -737,3 +737,177 @@ noise. A proxy that no capture records allocates exactly as before:
 `TestHARNoCaptureNoAlloc` compares a proxy without captures, one whose
 captures list returns nothing and one whose captures all record another
 proxy.
+
+## Trace export
+
+Measured on 2026-12-14 on the same kind of 4-vCPU container (Intel(R)
+Xeon(R) Processor @ 2.30GHz, kernel 6.18.44-fc-v1607, go1.27.5, no
+`-race`). Unrelated test processes kept the 1-minute load average
+between 33 and 36 for the whole session, about eight runnable threads
+per vCPU, so ns/op swings by 10 to 50% between runs of the same build.
+Treat the ns/op columns as rough. B/op and allocs/op do not depend on
+load and are the solid evidence below.
+
+### Tracing off, against the tree before trace export
+
+`BenchmarkTracingHTTP` and `BenchmarkTracingGRPC` in
+`internal/proxy/trace_bench_test.go` run a whole engine (config loaded
+from YAML, HTTP and gRPC adapters, event bus) in one process. One
+client sends requests one after another through the proxy to a loopback
+upstream: `GET /bench` answered with a 585-byte JSON body for HTTP, a unary
+`grpc.health.v1.Health/Check` for gRPC. `norule` has no rules;
+`onerule` has one rule that sets a response header (`set_headers`) on
+every request. `off` has no `otel` block; `on` (next section) adds one
+that exports every span to a loopback receiver discarding it.
+
+The same test file builds unchanged in the tree before trace export
+(where only the `off` cases can run). Six interleaved rounds, one of
+each binary per round, `-test.benchtime 2s`; the table gives the median
+of the six runs with their range in brackets:
+
+```sh
+go test -c -o proxy-cur.test ./internal/proxy/    # this tree
+go test -c -o proxy-base.test ./internal/proxy/   # the tree before trace export, same test file
+for i in 1 2 3 4 5 6; do
+  ./proxy-cur.test  -test.run '^$' -test.bench 'Tracing'      -test.benchtime 2s
+  ./proxy-base.test -test.run '^$' -test.bench 'Tracing//off' -test.benchtime 2s
+done
+```
+
+| benchmark | before: ns/op | now, off: ns/op | before: B/op | now: B/op | allocs/op (both) |
+|---|---:|---:|---:|---:|---:|
+| HTTP norule | 88420 (84428–102255) | 87439 (84896–96463) | 15115 | 15144 | 169 |
+| HTTP onerule | 89555 (84022–118958) | 89681 (83028–108247) | 16167 | 16197 | 181 |
+| gRPC norule | 269039 (196474–510083) | 249280 (216326–263713) | 21691 | 21693 | 275 |
+| gRPC onerule | 239029 (211001–367506) | 259970 (209259–334517) | 22335 | 22332 | 287 |
+
+These rounds ran before `Offer` gained its check for a missing block
+(see below); one run of the final tree (`-test.benchtime 3000x`) gave
+the same 169, 181, 275 and 287 allocs/op without a block, and 176, 192,
+283 and 298 or 299 with one (gRPC with one rule varies by one between
+runs).
+
+With no `otel` block, every request allocates exactly as before; B/op
+moves by 30 bytes or less (0.2%). The HTTP medians agree to within
+1.1%. The gRPC medians differ by up to 9% in both directions, well
+inside their run-to-run ranges, so this machine cannot resolve a 1%
+change there; the identical allocation counts are the evidence that the
+off path does no new work.
+
+### Tracing on
+
+Same benchmarks, `on` against `off` in the same binary and rounds:
+
+| benchmark | off: ns/op | on: ns/op | added B/op | added allocs/op |
+|---|---:|---:|---:|---:|
+| HTTP norule | 87439 (84896–96463) | 94157 (85694–97205) | +2706 | +7 (169 → 176) |
+| HTTP onerule | 89681 (83028–108247) | 95126 (85357–100132) | +3023 | +11 (181 → 192) |
+| gRPC norule | 249280 (216326–263713) | 281733 (227292–343585) | +2851 | +8 (275 → 283) |
+| gRPC onerule | 259970 (209259–334517) | 263518 (229693–270968) | +3125 | +11 to +12 (287 → 298–299) |
+
+The medians put the added time at about 3.5 to 7 µs per request (the
+gRPC no-rule 32 µs is inside that row's spread), but every on/off pair
+of ranges overlaps, so the added time is not resolved more precisely
+than "a few microseconds" on this machine.
+
+Where the added allocations come from, from an allocation profile
+(`-test.memprofile`, `-test.memprofilerate 1`, 20000 requests each, on
+against off) of the HTTP benchmarks:
+
+- On the request path, 4 per request: the trace ID and the span ID as
+  hex strings, and the `traceparent` value and its header slice.
+- In the export worker, in `toSpan`, which builds the span's attribute
+  list: 1 per span with no rule and 5 per span with the one rule, whose
+  requests become fault spans carrying the applied rule. Encoding and
+  posting the batch add less than 0.1 per span.
+- The rest, about 2 per request, is the in-process test upstream
+  parsing the extra `traceparent` header. That is the upstream's cost,
+  not snag's.
+
+So snag adds 5 allocations per HTTP request without rules when tracing
+is on: 4 while it handles the request and 1 later in the worker.
+
+### Event bus and exporter
+
+In-process benchmarks in `internal/otel/bench_test.go`, `-test.benchtime
+1s`, medians with ranges in brackets: `EncodeBatch` over six runs,
+`PublishTap` without a block over six runs in separate processes,
+`tap-block` and `OfferFullQueue` over eight runs:
+
+```sh
+go test -c -o otel.test ./internal/otel/
+./otel.test -test.run '^$' -test.bench . -test.benchtime 1s
+```
+
+| benchmark | what it measures | result |
+|---|---|---|
+| `EncodeBatch` | build and encode one OTLP request of 512 HTTP fault spans (one applied rule and a parent each) on one goroutine | 1.78 ms per batch (1.68–2.06), about 287000 spans/s on one core, 162 MB/s of protobuf (564 bytes per span); 1.3 MB and 3073 allocs per batch |
+| `PublishTap/no-tap` | `Publish` of one such event, one goroutine, no tap | 496 ns (408–637), 64 B, 1 alloc |
+| `PublishTap/tap-no-block` | the exporter installed as the tap, no `otel` block | 535 ns (417–621), 64 B, 1 alloc |
+| `PublishTap/tap-block` | with a block and a worker posting to a discarding receiver | 1105 ns (904–1265), 1 alloc; the loop publishes faster than the worker encodes, so 84% of the spans were dropped (`queue_full`) and the figure is mostly the drop path |
+| `OfferFullQueue` | `Offer` into a full queue (64 spans, the smallest `max_queue_spans`) from 16 goroutines | 109 ns (90–125), 0 allocs |
+| `PublishWhileEncoding` | `Publish` from 16 goroutines while the worker sleeps 50 ms in every encode | see below |
+
+The two `PublishTap` rows without a block ran in separate processes,
+alternating, so that neither runs warm after the other. The exporter
+checks for a block before it takes its lock, so a bus with the exporter
+as its tap and no `otel` block pays one atomic load per event; the
+difference left between the two rows is within their ranges.
+
+`PublishWhileEncoding` checks that the worker holds no lock while it
+encodes: if it did, publishers would queue behind the 50 ms sleep of
+every batch. Publish latency, six rounds with each case in its own
+process:
+
+| case | ns/op | p50 | p99 | slowest publish |
+|---|---:|---:|---:|---:|
+| no tap | 661 (591–717) | 288 ns (285–309) | 42.0 µs (20.0–74.7) | 27 ms (22–50) |
+| tap, worker sleeping 50 ms per batch | 705 (672–754) | 340 ns (340–341) | 6.2 µs (2.2–20.5) | 38 ms (28–62) |
+
+With the worker asleep in encode, the 2048-span queue stays full, so
+99.3% of the offers took the full-queue drop path; the p50 difference,
+about 50 ns, is that path plus the call under the bus lock. Throughput
+and p99 do not get worse: the tap case's p99 was lower than the
+baseline's in every round. On this machine the tail of both cases is
+set by the scheduler, which preempts whichever goroutine holds the bus
+lock (16 publishers, 4 vCPUs, load 35): the slowest single publish took
+tens of milliseconds even without a tap, and p99 moves by a factor of
+ten between runs. A 10% comparison of the two p99 values, or a
+statement about the slowest publish, needs an idle machine.
+
+### Idle re-run
+
+The same binaries and commands, six interleaved rounds, on the same
+container with the 1-minute load average below 0.3 throughout. Absolute
+ns/op differ from the loaded session above (compare rows within one
+session only); medians with ranges in brackets:
+
+| benchmark | before: ns/op | now, off: ns/op | now, on: ns/op | allocs/op before / off / on |
+|---|---:|---:|---:|---:|
+| HTTP norule | 146843 (141686–153183) | 147715 (111067–162366) | 146960 (143061–158399) | 169 / 169 / 176 |
+| HTTP onerule | 147968 (144602–155659) | 143745 (137543–160023) | 148576 (142240–154930) | 181 / 181 / 192 |
+| gRPC norule | 307887 (292648–322726) | 307560 (299732–319599) | 340852 (331592–371028) | 274 / 274 / 283 |
+| gRPC onerule | 306696 (284412–323018) | 332615 (317460–356154) | 340652 (333086–357844) | 286 / 286 / 298–299 |
+
+With no block, allocations are identical to the tree before trace export
+and B/op moves by 20 bytes or less; the gRPC one-rule median is 8% higher
+than before, inside overlapping ranges, with the same allocations. With
+tracing on, HTTP shows no resolvable added time without rules and about
+5 µs with one; gRPC without rules adds about 33 µs, the one on/off pair
+whose ranges do not overlap. The discarding receiver and the export
+worker run in the benchmark's own process, so their work is included.
+
+`PublishWhileEncoding`, idle: no tap p50 309 ns (293–328), p99 236 µs
+(221–269); tap with the worker sleeping 50 ms per batch p50 343 ns
+(342–344), p99 83 µs (26–111), with 99.4% of the offers taking the
+full-queue drop path. The tap's p99 is again below the baseline's, so a
+worker asleep in encode does not hold publishers back. `EncodeBatch`,
+idle: 1.09 ms per 512-span batch, about 470000 spans/s on one core.
+
+### Summary
+
+With tracing on, snag adds 5 allocations to an HTTP request without
+rules (4 on the request path, 1 in the export worker) and about 2.7 KiB,
+almost all of it in the worker. The added time is a few microseconds
+and is not resolved more precisely on this machine. With no `otel`
+block, the proxy path allocates exactly as before.

@@ -159,6 +159,7 @@ func TestCookieCSRFSimpleRequests(t *testing.T) {
 		{http.MethodPost, "/v1/captures/api/disable", "text/plain", ``},
 		{http.MethodPost, "/v1/captures/api/clear", "text/plain", ``},
 		{http.MethodPost, "/v1/captures/api/clear", "application/x-www-form-urlencoded", `through=1`},
+		{http.MethodPost, "/v1/otel/test", "text/plain", ``},
 	} {
 		r := h.do(c.method, c.path, c.body, withCookie(cookie), withHeader("Content-Type", c.ct))
 		expect(t, r, http.StatusForbidden)

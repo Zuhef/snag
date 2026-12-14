@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -49,6 +50,11 @@ type reqState struct {
 	start  time.Time
 
 	rng *rand.Rand
+
+	// span is the request's span (zero without an otel block); spanIn is
+	// what the client's traceparent held.
+	span   otel.Decision
+	spanIn otel.Result
 
 	steps []*step
 	// Indexes into steps, in order, by where they act.
@@ -167,6 +173,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if tc != nil {
 		st.connID = tc.id
+	}
+	if ts := st.rs.Trace(); ts != nil {
+		// The client's header, before any rule edits it.
+		in, res := otel.ParseTraceparent(r.Header.Values("Traceparent"))
+		st.span, st.spanIn = otel.Start(ts, in, res), res
 	}
 	if lc := h.logConfig(); lc.CaptureBodies {
 		st.capture = lc.MaxBodyBytes
@@ -320,7 +331,9 @@ func (st *reqState) unforwarded() {
 	}
 }
 
-// rewrite is the ReverseProxy Rewrite hook.
+// rewrite is the ReverseProxy Rewrite hook. It adds no header of its own
+// except traceparent, which names snag's span while an otel block
+// propagates and panic mode is off.
 func (h *handler) rewrite(pr *httputil.ProxyRequest) {
 	out := pr.Out
 	out.URL.Scheme = h.scheme
@@ -347,6 +360,10 @@ func (h *handler) rewrite(pr *httputil.ProxyRequest) {
 	rs := h.ruleSet()
 	if st != nil {
 		rs = st.rs
+		// Before the rules' header edits, so a rule can drop or forge it.
+		if ts := rs.Trace(); ts != nil && ts.Propagate && !rs.Panic() {
+			st.span.Inject(out.Header, st.spanIn)
+		}
 		for _, s := range st.reqHeaderOps {
 			s.effective = true
 			if sh := s.act.SetHeaders; sh != nil {
@@ -613,14 +630,16 @@ func upstreamClass(err error) string {
 
 // emitError publishes an error event for the request.
 func (h *handler) emitError(st *reqState, detail string) {
-	h.env.Emit(events.Event{
+	ev := events.Event{
 		Kind:   events.KindError,
 		ConnID: st.connID,
 		ReqID:  st.reqID,
 		Method: st.method,
 		Path:   st.path,
 		Detail: events.TruncateDetail(detail),
-	})
+	}
+	st.span.SetIDs(&ev)
+	h.env.Emit(ev)
 }
 
 // emitTerminal publishes the request's single terminal event.
@@ -686,8 +705,11 @@ func (h *handler) emitTerminal(st *reqState) {
 		notes = append(notes, "upstream error")
 	}
 	if len(notes) > 0 {
+		// Detail is exported in spans (snag.detail): only fixed text,
+		// numbers and config names go into it.
 		ev.Detail = events.TruncateDetail(strings.Join(notes, "; "))
 	}
+	st.span.SetIDs(&ev)
 	if st.capture > 0 && st.before != nil && st.after != nil && bodyChanged(st) {
 		ev.Body = makeBodyDiff(st.before, st.after)
 	}

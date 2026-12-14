@@ -32,6 +32,7 @@ type upOptions struct {
 	noUI           bool
 	allowRemoteAPI bool
 	filesRoot      string
+	otel           otelFlags
 }
 
 // newUpCmd builds "snag up".
@@ -59,7 +60,14 @@ Mock responses read body_file paths from the files root: --files-root DIR,
 else the directory snag-files next to the -c file when it exists (none for
 stdin). The root must be a directory, not a symbolic link, not
 world-writable, not / and not the home directory or one containing it;
-otherwise snag up does not start.`,
+otherwise snag up does not start.
+
+--otel exports trace spans over OTLP/HTTP: --otel=URL sets the endpoint of
+the config's otel block (adding the block when there is none), --otel alone
+adds the block with its defaults or keeps the config's. Only loopback
+endpoints are allowed unless each destination is named with
+--allow-remote-otel=HOST[:PORT]. A forbidden address in --allow-remote-otel
+is a usage error; an endpoint the config refuses stops snag up.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger, err := g.logger(cmd.ErrOrStderr(), slog.LevelInfo)
@@ -76,6 +84,7 @@ otherwise snag up does not start.`,
 	f.BoolVar(&o.noUI, "no-ui", false, "do not serve the web dashboard")
 	f.BoolVar(&o.allowRemoteAPI, "allow-remote-api", false, "allow the control API on a non-loopback address (dangerous)")
 	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
+	o.otel.register(f)
 	return cmd
 }
 
@@ -107,6 +116,10 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	if listen == "" {
 		listen = rules.DefaultAPIListen
 	}
+	remote, err := o.otel.apply(cmd.Flags(), cfg, logger)
+	if err != nil {
+		return usageError(err)
+	}
 	token := strings.TrimSpace(os.Getenv(client.EnvToken))
 	root, _, err := safefile.ResolveRoot(o.filesRoot, o.config)
 	if err != nil {
@@ -125,6 +138,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		serveUI:     !o.noUI,
 		logger:      logger,
 		filesRoot:   root,
+		otelRemote:  remote,
 	})
 	if err != nil {
 		return err
@@ -149,6 +163,9 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		fmt.Fprintf(out, "Dashboard: %s/auth?t=%s\n", in.baseURL(), url.QueryEscape(in.srv.Token()))
 	}
 	printProxies(out, in)
+	if l := otelLine(in); l != "" {
+		fmt.Fprintln(out, l)
+	}
 	fmt.Fprintf(out, "Seed: %d\n", in.eng.Seed())
 
 	var sig os.Signal

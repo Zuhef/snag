@@ -86,3 +86,28 @@ func TestListenRefusesNonLoopbackBind(t *testing.T) {
 	}
 	pp.Abort()
 }
+
+// BoundAddrs lists a listener from its bind to its close, before Commit
+// too: a bound listener can already accept connections.
+func TestBoundAddrs(t *testing.T) {
+	e := newEnv(t, nil)
+	pp, err := e.m.Prepare(tcpSpec("p", "127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.BoundAddrs(); len(got) != 1 || got[0] != pp.Addr() {
+		t.Fatalf("prepared: %v, want [%s]", got, pp.Addr())
+	}
+	pp.Abort()
+	if got := e.m.BoundAddrs(); len(got) != 0 {
+		t.Fatalf("aborted: %v", got)
+	}
+	addr := e.start(tcpSpec("q", "127.0.0.1:1"))
+	if got := e.m.BoundAddrs(); len(got) != 1 || got[0] != addr {
+		t.Fatalf("committed: %v, want [%s]", got, addr)
+	}
+	e.m.Stop("q")
+	if got := e.m.BoundAddrs(); len(got) != 0 {
+		t.Fatalf("stopped: %v", got)
+	}
+}

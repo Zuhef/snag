@@ -1,6 +1,7 @@
 package events
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"sync"
@@ -90,12 +91,14 @@ type Options struct {
 // Filter selects events for a Subscription. Empty fields match anything.
 // Rule matches Event.Rule or the rule of any Event.Applied entry (only
 // the first MaxApplied entries are kept, see Publish). Scenario matches
-// Event.Scenario or the scenario of any kept Event.Applied entry.
+// Event.Scenario or the scenario of any kept Event.Applied entry. TraceID
+// matches Event.TraceID.
 type Filter struct {
 	Proxy    string `json:"proxy,omitempty"`
 	Rule     string `json:"rule,omitempty"`
 	Kind     string `json:"kind,omitempty"`
 	Scenario string `json:"scenario,omitempty"`
+	TraceID  string `json:"trace_id,omitempty"`
 }
 
 func (f Filter) match(e *Event) bool {
@@ -103,6 +106,9 @@ func (f Filter) match(e *Event) bool {
 		return false
 	}
 	if f.Kind != "" && f.Kind != e.Kind {
+		return false
+	}
+	if f.TraceID != "" && f.TraceID != e.TraceID {
 		return false
 	}
 	if f.Rule != "" && !hasRule(e, f.Rule) {
@@ -131,15 +137,25 @@ type Query struct {
 	// Limit is the maximum number of events returned. Zero or negative
 	// means DefaultRecentLimit; it is capped at the ring size.
 	Limit int
-	// Proxy, Rule, Kind and Scenario filter like Filter.
+	// Proxy, Rule, Kind, Scenario and TraceID filter like Filter.
 	Proxy    string
 	Rule     string
 	Kind     string
 	Scenario string
+	TraceID  string
 	// SinceSeq, when non-zero, restricts the result to events with
 	// Seq > SinceSeq.
 	SinceSeq uint64
 }
+
+// Tap receives every published event after capping and Seq/Time
+// assignment, with the Bus lock held. Offer must not block, must not call
+// back into the Bus, and must treat the event (including Applied and the
+// pointer fields) as read-only; the pointer is valid only during the call.
+type Tap interface{ Offer(e *Event) }
+
+// ErrTapInUse is SetTap's error when the bus already has another tap.
+var ErrTapInUse = errors.New("events: bus already has a tap")
 
 // Bus fans events out to a ring buffer, subscribers, statistics and an
 // optional JSONL file. Every method is safe for concurrent use and Publish
@@ -158,6 +174,7 @@ type Bus struct {
 	subs   map[*Subscription]struct{}
 	stats  *statsState
 	sink   *fileSink // nil when no file
+	tap    Tap
 
 	// created is when the bus was made; carried aggregates the statistics
 	// of every period before the last ResetStats, and resets counts the
@@ -220,10 +237,13 @@ func NewBus(opts Options) (*Bus, error) {
 // become 0, values above MaxDurMS, including +Inf, become MaxDurMS),
 // caps and cleans the RedisInfo strings the same way (MaxRedisKeyBytes,
 // MaxRedisFieldBytes) and clamps its Keys to [0, MaxRedisKeys], caps
-// and cleans the MySQLInfo strings to MaxFieldBytes, stores the event
-// in the ring, updates statistics, delivers it to every matching
-// subscriber whose buffer has room (others count a drop) and queues it
-// for the file sink. Proxy and Protocol are kept as given.
+// and cleans the MySQLInfo strings to MaxFieldBytes, clears the trace
+// IDs unless TraceID and SpanID are 32 and 16 lowercase hex digits, not
+// all zero (and ParentSpanID alone unless it is 16 such digits), stores
+// the event in the ring,
+// hands it to the tap (see SetTap), updates statistics, delivers it to
+// every matching subscriber whose buffer has room (others count a drop)
+// and queues it for the file sink. Proxy and Protocol are kept as given.
 // Captured bodies count against byte budgets (see MaxRingBodyBytes): a
 // holder over its budget gets a placeholder instead of an older body.
 // Applied is cut to its first MaxApplied entries and AppliedOmitted set to
@@ -277,6 +297,12 @@ func (b *Bus) Publish(e Event) {
 		mi.Skipped = truncateClean(mi.Skipped, MaxFieldBytes)
 		e.MySQL = &mi
 	}
+	// A span needs both IDs; a bad parent alone makes it a root.
+	if !isLowerHex(e.TraceID, 32) || !isLowerHex(e.SpanID, 16) {
+		e.TraceID, e.SpanID, e.ParentSpanID = "", "", ""
+	} else if !isLowerHex(e.ParentSpanID, 16) {
+		e.ParentSpanID = ""
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -294,6 +320,11 @@ func (b *Bus) Publish(e Event) {
 	b.ringBody -= bodySize(b.ring[b.head].Body)
 	b.ring[b.head] = e
 	b.ringBody += sz
+	if b.tap != nil {
+		// The ring slot, not &e: handing the local to an interface would
+		// move every published event to the heap.
+		b.tap.Offer(&b.ring[b.head])
+	}
 	b.head++
 	if b.head == b.ringCap {
 		b.head = 0
@@ -493,7 +524,7 @@ func (b *Bus) Recent(q Query) []Event {
 	if limit > b.ringCap {
 		limit = b.ringCap
 	}
-	f := Filter{Proxy: q.Proxy, Rule: q.Rule, Kind: q.Kind, Scenario: q.Scenario}
+	f := Filter{Proxy: q.Proxy, Rule: q.Rule, Kind: q.Kind, Scenario: q.Scenario, TraceID: q.TraceID}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -542,6 +573,29 @@ func (b *Bus) Recent(q Query) []Event {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out
+}
+
+// SetTap installs t, which then sees every published event (see Tap). It
+// fails with ErrTapInUse when a different tap is installed; setting the
+// installed tap again does nothing. t must be comparable (a pointer).
+func (b *Bus) SetTap(t Tap) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tap != nil && b.tap != t {
+		return ErrTapInUse
+	}
+	b.tap = t
+	return nil
+}
+
+// ClearTap removes t if it is the installed tap; otherwise it does
+// nothing.
+func (b *Bus) ClearTap(t Tap) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tap == t {
+		b.tap = nil
+	}
 }
 
 // Stats returns a point-in-time copy of the aggregated statistics.

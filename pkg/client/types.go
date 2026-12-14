@@ -234,7 +234,8 @@ type (
 	BodyDiff = events.BodyDiff
 	// Filter selects events of a Stream. Empty fields match anything;
 	// Rule matches Event.Rule or the rule of any Event.Applied entry (an
-	// event keeps at most events.MaxApplied entries).
+	// event keeps at most events.MaxApplied entries). TraceID, when set,
+	// must be 32 lowercase hex characters.
 	Filter = events.Filter
 	// Snapshot is a statistics snapshot (GET /v1/stats).
 	Snapshot = events.Snapshot
@@ -432,6 +433,8 @@ type LogQuery struct {
 
 	// Scenario filters like Filter.Scenario.
 	Scenario string
+	// TraceID filters like Filter.TraceID.
+	TraceID string
 }
 
 // versionView is the body of responses that report only a version.

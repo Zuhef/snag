@@ -204,7 +204,7 @@ its container this way: its client connects to the mapped port and sends
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule], files_root}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `files_root` is the directory `body_file` fixtures are read from (`""` when there is none, see [CONFIG.md](CONFIG.md#files-root)); `captures` is `[CaptureView]` in config order (see [Captures](#captures)); `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
+| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule], files_root}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `files_root` is the directory `body_file` fixtures are read from (`""` when there is none, see [CONFIG.md](CONFIG.md#files-root)); `captures` is `[CaptureView]` in config order (see [Captures](#captures)); `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios); `otel` is `{state}` of the trace exporter, present only with an `otel` block (see [Trace export](#otel)) |
 | GET | `/v1/proxies` | | `[ProxyView]` |
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
@@ -225,8 +225,10 @@ its container this way: its client connects to the mapped port and sends
 | POST | `/v1/validate` | config, rule, proxy, scenario, mock block, mock route or capture (JSON or YAML); query `kind`, `proxy` | 200: `{ok, kind, errors: [{field, error}]}`; 400 for an unknown `kind`, 404 for an unknown `proxy` |
 | GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...], mysql: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none); a MySQL preset is `{name, errno, sqlstate, phase, rollback, close, message, description}`, where `sqlstate` is absent on startup presets and `rollback` and `close` are absent when false |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
-| GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `scenario`, `since_seq` |
-| GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario` |
+| GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `scenario`, `trace_id`, `since_seq` |
+| GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario`, `trace_id` |
+| GET | `/v1/otel` | | `{config, status}`: the `otel` block (`null` without one) and the exporter's status (see [Trace export](#otel)) |
+| POST | `/v1/otel/test` | | `{ok, status_code, error, trace_id, duration_ms, rejected}`: one test span sent; 409 without an `otel` block, 429 while another test runs |
 | | `/v1/proxies/{name}/mock`... | | see [Mock routes](#mock-routes) |
 | | `/v1/captures`... | | see [Captures](#captures) |
 | | `/v1/scenarios`... | | see [Scenarios](#scenarios) |
@@ -339,7 +341,9 @@ messages; a last entry with an empty `field` counts the rest
 **GET /v1/log** returns events from the 10,000-entry ring buffer, oldest
 first. `limit` defaults to 200 (at most 10,000). `since_seq=N` returns only
 events with `seq > N`. `proxy`, `rule` and `kind` filter (each at most 128
-bytes). Without `since_seq` the newest `limit` matching events are
+bytes). `trace_id` keeps the events of one trace: exactly 32 lowercase hex
+characters, not all zero, else 400 with field `trace_id` (`must be 32
+lowercase hex characters`); an empty value matches every event. Without `since_seq` the newest `limit` matching events are
 returned, with it the oldest `limit` after `N`.
 
 The encoded answer is at most 32 MiB. JSON escaping makes some captured
@@ -552,6 +556,89 @@ support decodes that config strictly and fails with
 `unknown field "captures"` once the config has a capture; its `State` and
 `Stats` keep working, because they ignore members they do not know.
 
+<a id="otel"></a>
+## Trace export
+
+With an [`otel`](CONFIG.md#otel) block, snag exports a span per sampled
+HTTP request, gRPC call, Postgres statement and MySQL statement over
+OTLP/HTTP. The block is part of the config: `GET /v1/config` shows it
+(every field, defaults filled in), and `PUT /v1/config` with or without it
+turns export on or off. `POST /v1/validate` also applies the checks that
+need the running process: a non-loopback endpoint not allowed by
+`--allow-remote-otel`, as `PUT /v1/config` would refuse it (422,
+`otel.endpoint`). Changing the block records the change's one `config`
+event, as any config change does.
+
+A Go client built before trace export support decodes `GET /v1/config`
+strictly and fails with `unknown field "otel"` once the config has an
+`otel` block; its `State` and `Stats` keep working, because they ignore
+members they do not know.
+
+**Exporter health is reported in stats, metrics and logs, never as
+events.** A failing or refused export publishes no `error` or `config`
+event, so `snag log`, `expect` checks and the `snag run` report never see
+it. It shows in `GET /v1/otel`, `stats.otel` (`GET /v1/stats` and
+WebSocket `stats` frames), `state.otel`, the `snag_otel_*` metrics and
+snag's own log on stderr: one warning when export starts failing or is
+refused, at most one a minute while it lasts, and one line when it
+recovers.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/otel` | | `{config, status}` |
+| POST | `/v1/otel/test` | | `{ok, status_code, error, trace_id, duration_ms, rejected}`; 409 (field `otel`) without a block, 429 while another test runs |
+
+**GET /v1/otel** answers the block (`null` without one) and the
+exporter's status:
+
+```json
+{"config":{"endpoint":"http://127.0.0.1:4318","sampler":"parent_based","propagate":true,
+           "sql_commenter":true,"service_name":"snag","batch_timeout":"1s","max_queue_spans":2048},
+ "status":{"state":"ok","endpoint":"http://127.0.0.1:4318/v1/traces","queue_spans":0,
+           "queue_capacity":2048,"queued":120,"exported":120,"rejected":0,
+           "dropped":{"export_failed":0,"queue_full":0,"refused":0,"shutdown":0,"too_large":0},
+           "exports":4,"export_errors":0,"retries":0,
+           "last_export":"2026-12-14T10:42:07.311Z"}}
+```
+
+| Status field | Meaning |
+|---|---|
+| `state` | `off` (no block), `idle` (nothing sent since the block or its endpoint was set), `ok` (the last batch was accepted), `failing` (it failed), `refused` (the destination checks stopped it). |
+| `endpoint` | The URL batches are posted to (`/v1/traces` added to an empty path). |
+| `queue_spans`, `queue_capacity` | Spans waiting, the batch being sent included, and `max_queue_spans`. |
+| `queued`, `exported`, `rejected` | Spans accepted into the queue, spans the collector took, and spans it rejected in a partial success. |
+| `dropped` | Spans lost, by reason, every key always present: `queue_full`, `export_failed` (the batch failed), `too_large` (a batch over 4 MiB encoded), `refused` (the destination checks stopped the batch), `shutdown` (still queued when the final flush ran out of time). |
+| `exports`, `export_errors`, `retries` | Batches accepted, batches that failed, and repeated attempts within a batch's 10 s budget. |
+| `last_export` | When a batch was last accepted (absent before the first). |
+| `last_error` | The class of the last failure, never the collector's text: `connection refused`, `connection failed`, `http <code>`, `timeout`, `redirect`, `peer refused`, `own listener`, `address class`. |
+
+The counters describe the exporter, not traffic: `POST /v1/reset` leaves
+them alone, and they keep counting across changes of the block. They are
+zero until a block has been set; after the block is removed, `GET
+/v1/otel` shows state `off` with the counters, `last_export` and
+`last_error` as they were.
+
+**POST /v1/otel/test** sends one synthetic span (a new trace named
+`snag.test` with the attribute `snag.test=true`) to the committed
+endpoint, once and synchronously, through the same destination checks
+and transport as export, bypassing the queue. The request carries no
+destination: a body is read and ignored. It is a mutation for the
+[authentication](#authentication) rules (token, CSRF, `Origin` and
+`Host` checks as for any POST), records no event and changes no counter.
+One test runs at a time (429 for the others), and it takes at most the
+10 s export budget.
+
+```json
+{"ok":true,"status_code":200,"trace_id":"1f0e6a8c62d4f0b9a3c5e7d9b1a2c3d4","duration_ms":1.3}
+{"ok":false,"error":"connection refused","trace_id":"0c0f1e78f7ccf1f57b0bd2afd2fb29a1","duration_ms":0.4}
+```
+
+`ok` is true when the collector answered 2xx and did not reject the span.
+`status_code` is the collector's HTTP status (absent without an answer),
+`error` the failure class as in `last_error` (absent when the answer was
+2xx), and `rejected` is 1 when the collector accepted the request but
+rejected the span in a partial success.
+
 ## Examples
 
 All examples assume `TOKEN` and `API` as set above and a proxy named `web`.
@@ -720,6 +807,7 @@ same event object:
 | `redis` | On the terminal event of every Redis command (`{}` when nothing is set) and on a Redis startup fault: `keys` (number of keys examined, at most 64), `key` (the first examined key, only with [`log.redis_keys`](CONFIG.md#log); bytes outside printable ASCII and the backslash written as `\xNN`, at most 200 bytes), `error` (code of the injected error, such as `READONLY`), `reply` (what became of the server's reply when the client did not get it as sent: `miss`, `watch_abort`, `dropped`, or `lost` when the connection ended first) and `passthrough` (why the connection is relayed uninspected from this command on: `subscribe`, `monitor`, `client_reply`, `replication`, `inline`, or `framing` and `unsolicited` when the server's reply could not be matched to a command). No other argument and no reply content is ever recorded. A `redis_terminate` event has no `reply`. A `redis_watch_abort` on an EXEC without MULTI is not carried out: the event is a `pass`. |
 | `mysql` | On the terminal event of every inspected MySQL statement and on a MySQL startup fault: `command` (`query` for a COM_QUERY, `execute` for an execute of a prepared statement, `startup`), `errno` (the error number the client got in place of a faulted statement: the injected one, or the server's own when the server answered snag's substitute with an error; absent when snag did not replace the statement, so a server error on an untouched statement leaves it out), `rollback` (`true` when snag decided to roll the transaction back before the error: `rollback: true`, a rollback preset, or a faulted COMMIT) and `skipped` (why a `mysql_error` was not applied: `long_data`, `bind_budget` or `unclassified`). The statement text is in `detail`, normalized, only with [`log.mysql_statements`](CONFIG.md#log); `detail` is `startup` on a startup fault. Nothing from the login and no parameter value is ever recorded. A startup that passes produces no event. |
 | `mock`, `mock_miss` | On the terminal event of an HTTP request a [mock](CONFIG.md#mock) answered: `mock` names the route (the detail notes `mock <route> #<k>`, k the 1-based response), or `mock_miss` is `true` when no route matched and the block's `unmatched` response answered (detail `mock: no route matched`). Neither makes the event a `fault` or sets `upstream_error`, and a miss produces no `error` event. Absent otherwise. |
+| `trace_id`, `span_id`, `parent_span_id` | With an [`otel`](CONFIG.md#otel) block, on the terminal event of a sampled HTTP request, gRPC call, Postgres or MySQL statement: the trace, snag's span and, when the request named a valid parent, the caller's span (32, 16 and 16 lowercase hex characters). The `error` event of the same request (upstream failure, 421) carries the same IDs. Absent otherwise: on unsampled requests, connection-level faults, startup faults, `conn_open`, `conn_close` and `config` events. `span_id`, and the `trace_id` of a trace snag starts, are random, so they differ between runs with the same seed; a continued trace keeps the caller's `trace_id` and `parent_span_id`. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 
 A `config` event records every change of the configuration or panic mode.
@@ -746,10 +834,11 @@ over the mutation cap, protocol violations) produce `error` events.
 
 ## WebSocket stream
 
-`GET /v1/events?proxy=&rule=&kind=&scenario=` upgrades to a WebSocket. It needs the
+`GET /v1/events?proxy=&rule=&kind=&scenario=&trace_id=` upgrades to a WebSocket. It needs the
 same authentication as the rest of the API and a matching `Origin` if one
 is sent. The query parameters set the initial filter: each is optional,
-appears at most once and is at most 128 bytes (`scenario` 64), and an empty value matches
+appears at most once and is at most 128 bytes (`scenario` 64; `trace_id`
+exactly 32 lowercase hex characters, not all zero), and an empty value matches
 anything. Any other parameter, or an invalid value, is answered 400 before
 the upgrade. Without an upgrade the answer is 426. The server subscribes
 before completing the upgrade, so no matching event published after the
@@ -760,13 +849,15 @@ Server-to-client text frames:
 | Frame | When |
 |---|---|
 | `{"type":"event","event":{...}}` | Each event matching the filter. |
-| `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot, `captures` included). |
+| `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot, `captures` and `otel` included). |
 | `{"type":"state","version":N,"panic":B,"panic_expires_at":T}` | At connect, and when the rule-set version, panic mode or the end of timed panic mode changes. `panic_expires_at` only while timed panic mode is on. |
 | `{"type":"dropped","n":N}` | The client was too slow and N events were lost. |
 | `{"type":"scenarios","scenarios":[...]}` | See [Scenarios](#scenarios). |
 
-The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"...","scenario":"..."}`
-at any time to replace the filter. The server subscribes with the new
+The client may send `{"type":"filter","proxy":"...","rule":"...","kind":"...","scenario":"...","trace_id":"..."}`
+at any time to replace the filter. A message that is not a valid filter
+(an unknown field, a value too long, a `trace_id` that is not 32
+lowercase hex characters or is all zero) closes the stream with status 1008. The server subscribes with the new
 filter before it drops the old one, so around the switch events matching
 either filter can arrive, each exactly once and in `seq` order. Clients
 must still filter locally. Client messages are limited to 4 KiB. The
@@ -792,7 +883,7 @@ github.com/zuhef/snag/pkg/client Client.Events`).
 ## Statistics and metrics
 
 `GET /v1/stats` returns `{time, since, seq, resets, sink_dropped,
-sink_errors, proxies, rules, captures}`. `since` is the start or the last reset;
+sink_errors, proxies, rules, captures, otel}`. `since` is the start or the last reset;
 `resets` counts the resets since the start. `snag run` keeps whole-run
 totals across resets for its report and its expectations. Per proxy: `requests`,
 `passes`, `faults`, `conn_faults` (connection-level faults), `errors`,
@@ -812,7 +903,9 @@ are counted under `_other`. `captures` holds the counters of the config's
 captures by name, `{entries, bytes, evicted, dropped: {too_large,
 budget_bodies, policy_changed}}` as in a [CaptureView](#captures)'s status
 (absent when there are none; never the recorder of `snag run --har`);
-`POST /v1/reset` does not reset them.
+`POST /v1/reset` does not reset them. `otel` is the trace exporter's
+status, as in [`GET /v1/otel`](#otel), present only with an `otel` block;
+`POST /v1/reset` does not reset it either.
 
 `GET /metrics` serves the same data (without `resets` and
 `requests_with_errors`) in Prometheus text format 0.0.4, with
@@ -834,6 +927,14 @@ Per capture, labeled `capture` (the recorder of `snag run --har` as
 `snag_capture_bodies_omitted_total` (entries kept without bodies,
 `dropped.budget_bodies` in the status); a removed capture's series are
 gone at the next scrape.
+The trace exporter's series follow, always present (zero until a block
+has been set; removing the block or `POST /v1/reset` does not reset
+them): `snag_otel_spans_queued_total`,
+`snag_otel_spans_exported_total`, `snag_otel_spans_rejected_total`,
+`snag_otel_spans_dropped_total` with `reason` `queue_full`,
+`export_failed`, `too_large`, `refused` or `shutdown`,
+`snag_otel_exports_total` with `result` `ok` or `error`, and the gauge
+`snag_otel_queue_spans` (the batch being sent included).
 After them come the standard process gauges: `go_goroutines`,
 `go_memstats_heap_inuse_bytes`, `process_start_time_seconds` and, on Linux
 only, `process_open_fds` and `process_resident_memory_bytes`. They are

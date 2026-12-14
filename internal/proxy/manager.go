@@ -88,6 +88,12 @@ type Manager struct {
 	mu      sync.Mutex
 	proxies map[string]*proxy
 	closed  bool
+
+	// bmu guards bound: the address of every open listener, committed or
+	// not. Listen holds it across the bind, so BoundAddrs never misses a
+	// listener that can already accept a connection.
+	bmu   sync.Mutex
+	bound map[*proxy]string
 }
 
 // NewManager returns a Manager with no proxies.
@@ -271,6 +277,8 @@ func (pp *Prepared) Listen() error {
 	if p.ln != nil {
 		return fmt.Errorf("proxy %s: already listening", p.spec.Name)
 	}
+	p.m.bmu.Lock()
+	defer p.m.bmu.Unlock()
 	ln, err := listenTCP(context.Background(), bindAddr(p.spec.Listen))
 	if err != nil {
 		return fmt.Errorf("proxy %s: listen %s: %w", p.spec.Name, p.spec.Listen, err)
@@ -282,7 +290,31 @@ func (pp *Prepared) Listen() error {
 	}
 	p.ln = ln
 	p.addr = ln.Addr().String()
+	if p.m.bound == nil {
+		p.m.bound = map[*proxy]string{}
+	}
+	p.m.bound[p] = p.addr
 	return nil
+}
+
+// BoundAddrs returns the address of every open listener, including those
+// of prepared proxies not committed yet.
+func (m *Manager) BoundAddrs() []string {
+	m.bmu.Lock()
+	defer m.bmu.Unlock()
+	out := make([]string, 0, len(m.bound))
+	for _, a := range m.bound {
+		out = append(out, a)
+	}
+	return out
+}
+
+// closeListener closes the listener and drops it from BoundAddrs.
+func (p *proxy) closeListener() {
+	p.ln.Close()
+	p.m.bmu.Lock()
+	delete(p.m.bound, p)
+	p.m.bmu.Unlock()
 }
 
 // Abort releases a prepared proxy that was not committed: it closes the
@@ -297,7 +329,7 @@ func (pp *Prepared) Abort() {
 // release frees a proxy that never served.
 func (p *proxy) release() {
 	if p.ln != nil {
-		p.ln.Close()
+		p.closeListener()
 	}
 	close(p.stopCh)
 	close(p.acceptDone)
@@ -522,7 +554,7 @@ func (p *proxy) serve() {
 			}
 			p.setErr(err)
 			p.listening.Store(false)
-			p.ln.Close()
+			p.closeListener()
 			p.logger.Error("listener failed", "err", err)
 			p.emit(events.Event{Kind: events.KindError, Detail: "listener failed: " + err.Error()})
 			return
@@ -557,7 +589,7 @@ func temporaryAccept(err error) bool {
 func (p *proxy) stop(grace time.Duration) {
 	p.stopOnce.Do(func() {
 		close(p.stopCh)
-		p.ln.Close()
+		p.closeListener()
 		<-p.acceptDone
 		p.listening.Store(false)
 

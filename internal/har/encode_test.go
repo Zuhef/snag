@@ -126,6 +126,18 @@ func TestEncodePolicyChanged(t *testing.T) {
 	if bytes.HasSuffix(b.Bytes(), []byte("]}}\n")) {
 		t.Errorf("a cut document ends like a whole one: %s", b.Bytes())
 	}
+
+	// With every optional _snag field set, seq is still the entry's last
+	// field: the entry ends in a digit and "}}\n".
+	meta.TraceID, meta.SpanID = "0af7651916cd43dd8448eb211c80319c", "b7ad6b7169203331"
+	meta.BodyOmitted, meta.Upgraded = "budget", true
+	traced := Build(NewPolicy(false, 0, nil, nil), plainReq(), plainResp(), meta)
+	b.Reset()
+	calls = 0
+	_ = Encode(&b, "v", Snapshot{Slots: []Slot{{7, traced}, {8, traced}}}, func() bool { calls++; return calls < 2 })
+	if !bytes.HasSuffix(b.Bytes(), []byte(`"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"b7ad6b7169203331","seq":7}}`+"\n")) {
+		t.Errorf("entry end: %s", b.Bytes()[max(0, b.Len()-120):])
+	}
 }
 
 // failWriter fails only its write number fail (from 0).

@@ -233,6 +233,9 @@ type Config struct {
 
 	// Captures record the exchanges of http proxies as redacted HAR.
 	Captures []CaptureSpec `yaml:"captures,omitempty" json:"captures,omitempty"`
+
+	// OTel turns OpenTelemetry trace export on when present (nil: off).
+	OTel *OTelConfig `yaml:"otel,omitempty" json:"otel,omitempty"`
 }
 
 // APIConfig configures the control API.

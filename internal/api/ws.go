@@ -68,7 +68,7 @@ type (
 )
 
 // FilterMessage is the only client-to-server message of /v1/events:
-// {"type":"filter","proxy":"","rule":"","kind":"","scenario":""}. Empty
+// {"type":"filter","proxy":"","rule":"","kind":"","scenario":"","trace_id":""}. Empty
 // fields match anything; the new filter replaces the previous one. The
 // initial filter is better given as query parameters of the upgrade
 // request (see ParseFilterQuery), so that it is in effect from the first
@@ -79,6 +79,7 @@ type FilterMessage struct {
 	Rule     string `json:"rule,omitempty"`
 	Kind     string `json:"kind,omitempty"`
 	Scenario string `json:"scenario,omitempty"`
+	TraceID  string `json:"trace_id,omitempty"`
 }
 
 // Query parameters of GET /v1/events that set the initial filter.
@@ -87,12 +88,17 @@ const (
 	FilterParamRule     = "rule"
 	FilterParamKind     = "kind"
 	FilterParamScenario = "scenario"
+	FilterParamTraceID  = "trace_id"
 )
 
+// errTraceID is the error of a trace_id filter that is not a trace ID.
+var errTraceID = errors.New("must be 32 lowercase hex characters")
+
 // ParseFilterQuery parses the initial event filter from the raw query
-// string of a /v1/events upgrade request: proxy, rule, kind and scenario,
-// each at most once and at most 128 bytes (scenario at most
-// events.MaxScenarioBytes); empty or absent values match anything. Any
+// string of a /v1/events upgrade request: proxy, rule, kind, scenario and
+// trace_id, each at most once and at most 128 bytes (scenario at most
+// events.MaxScenarioBytes, trace_id exactly 32 lowercase hex characters);
+// empty or absent values match anything. Any
 // other parameter, a repeated one or a malformed query is an error. field
 // names the offending parameter when there is one.
 func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error) {
@@ -111,8 +117,10 @@ func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error
 			dst = &f.Kind
 		case FilterParamScenario:
 			dst = &f.Scenario
+		case FilterParamTraceID:
+			dst = &f.TraceID
 		default:
-			return events.Filter{}, "", errors.New("unknown query parameter (known: proxy, rule, kind, scenario)")
+			return events.Filter{}, "", errors.New("unknown query parameter (known: proxy, rule, kind, scenario, trace_id)")
 		}
 		if len(vs) != 1 {
 			return events.Filter{}, k, errors.New("must be given at most once")
@@ -125,8 +133,12 @@ func ParseFilterQuery(rawQuery string) (f events.Filter, field string, err error
 	return f, "", nil
 }
 
-// checkFilter enforces the length limits on filter values.
+// checkFilter enforces the length limits on filter values and the form
+// of a trace ID.
 func checkFilter(f events.Filter) (field string, err error) {
+	if f.TraceID != "" && !events.ValidTraceID(f.TraceID) {
+		return FilterParamTraceID, errTraceID
+	}
 	for _, v := range []struct {
 		name, val string
 		max       int
@@ -403,7 +415,7 @@ func parseFilterMessage(typ websocket.MessageType, data []byte) (events.Filter, 
 	if m.Type != "filter" {
 		return events.Filter{}, errors.New("unknown message type")
 	}
-	f := events.Filter{Proxy: m.Proxy, Rule: m.Rule, Kind: m.Kind, Scenario: m.Scenario}
+	f := events.Filter{Proxy: m.Proxy, Rule: m.Rule, Kind: m.Kind, Scenario: m.Scenario, TraceID: m.TraceID}
 	if _, err := checkFilter(f); err != nil {
 		return events.Filter{}, err
 	}

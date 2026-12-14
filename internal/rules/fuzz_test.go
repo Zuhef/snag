@@ -76,6 +76,10 @@ func FuzzLoad(f *testing.F) {
 		`{"captures": [{"name": "a", "proxy": "*", "enabled": true, "max_bytes": 1048576, "redact": {"headers": [], "params": ["\u0130", "\u00c9t\u00e9"]}}]}`,
 		evalProxies + "captures: [{name: a, proxy: web, redact: {headers: [\u212a-auth, X-A, x-a, 'bad name'], params: [" + strings.Repeat("\u023a", 64) + ", p, P, '']}}]\n",
 		evalProxies + "captures: [{name: a, proxy: web, redact: {headers: [\u212a, X], params: [\u212a, K, " + strings.Repeat("\u023a", 42) + "]}}]\n",
+		"otel: {}",
+		evalProxies + "otel: {endpoint: 'http://[::1]:4318/x', sampler: always_on, propagate: false, sql_commenter: false, service_name: s, batch_timeout: 100ms, max_queue_spans: 64}\n",
+		evalProxies + "  - {name: a, proxy: web, trigger: {header: Traceparent}, actions: [drop]}\notel: {endpoint: 'http://127.0.0.1:1'}\n",
+		`{"otel": {"endpoint": "https://[fe80::1%25x]:0/?#", "sampler": "", "max_queue_spans": 1e9, "pg_sqlcommenter": true}}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

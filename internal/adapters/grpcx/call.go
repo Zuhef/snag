@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -53,7 +54,8 @@ type call struct {
 	status    int
 	bytes     int64
 	rng       *rand.Rand
-	upstreamE string // error detail already emitted
+	span      otel.Decision // zero without an otel block
+	upstreamE string        // error detail already emitted
 	// upstreamErr: the exchange with the upstream failed (dial, TLS, or
 	// the stream broke); see upstreamFailed.
 	upstreamErr bool
@@ -141,6 +143,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeader(out, r.Header)
 	if teTrailers(r.Header) {
 		out.Set("Te", "trailers")
+	}
+	if ts := rs.Trace(); ts != nil {
+		in, res := otel.ParseTraceparent(r.Header.Values("Traceparent"))
+		c.span = otel.Start(ts, in, res)
+		// Before the rules' header edits, so a rule can drop or forge it.
+		if ts.Propagate && !rs.Panic() {
+			c.span.Inject(out, res)
+		}
 	}
 	host := h.host
 	var respEdits []headerEdit
@@ -477,14 +487,16 @@ func (h *handler) upstreamFailed(c *call, class string) {
 // emitError publishes an error event for the call.
 func (h *handler) emitError(c *call, detail string) {
 	c.upstreamE = detail
-	h.env.Emit(events.Event{
+	ev := events.Event{
 		Kind:   events.KindError,
 		ConnID: c.connID,
 		ReqID:  c.reqID,
 		Method: eventMethod,
 		Path:   events.StripQuery(c.path),
 		Detail: events.TruncateDetail(detail),
-	})
+	}
+	c.span.SetIDs(&ev)
+	h.env.Emit(ev)
 }
 
 // emitTerminal publishes the call's single terminal event.
@@ -523,7 +535,10 @@ func (h *handler) emitTerminal(c *call) {
 		ev.Action = ev.Applied[0].Action
 		ev.Scenario, ev.ScenarioPhase = ev.Applied[0].Scenario, ev.Applied[0].ScenarioPhase
 	}
+	// Detail is exported in spans (snag.detail): only fixed text,
+	// numbers, rule names and upstream failure classes go into it.
 	ev.Detail = events.TruncateDetail(strings.Join(notes, "; "))
+	c.span.SetIDs(&ev)
 	h.env.Emit(ev)
 }
 

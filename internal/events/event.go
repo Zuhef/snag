@@ -15,6 +15,7 @@ package events
 import (
 	"math"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -35,7 +36,8 @@ const MaxDetailBytes = 512
 // (strictly increasing) and assigns Time when it is zero. It bounds and
 // cleans Detail (MaxDetailBytes), Path (MaxPathBytes), Method, SQLState and
 // the MySQL strings (MaxFieldBytes) and the Redis fields (MaxRedisKeyBytes,
-// MaxRedisFieldBytes, MaxRedisKeys), and clamps DurMS to [0, MaxDurMS].
+// MaxRedisFieldBytes, MaxRedisKeys), clamps DurMS to [0, MaxDurMS] and
+// clears trace IDs that are not lowercase hex of the right length.
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	Time     time.Time `json:"time"`
@@ -99,6 +101,30 @@ type Event struct {
 	// MySQL startup fault. Publish copies it and caps its strings (see
 	// MaxFieldBytes).
 	MySQL *MySQLInfo `json:"mysql,omitempty"`
+	// TraceID, SpanID and ParentSpanID identify the span snag recorded for
+	// a sampled request: 32, 16 and 16 lowercase hex digits, never all
+	// zero. ParentSpanID is set when the request carried a valid parent.
+	TraceID      string `json:"trace_id,omitempty"`
+	SpanID       string `json:"span_id,omitempty"`
+	ParentSpanID string `json:"parent_span_id,omitempty"`
+}
+
+// ValidTraceID reports whether s is a trace ID as Event.TraceID holds it:
+// exactly 32 lowercase hex digits, not all zero.
+func ValidTraceID(s string) bool { return isLowerHex(s, 32) }
+
+// isLowerHex reports whether s is n lowercase hex digits, not all zero:
+// W3C and OTLP treat an all-zero ID as invalid.
+func isLowerHex(s string, n int) bool {
+	if len(s) != n || strings.Count(s, "0") == n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // SSEInfo is what the event-stream stage did to a response. Counts are of

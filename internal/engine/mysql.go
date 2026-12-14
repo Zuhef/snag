@@ -12,6 +12,7 @@ import (
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/adapters/mysql"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 	mysqllex "github.com/zuhef/snag/internal/sqllex/mysql"
 )
@@ -280,6 +281,10 @@ func (h *mysqlHandler) Statement(connID uint64, st mysql.StatementInfo) (*mysql.
 		tok.ev.Detail = events.NormalizeMySQL(st.SQL, mysqlStatementDetailLen)
 	}
 	rs := h.env.RuleSet()
+	if ts := rs.Trace(); ts != nil {
+		span := otel.StartSQL(ts, st.SQL)
+		span.SetIDs(&tok.ev)
+	}
 	if !rs.Wants(spec.Name, rules.ProtocolMySQL, rules.PhaseStatement) {
 		return nil, tok
 	}

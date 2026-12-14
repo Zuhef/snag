@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 const unitToken = "unit-token-0123456789abcdef"
@@ -87,13 +90,83 @@ func TestCheckToken(t *testing.T) {
 	}
 }
 
+// A trace ID filter is sent: in the upgrade query of Events, in the
+// filter message of SetFilter, and as trace_id of Log. A malformed one is
+// refused before anything is sent.
+func TestCheckFilterTraceID(t *testing.T) {
+	const tid = "0af7651916cd43dd8448eb211c80319c"
+	for _, bad := range []string{"0AF7651916CD43DD8448EB211C80319C", tid[:31], strings.Repeat("0", 32), tid + "0"} {
+		if err := checkFilter(Filter{TraceID: bad}); err == nil {
+			t.Errorf("trace ID %q accepted", bad)
+		}
+	}
+	if err := checkFilter(Filter{TraceID: tid}); err != nil {
+		t.Fatal(err)
+	}
+	queries, msgs := make(chan string, 4), make(chan string, 4)
+	srv := stubServer(t, func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.RawQuery
+		if r.URL.Path == "/v1/log" {
+			w.Write([]byte(`{"events":[{"seq":1,"trace_id":"` + tid + `"},{"seq":2}]}`))
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		data, _ := json.Marshal(map[string]any{"type": "state", "version": 1})
+		if c.Write(r.Context(), websocket.MessageText, data) != nil {
+			return
+		}
+		_, data, err = c.Read(r.Context())
+		if err == nil {
+			msgs <- string(data)
+		}
+		c.Read(r.Context())
+	})
+	c, err := New(srv.URL, unitToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := c.Events(ctx, Filter{TraceID: tid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if q := <-queries; q != "trace_id="+tid {
+		t.Fatalf("upgrade query %q", q)
+	}
+	if err := s.SetFilter(ctx, Filter{TraceID: "nope"}); err == nil {
+		t.Fatal("bad trace ID sent")
+	}
+	if err := s.SetFilter(ctx, Filter{Kind: KindPass, TraceID: tid}); err != nil {
+		t.Fatal(err)
+	}
+	if m := <-msgs; m != `{"type":"filter","kind":"pass","trace_id":"`+tid+`"}` {
+		t.Fatalf("filter message %s", m)
+	}
+	evs, err := c.Log(ctx, LogQuery{TraceID: tid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := <-queries; q != "trace_id="+tid || len(evs) != 1 || evs[0].Seq != 1 {
+		t.Fatalf("log query %q, events %+v", q, evs)
+	}
+}
+
 func TestMatchFilter(t *testing.T) {
-	e := &Event{Kind: KindFault, Proxy: "db", Rule: "a", Applied: []Applied{{Rule: "a"}, {Rule: "b"}}}
+	e := &Event{Kind: KindFault, Proxy: "db", Rule: "a", Applied: []Applied{{Rule: "a"}, {Rule: "b"}}, TraceID: "0af7651916cd43dd8448eb211c80319c"}
 	cases := []struct {
 		f    Filter
 		want bool
 	}{
 		{Filter{}, true},
+		{Filter{TraceID: "0af7651916cd43dd8448eb211c80319c"}, true},
+		{Filter{TraceID: "1af7651916cd43dd8448eb211c80319c"}, false},
 		{Filter{Proxy: "db"}, true},
 		{Filter{Proxy: "x"}, false},
 		{Filter{Kind: KindFault}, true},

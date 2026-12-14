@@ -2,9 +2,11 @@ package engine
 
 import (
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/scenario"
 )
@@ -143,11 +145,13 @@ func untilDue(r rules.Rule, now time.Time, mono map[string]monoDeadline) (d time
 	return d, true
 }
 
-// afterCommitLocked runs after every commit: it re-arms the expiry timer
-// and calls OnCommit with a copy of the committed config and OnEffective.
+// afterCommitLocked runs after every commit: it re-arms the expiry timer,
+// hands the otel settings to the exporter and calls OnCommit with a copy
+// of the committed config and OnEffective.
 // The caller holds e.mu.
 func (e *Engine) afterCommitLocked(now time.Time) {
 	e.rearmLocked(now, 0)
+	e.exp.Reconfigure(otel.SettingsFrom(e.cfg.Load()))
 	if e.onCommit != nil {
 		e.onCommit(e.cfg.Load().DeepCopy())
 	}
@@ -325,17 +329,24 @@ func (e *Engine) SetPanicTTL(ttl time.Duration) {
 
 // CheckCommit reports what Apply would refuse in a validated cfg beyond
 // Validate if cfg replaced the running config now: first captures that
-// leave no room for the run recorder's max_bytes, then deadlines written by
-// that change (a ttl, or an expires_at that is new or differs from the
-// running rule's) more than rules.MaxRuleTTL ahead. A deadline the running
-// rule already has is carried over and not checked. Past deadlines are not
-// errors (Apply deletes those rules). cfg must have defaults applied and
-// is not modified.
+// leave no room for the run recorder's max_bytes, then an otel block that
+// differs from the running one and CheckOTel refuses, then deadlines
+// written by that change (a ttl, or an expires_at that is new or differs
+// from the running rule's) more than rules.MaxRuleTTL ahead. A deadline
+// the running rule already has is carried over and not checked. Past
+// deadlines are not errors (Apply deletes those rules). cfg must have
+// defaults applied and is not modified.
 func (e *Engine) CheckCommit(cfg *rules.Config) error {
 	if err := e.checkRunReserve(cfg); err != nil {
 		return err
 	}
-	_, _, err := normalizeTTL(cfg.DeepCopy(), e.cfg.Load(), e.clock.Now(), nil)
+	cur := e.cfg.Load()
+	if !reflect.DeepEqual(cfg.OTel, cur.OTel) {
+		if err := e.CheckOTel(cfg.OTel); err != nil {
+			return err
+		}
+	}
+	_, _, err := normalizeTTL(cfg.DeepCopy(), cur, e.clock.Now(), nil)
 	return err
 }
 

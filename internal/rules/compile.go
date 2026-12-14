@@ -53,6 +53,7 @@ type RuleSet struct {
 	retry        *RetryTracker
 	retryProxies map[string]bool
 	mocks        *MockTables // attached by WithMocks; Compile leaves it nil
+	trace        *TraceSettings
 }
 
 type headerGlob struct {
@@ -213,6 +214,7 @@ func compileValidated(c *Config, ov Overlay, version uint64, p *RuleSet) *RuleSe
 	sort.Strings(rs.wildHdrs)
 	rs.nGlob, rs.nHdr = len(globs.pairs), len(globs.hdrs)
 	rs.compileRetryAfter(c, p)
+	rs.trace = compileTrace(c.OTel)
 	return rs
 }
 

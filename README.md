@@ -142,7 +142,7 @@ so pooled connections see it too.
   every fault for a while and lets them return by themselves.
   See [docs/CONFIG.md](docs/CONFIG.md#expiry).
 - Panic switch: `snag panic on` bypasses every rule at once, including the
-  shaping of open connections. Bytes that were already being delayed by
+  shaping of open connections, and stops rewriting `traceparent`. Bytes that were already being delayed by
   `latency`, a `slicer` pause or `slow_close` are released too, within the
   poll interval (100 ms by default), so later bytes and a FIN do not wait for
   the old delay. Deleting or disabling a rule, or lowering its value, works
@@ -187,6 +187,17 @@ Bodies are recorded only when asked. `snag capture download NAME -o
 app.har` writes the HAR file on your machine, and `snag run --har FILE`
 records a whole CI run. See [docs/CONFIG.md](docs/CONFIG.md#captures) and
 [docs/CLI.md](docs/CLI.md#snag-capture).
+
+**OpenTelemetry trace export.** With an `otel` block (or `snag up
+--otel`), snag exports one span per HTTP request, gRPC call, Postgres
+statement and MySQL statement over OTLP/HTTP, naming the rule and action
+that fired. It continues the caller's W3C `traceparent` and forwards one
+that names its own span, so a fault shows up in the trace between the
+caller and the upstream. Postgres and MySQL statements continue the trace
+of a trailing sqlcommenter comment. Export goes to loopback unless the
+operator names a destination with `--allow-remote-otel`. See
+[Tracing with Jaeger](#tracing-with-jaeger) and
+[docs/CONFIG.md](docs/CONFIG.md#otel).
 
 **Deterministic decisions.** Each rule has its own random generator seeded
 from the global `seed` and the rule name. Per-request jitter and corruption
@@ -1027,6 +1038,41 @@ restart; there are no parallel branches inside a scenario (run several
 scenarios instead). The fields, checks and the rest of the semantics are
 in [docs/CONFIG.md](docs/CONFIG.md#scenarios).
 
+## Tracing with Jaeger
+
+Jaeger receives OTLP/HTTP on port 4318. Start it with that port and its UI
+published on loopback only, then start snag with `--otel` (export to
+`http://127.0.0.1:4318`):
+
+```sh
+docker run --rm -d --name jaeger -p 127.0.0.1:4318:4318 -p 127.0.0.1:16686:16686 jaegertracing/jaeger
+snag up -c snag.yaml --otel
+```
+
+`snag up` prints `Tracing: OTLP -> 127.0.0.1:4318/v1/traces`. Send
+traffic through a proxy, then open `http://127.0.0.1:16686` and pick the
+service `snag`. Each request is a span named after its method (gRPC: the
+method, Postgres: `postgresql`, MySQL: `mysql`); a faulted one has
+`snag.fault.injected=true`, `snag.rule` and `snag.action`, and one
+`snag.fault` span event per action. A request that carried a
+`traceparent` appears inside the caller's trace, and the upstream's spans
+appear under snag's. `snag otel` shows what was sent, and `snag otel test`
+sends one test span, and `snag log --trace TRACE_ID` lists the events of
+one trace:
+
+```
+$ snag otel test
+ok trace=1f0e6a8c62d4f0b9a3c5e7d9b1a2c3d4 status=200 dur=1.3ms
+```
+
+Only loopback endpoints are accepted unless each destination is named
+with `--allow-remote-otel=HOST[:PORT]`. In a container, `127.0.0.1` is
+the container's own loopback: export to a collector container by name,
+as the commented `otel-collector` service in
+[examples/docker/compose.yaml](examples/docker/compose.yaml) does. The
+fields, sampling, propagation and the span attributes are in
+[docs/CONFIG.md](docs/CONFIG.md#otel).
+
 ## Go client in tests
 
 `pkg/client` talks to the control API. `client.FromEnv` reads `SNAG_API`
@@ -1858,6 +1904,39 @@ hosts, so its control API is locked to the local user by default.
   The buffer and the `sse_disconnect` timer are released when the request
   ends, however it ends.
 
+**Trace export (outbound).** With an `otel` block, span data leaves the
+process, over plain HTTP:
+
+- Only `localhost` and loopback endpoints are accepted. Any other
+  destination needs a process flag naming it, `--allow-remote-otel=HOST[:PORT]`
+  on `snag up` or `snag run` (at most 8); a config, `PUT /v1/config` and
+  `POST /v1/otel/test` cannot widen that list, so a hostile config can
+  only choose among the destinations the operator named. Unspecified,
+  link-local (cloud metadata addresses included), multicast and broadcast
+  addresses are always refused: as literals, and as the resolved and
+  connected addresses of an allowed name. snag never connects to one of
+  its own proxy listeners, follows no redirect and uses no proxy from the
+  environment.
+- Exported: method, path (without the query), status, rule and action
+  names, the decisions snag took, IDs, and with `log.pg_statements` or
+  `log.mysql_statements` the normalized statement text (literals replaced
+  by `?`). Never exported: queries, headers, bodies, cookies, client
+  addresses, user agents, host names or anything about the machine. Paths
+  are exported: do not put secrets in paths, or leave the block out.
+- There are no credential, header or environment-sourced fields, and
+  `OTEL_*` variables are not read, so there is nothing secret to send.
+  Userinfo in the endpoint is refused.
+- Spans travel unencrypted. Export to a remote collector only on a
+  trusted bridge or container network, or to a local collector that
+  forwards over TLS. A receiver on `127.0.0.1:4318` may belong to another
+  local user, who then receives the span data; on a shared host, export
+  to a collector port of your own.
+- The collector's answer is read up to 64 KiB, each batch has 10 seconds
+  for all its attempts, queued spans are bounded (16 MiB, `max_queue_spans`),
+  and a collector's `Retry-After` delays export by at most 60 seconds.
+  Status, metrics and logs report a failure by class only, never by the
+  collector's text. Export never produces events.
+
 **Testcontainers module.** `modules/snagtc` runs snag with
 `--api 0.0.0.0:8475 --allow-remote-api` inside its container and
 publishes the API and proxy ports only on the address of its host mode
@@ -2408,6 +2487,30 @@ loopback API instead.
   `mysql` proxies. Errors from the server are ordinary results, not
   upstream failures, so `max_error_rate` does not apply.
 
+**Trace export**
+
+- Traces only, over OTLP/HTTP with binary protobuf to a plain `http://`
+  endpoint. No TLS, gRPC transport, compression or authentication
+  headers: run a local OpenTelemetry Collector for those.
+- `OTEL_*` environment variables are not read.
+- Postgres spans cover snag's decision and the injected delay only, not
+  the statement. MySQL spans cover the whole statement. Neither forwards
+  trace context to the database.
+- Redis commands, `tcp` proxies, pg `client_tls: passthrough` and
+  connection-level faults have no span. RESP has no place for trace
+  context, so every Redis command would be a separate trace.
+- Every export attempt opens a new connection and sends
+  `Connection: close`. Under sustained load each batch leaves one local
+  port in `TIME_WAIT` for about a minute.
+- snag's span IDs, and the trace IDs of the traces it starts, are
+  random, not drawn from the seed, so they differ between runs with the
+  same seed; a continued trace keeps the caller's trace and parent IDs.
+  They never change a decision.
+- A sqlcommenter comment on a cached prepared statement names the parent
+  of its first preparation.
+- No trace views in the terminal UI or the dashboard: use `snag otel` and
+  `snag log --trace`.
+
 **Control API and dashboard**
 
 - A service worker that another server registered on the API port before
@@ -2492,8 +2595,8 @@ fault parameter step by step within a scenario phase, no scenario views in
 the terminal UI or the dashboard (use `snag scenario`), HAR capture but
 no HAR replay, spy or diff modes, no capture views in the terminal UI or
 the dashboard (use `snag capture`), no frame-level WebSocket faults, no per-message faults inside gRPC
-streams, no Redis Cluster or Sentinel support, no OpenTelemetry export and
-no kernel-level packet loss.
+streams, no Redis Cluster or Sentinel support, no OpenTelemetry metrics
+or logs (traces only) and no kernel-level packet loss.
 
 ## Project layout
 
@@ -2518,6 +2621,7 @@ internal/safefile/        reads mock fixture files confined to the files root (n
 internal/redact/          names of headers and query parameters that carry credentials
 internal/har/             HAR capture: bounded entry stores, redaction policies, streaming HAR 1.2 encoder (harcheck/: strict checker for tests)
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
+internal/otel/            trace export: traceparent and sqlcommenter parsing, span mapping, OTLP protobuf encoder, exporter, destination policy
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)
 internal/tui/             terminal UI; talks only to pkg/client
@@ -2528,8 +2632,9 @@ scripts/                  build-web.sh, pg-test-server.sh, redis-test-server.sh,
                           modules.sh (build, vet, test and scan every module under modules/)
 modules/snagtc/           Testcontainers module (separate Go module): snag in a container from Go tests
 modules/mysqldrivers/     tests of the mysql proxy with go-sql-driver/mysql (separate Go module, tests only)
+modules/otlpcheck/        checks snag's OTLP output against the official protobuf types (separate Go module, tests only)
 test/integration/         end-to-end tests against the built binary (HTTP, gRPC, Postgres, Redis,
-                          MySQL and MariaDB, TCP, snag run, security, determinism, soak, benchmark),
+                          MySQL and MariaDB, TCP, snag run, trace export, security, determinism, soak, benchmark),
                           Postgres driver checks (psycopg, node-postgres, pgJDBC), Redis client checks
                           (redis-cli, redis-benchmark, redis-py), MySQL client checks (mysql client,
                           PHP mysqli and PDO) and the Connector/J programs (drivers/mysql-java)

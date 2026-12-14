@@ -25,6 +25,9 @@ type logOptions struct {
 	// scenario filters on a scenario: its config events and the
 	// decisions of the rules it holds.
 	scenario string
+
+	// trace filters on a trace ID.
+	trace string
 }
 
 // newLogCmd builds "snag log".
@@ -46,6 +49,9 @@ sense with --follow.`,
 			if o.limit == 0 && !o.follow {
 				return usageError(errors.New("--limit 0 prints no backlog, so it needs --follow"))
 			}
+			if o.trace != "" && !events.ValidTraceID(o.trace) {
+				return usageError(errors.New("--trace must be 32 lowercase hex characters"))
+			}
 			return runLog(ctx, cmd, c, o)
 		}),
 	}
@@ -56,6 +62,7 @@ sense with --follow.`,
 	f.StringVar(&o.rule, "rule", "", "only events of this rule")
 	f.StringVar(&o.kind, "kind", "", "only events of this kind: fault, pass, conn_open, conn_close, error or config")
 	f.StringVar(&o.scenario, "scenario", "", "only events of this scenario: its phase changes and the decisions of its rules")
+	f.StringVar(&o.trace, "trace", "", "only events of this trace (`TRACE_ID`: 32 lowercase hex characters)")
 	f.IntVar(&o.limit, "limit", 50, "number of recent events to print first; 0 prints no backlog (with --follow only)")
 	addClientFlags(cmd, cf)
 	return cmd
@@ -72,6 +79,7 @@ func runLog(ctx context.Context, cmd *cobra.Command, c *client.Client, o *logOpt
 	out := cmd.OutOrStdout()
 	filter := client.Filter{Proxy: o.proxy, Rule: o.rule, Kind: o.kind}
 	filter.Scenario = o.scenario
+	filter.TraceID = o.trace
 	var s *client.Stream
 	if o.follow {
 		var err error
@@ -82,7 +90,7 @@ func runLog(ctx context.Context, cmd *cobra.Command, c *client.Client, o *logOpt
 	}
 	var last uint64
 	if o.limit > 0 {
-		evs, err := c.Log(ctx, client.LogQuery{Limit: o.limit, Proxy: o.proxy, Rule: o.rule, Kind: o.kind, Scenario: o.scenario})
+		evs, err := c.Log(ctx, client.LogQuery{Limit: o.limit, Proxy: o.proxy, Rule: o.rule, Kind: o.kind, Scenario: o.scenario, TraceID: o.trace})
 		if err != nil {
 			return err
 		}
@@ -200,6 +208,9 @@ func formatEvent(e *client.Event) string {
 	}
 	if e.SSE != nil {
 		b.WriteString(" sse=" + formatSSE(e.SSE))
+	}
+	if len(e.TraceID) >= 8 {
+		b.WriteString(" trace=" + e.TraceID[:8])
 	}
 	if e.Detail != "" {
 		b.WriteString(" " + e.Detail)

@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zuhef/snag/internal/engine"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
 )
@@ -30,6 +31,11 @@ as snag up would read it, with the same limits: --files-root DIR, else the
 directory snag-files next to the config when it exists (none for stdin). A
 root snag up would refuse is an error too. --no-files checks the file
 alone.
+
+An otel endpoint that is not loopback is warned about on stderr: snag up
+refuses it unless started with --allow-remote-otel for it, a process flag
+this offline check cannot know ("POST /v1/validate" to a running snag
+applies the real check).
 
 Deadlines depend on when the file is used, so they are only warned about on stderr:
 a rule whose expires_at has already passed would be dropped at start, and
@@ -75,6 +81,9 @@ and snag import.`,
 				if err := engine.CheckMockFiles(cfg, root); err != nil {
 					return problems(err)
 				}
+			}
+			if cfg.OTel != nil && otel.CheckDestination(cfg.OTel.Endpoint, nil) != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning: otel.endpoint is not loopback; snag up refuses it unless started with --allow-remote-otel=HOST:PORT")
 			}
 			now := time.Now()
 			for i, r := range cfg.Rules {

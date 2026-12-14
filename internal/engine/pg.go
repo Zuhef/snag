@@ -19,6 +19,7 @@ import (
 	"github.com/zuhef/snag/internal/adapters/pg"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/l4"
+	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -260,6 +261,10 @@ func (h *pgHandler) Statement(connID uint64, sql string, _ bool) *pg.Fault {
 		ev.Detail = events.NormalizeSQL(sql, pgStatementDetailLen)
 	}
 	rs := h.env.RuleSet()
+	if ts := rs.Trace(); ts != nil {
+		span := otel.StartSQL(ts, sql)
+		span.SetIDs(&ev)
+	}
 	var f *pg.Fault
 	if rs.Wants(spec.Name, rules.ProtocolPG, rules.PhaseStatement) {
 		fired := rs.Evaluate(&rules.Facts{

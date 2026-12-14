@@ -666,6 +666,7 @@ func TestEntrySize(t *testing.T) {
 		meta.Applied = append(meta.Applied, events.Applied{})
 	}
 	meta.RetryAfter, meta.SSE = &events.RetryAfterInfo{}, &events.SSEInfo{Cut: "x"}
+	meta.TraceID, meta.SpanID = strings.Repeat("a", 32), strings.Repeat("b", 16)
 	for name, e := range map[string]*Entry{
 		"minimal": Build(NewPolicy(false, 0, nil, nil), Request{}, Response{}, Meta{}),
 		"headers": Build(p, headers(), plainResp(), plainMeta()),
@@ -685,6 +686,12 @@ func TestEntrySize(t *testing.T) {
 		}
 	}
 
+	// The tight loops carry trace IDs, so a size that leaves them out fails.
+	traced := func() Meta {
+		m := plainMeta()
+		m.TraceID, m.SpanID = strings.Repeat("a", 32), strings.Repeat("b", 16)
+		return m
+	}
 	// Slices grow by append, so their spare capacity depends on the count.
 	check := func(what string, n int, e *Entry) {
 		if held := int64(reflect.TypeFor[Entry]().Size()) + retained(reflect.ValueOf(e).Elem()); e.Size() < held {
@@ -697,7 +704,7 @@ func TestEntrySize(t *testing.T) {
 			req.Header.Add("Cookie", fmt.Sprintf("c%d=v", i))
 			resp.Header.Add("Set-Cookie", fmt.Sprintf("c%d=v", i))
 		}
-		check("cookies", n, Build(p, req, resp, plainMeta()))
+		check("cookies", n, Build(p, req, resp, traced()))
 	}
 	for n := range MaxHeaderPairs + 1 {
 		req, resp := plainReq(), plainResp()
@@ -706,7 +713,7 @@ func TestEntrySize(t *testing.T) {
 			req.Header.Add("X", "")
 			resp.Header.Add("X", "")
 		}
-		check("headers", n, Build(p, req, resp, plainMeta()))
+		check("headers", n, Build(p, req, resp, traced()))
 	}
 	for _, n := range []int{0, 1, 2, 3, 5, 9, 17, 33, 100, 257, 1000, maxFormParams} {
 		req := plainReq()

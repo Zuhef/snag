@@ -221,6 +221,7 @@ func (h *handler) recordHAR(st *reqState, ev *events.Event) {
 		Proxy: h.env.Spec.Name, ConnID: st.connID, ReqID: st.reqID, Start: st.start,
 		Applied: ev.Applied, Mock: ev.Mock, MockMiss: ev.MockMiss, Notes: ev.Detail,
 		RetryAfter: ev.RetryAfter, SSE: ev.SSE, UpstreamError: ev.UpstreamError,
+		TraceID: ev.TraceID, SpanID: ev.SpanID,
 		// A client gone mid-response ends the copy through a canceled
 		// upstream read and an abort, not a failed write.
 		ClientGone: st.clientGone || w.clientGone || (!hs.returned && st.ctx.Err() != nil),

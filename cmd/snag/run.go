@@ -44,13 +44,15 @@ type runOptions struct {
 	har         string
 	harBodies   bool
 	harMaxBytes int64
+
+	otel otelFlags
 }
 
 // newRunCmd builds "snag run".
 func newRunCmd(g *globalFlags) *cobra.Command {
 	o := &runOptions{}
 	cmd := &cobra.Command{
-		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... -- COMMAND [ARGS...]",
+		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... [--otel[=URL]] -- COMMAND [ARGS...]",
 		Short: "Run a command against snag and report which faults fired (CI mode)",
 		Long: `Start the proxies of the config and the control API in-process, run
 COMMAND with SNAG_API and SNAG_TOKEN set (so tests can add faults with the Go
@@ -85,6 +87,11 @@ within --har-max-bytes (default 16777216, at most 134217728), which counts
 against the 268435456 bytes all captures may hold; --har-bodies adds the
 bodies, each cut to 65536 bytes and not redacted (except the parameters of
 an uncompressed form body).
+
+--otel[=URL] and --allow-remote-otel=HOST[:PORT] turn on trace export as
+for snag up; spans still queued when the command exits are sent before
+snag exits (at most 5 seconds). The command's environment is not changed
+for tracing, and snag does not read OTEL_* variables.
 
 Mock responses read body_file paths from the files root: --files-root DIR,
 else the directory snag-files next to the -c file when it exists. A root
@@ -137,6 +144,7 @@ expectations.verdict tell the cases apart.`,
 	f.BoolVar(&o.harBodies, "har-bodies", false, "record bodies in the --har file (not redacted, except form parameters)")
 	f.Int64Var(&o.harMaxBytes, "har-max-bytes", rules.RunCaptureDefaultMaxBytes, "bytes of entries the --har recorder keeps (1048576..134217728)")
 	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
+	o.otel.register(f)
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return withCode(codeRunFailure, err) })
 	return cmd
 }
@@ -178,6 +186,10 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	}
 	if cmd.Flags().Changed("seed") {
 		cfg.Seed = o.seed
+	}
+	remote, err := o.otel.apply(cmd.Flags(), cfg, logger)
+	if err != nil {
+		return fail(err)
 	}
 	// The flags change the running config, like --seed, so that export
 	// shows what is checked.
@@ -230,7 +242,8 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		recorder = &har.CaptureConfig{Enabled: true, MaxEntries: rules.RunCaptureDefaultMaxEntries, MaxBytes: o.harMaxBytes,
 			Policy: har.NewPolicy(o.harBodies, rules.DefaultCaptureMaxBodyBytes, nil, nil)}
 	}
-	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root, runRecorder: recorder})
+	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root, runRecorder: recorder,
+		otelRemote: remote})
 	if err != nil {
 		return fail(err)
 	}

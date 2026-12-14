@@ -1,0 +1,75 @@
+{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "x�y",
+            "value": {
+              "string_value": "x�y"
+            }
+          }
+        ]
+      },
+      "schema_url": "x�y",
+      "scope_spans": [
+        {
+          "schema_url": "x�y",
+          "scope": {
+            "name": "x�y",
+            "version": "x�y"
+          },
+          "spans": [
+            {
+              "attributes": [
+                {
+                  "key": "x�y",
+                  "value": {
+                    "string_value": "x�y"
+                  }
+                },
+                {
+                  "key": "x�y",
+                  "value": {
+                    "array_value": {
+                      "values": [
+                        {
+                          "string_value": "x�y"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "end_time_unix_nano": "0",
+              "events": [
+                {
+                  "attributes": [
+                    {
+                      "key": "x�y",
+                      "value": {
+                        "string_value": "x�y"
+                      }
+                    }
+                  ],
+                  "name": "x�y",
+                  "time_unix_nano": "0"
+                }
+              ],
+              "flags": 0,
+              "kind": 2,
+              "name": "x�y",
+              "span_id": "AAAAAAAAAAE=",
+              "start_time_unix_nano": "0",
+              "status": {
+                "code": 2,
+                "message": "x�y"
+              },
+              "trace_id": "AAAAAAAAAAAAAAAAAAAAAQ=="
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

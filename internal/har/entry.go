@@ -68,6 +68,9 @@ type Meta struct {
 	SSE        *events.SSEInfo
 
 	Dropped, ClientGone, UpstreamError, Upgraded bool
+	// TraceID and SpanID name snag's span of the exchange, as the
+	// terminal event carries them (empty when not sampled).
+	TraceID, SpanID string
 	// BodyOmitted says why bodies are missing: "budget" when the in-flight
 	// budget had no room for them.
 	BodyOmitted string
@@ -180,6 +183,8 @@ type snagInfo struct {
 	RequestHeadersTruncated  bool   `json:"request_headers_truncated,omitempty"`
 	ResponseHeadersTruncated bool   `json:"response_headers_truncated,omitempty"`
 	BodyOmitted              string `json:"body_omitted,omitempty"`
+	TraceID                  string `json:"trace_id,omitempty"`
+	SpanID                   string `json:"span_id,omitempty"`
 
 	// Seq stays last: an entry then ends in a digit and "}}\n", never in
 	// "]}}\n" as a whole document does, so a document cut between entries
@@ -282,6 +287,7 @@ func Build(p *Policy, req Request, resp Response, meta Meta) *Entry {
 	}
 	s.Dropped, s.ClientGone, s.UpstreamError, s.Upgraded = meta.Dropped, meta.ClientGone, meta.UpstreamError, meta.Upgraded
 	s.BodyOmitted = meta.BodyOmitted
+	s.TraceID, s.SpanID = meta.TraceID, meta.SpanID
 	e.size = e.computeSize()
 	return e
 }
@@ -496,7 +502,7 @@ const (
 	pairCost    = 64   // a redact.Pair is 32 B
 	cookieCost  = 192  // a harCookie is 88 B; append can leave as much again spare
 	appliedCost = 128  // an events.Applied is 64 B
-	entryCost   = 1024 // the Entry (640 B) and the info structs it points to
+	entryCost   = 1056 // the Entry (672 B) and the info structs it points to
 )
 
 // computeSize over-estimates the bytes e holds: every string and body
@@ -534,7 +540,7 @@ func (e *Entry) computeSize() int64 {
 		pairs(pd.Params)
 	}
 	s := &h.Snag
-	str(s.Proxy, s.Mock, s.Notes, s.BodyOmitted)
+	str(s.Proxy, s.Mock, s.Notes, s.BodyOmitted, s.TraceID, s.SpanID)
 	for _, a := range s.Rules {
 		n += appliedCost
 		str(a.Rule, a.Action, a.Scenario, a.ScenarioPhase)

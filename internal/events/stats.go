@@ -58,6 +58,10 @@ type Snapshot struct {
 	// name. The Bus never sets it: the control API fills it from the
 	// captures themselves.
 	Captures map[string]CaptureStats `json:"captures,omitempty"`
+	// OTel describes the trace exporter; nil when no otel block is
+	// configured. The Bus never sets it: the control API fills it from the
+	// exporter.
+	OTel *OTelStats `json:"otel,omitempty"`
 }
 
 // CaptureStats are the counters of one capture.
@@ -562,3 +566,57 @@ func (st *statsState) fold(src *statsState, withActive bool) {
 		}
 	}
 }
+
+// OTelTestResult is the outcome of one export test (POST /v1/otel/test).
+// Error is the failure class only (as OTelStats.LastError), never text
+// from the collector. OK means the collector answered 2xx and rejected
+// nothing: a span it accepted the request for but rejected never shows up
+// there.
+type OTelTestResult struct {
+	OK         bool    `json:"ok"`
+	StatusCode int     `json:"status_code,omitempty"`
+	Error      string  `json:"error,omitempty"`
+	TraceID    string  `json:"trace_id"`
+	DurationMS float64 `json:"duration_ms"`
+	Rejected   int64   `json:"rejected,omitempty"`
+}
+
+// OTelStats describes the trace exporter: its state, queue and counters.
+// The exporter reports through it, the metrics and the log only; it never
+// publishes events.
+type OTelStats struct {
+	// State is off (no otel block), idle (nothing sent since the block
+	// was set or its endpoint changed), ok (the last export succeeded),
+	// failing or refused (the destination policy stopped the last export).
+	State string `json:"state"`
+	// Endpoint is the URL batches are posted to.
+	Endpoint   string `json:"endpoint,omitempty"`
+	QueueSpans int    `json:"queue_spans"`
+	QueueCap   int    `json:"queue_capacity"`
+	// Queued counts spans accepted into the queue, Exported spans the
+	// collector took and Rejected spans it refused in a partial success.
+	Queued   uint64 `json:"queued"`
+	Exported uint64 `json:"exported"`
+	Rejected uint64 `json:"rejected"`
+	// Dropped counts spans lost, by reason; every OTelDrop key is present.
+	Dropped map[string]uint64 `json:"dropped"`
+	// Exports counts batches sent, ExportErrors batches that failed and
+	// Retries the attempts repeated within a batch's budget.
+	Exports      uint64    `json:"exports"`
+	ExportErrors uint64    `json:"export_errors"`
+	Retries      uint64    `json:"retries"`
+	LastExport   time.Time `json:"last_export,omitzero"`
+	// LastError is the class of the last failure, never the collector's
+	// text: connection refused, connection failed, http <code>, timeout,
+	// redirect, peer refused, own listener or address class.
+	LastError string `json:"last_error,omitempty"`
+}
+
+// Reasons of OTelStats.Dropped.
+const (
+	OTelDropQueueFull    = "queue_full"
+	OTelDropExportFailed = "export_failed"
+	OTelDropTooLarge     = "too_large"
+	OTelDropRefused      = "refused"
+	OTelDropShutdown     = "shutdown"
+)

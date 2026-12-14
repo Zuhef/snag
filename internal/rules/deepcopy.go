@@ -28,6 +28,7 @@ func (c *Config) DeepCopy() *Config {
 	out.RetryAfter = c.RetryAfter.DeepCopy()
 	out.Scenarios = deepCopyScenarios(c.Scenarios)
 	out.Captures = deepCopyCaptures(c.Captures)
+	out.OTel = c.OTel.DeepCopy()
 	return &out
 }
 

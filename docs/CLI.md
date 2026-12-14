@@ -11,6 +11,7 @@ snag proxy     Manage proxies of a running snag (add, ls, rm, enable, disable)
 snag rule      Manage fault rules of a running snag (add, ls, get, set, rm, on, off)
 snag mock      Manage the mock routes of an http proxy of a running snag (ls, get, add, replace, set, rm, on, off, block, drop, export, import, reset, reload)
 snag capture   Record redacted HAR of the http proxies of a running snag (ls, get, add, set, rm, on, off, clear, download)
+snag otel      Show or test trace export of a running snag (status, test)
 snag preset    List presets and add rules from them (ls, apply)
 snag scenario  Run and manage scenarios (timelines of rule phases) of a running snag (ls, get, add, replace, rm, start, stop, status)
 snag panic     Show or set panic mode (bypass every rule at once)
@@ -35,6 +36,7 @@ snag version   Print the snag version
 - [snag rule](#snag-rule)
 - [snag mock](#snag-mock)
 - [snag capture](#snag-capture)
+- [snag otel](#snag-otel)
 - [snag preset](#snag-preset)
 - [snag panic](#snag-panic)
 - [snag reset](#snag-reset)
@@ -153,6 +155,8 @@ file that client commands read. With `--allow-remote-api`, a token from
 | `--no-ui` | Do not serve the web dashboard. |
 | `--allow-remote-api` | Allow the control API on a non-loopback address (dangerous; see the [security model](../README.md#security-model)). |
 | `--files-root DIR` | Directory `body_file` fixtures of [mock routes](CONFIG.md#mock) are read from. Default: `snag-files` next to the `-c` file when it exists (none for stdin). A root that is a symbolic link, not a directory, world-writable, `/`, or the home directory or one containing it stops `snag up` (exit 1). See [Files root](CONFIG.md#files-root). |
+| `--otel[=URL]` | Export trace spans over OTLP/HTTP ([otel](CONFIG.md#otel)). `--otel=URL` sets the `endpoint` of the config's `otel` block, adding the block when there is none; `--otel` alone (shown as `URL[="on"]` in the help; `--otel=on` and `--otel=` do the same) adds the block with its defaults (endpoint `http://127.0.0.1:4318`) or keeps the config's. The URL needs the `=`: in `--otel URL` the URL is a separate argument. The block is part of the running config (`GET /v1/config`, `snag export`). An endpoint the config would refuse stops `snag up` (exit 1). |
+| `--allow-remote-otel HOST[:PORT]` | Allow trace export to this non-loopback destination (port 4318 when left out, IPv6 in brackets; repeatable, at most 8). Without it only `localhost` and loopback endpoints are accepted, in the config and in every later change. Unspecified, link-local, multicast and broadcast addresses are refused (exit 2). snag logs a warning naming each allowed destination. |
 
 Output on stdout:
 
@@ -161,6 +165,12 @@ Dashboard: http://127.0.0.1:8475/auth?t=<token>
 PROXY  PROTOCOL  LISTEN           UPSTREAM        STATUS
 web    http      127.0.0.1:18000  127.0.0.1:8000  listening
 Seed: 7
+```
+
+With an `otel` block, a line naming where spans go comes before the seed:
+
+```
+Tracing: OTLP -> 127.0.0.1:4318/v1/traces
 ```
 
 With `SNAG_PRINT_TOKEN=0` (exactly `0`) the token is left out of that line,
@@ -192,12 +202,16 @@ $ snag up --api 0.0.0.0:8475
 snag: api: refusing to listen on non-loopback address "0.0.0.0:8475" without --allow-remote-api
 $ SNAG_TOKEN=too-short-for-remote snag up --api 0.0.0.0:8475 --allow-remote-api
 snag: api: with --allow-remote-api the token must be at least 32 characters
+$ snag up --otel=http://otel-collector:4318
+snag: invalid configuration:
+  otel.endpoint: non-loopback endpoint refused; start snag with --allow-remote-otel=otel-collector:4318 to allow this destination
+$ snag up --otel=http://otel-collector:4318 --allow-remote-otel=otel-collector
 ```
 
 ## snag run
 
 ```
-snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--har FILE] [--scenario NAME]... -- COMMAND [ARGS...]
+snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--har FILE] [--scenario NAME]... [--otel[=URL]] -- COMMAND [ARGS...]
 ```
 
 Start the proxies of the config and the control API in-process, run COMMAND
@@ -224,6 +238,8 @@ not served.
 | `--har FILE` | Record every `http` proxy for the whole run (also proxies the command adds) as redacted HAR, and write FILE after the command exits (below). FILE may not be the `--report` or `--junit` file, unless it is a stream such as a pipe or terminal (125). |
 | `--har-bodies` | Also record request and response bodies, each cut to 65536 bytes. Bodies are not redacted, except the parameters of an uncompressed form body (see [CONFIG.md](CONFIG.md#captures)). Needs `--har` (125 without). |
 | `--har-max-bytes N` | Bytes of entries the recorder keeps, `1048576..134217728` (default `16777216`); the oldest entries go first, and at most 100000 are kept. Needs `--har`; out of range is 125. |
+| `--otel[=URL]` | Export trace spans, as for `snag up`. Spans still queued when the command exits are sent before snag exits (at most 5 seconds, when the collector does not answer); the reports and the exit code do not change. The command's environment is not changed for tracing. An endpoint the config would refuse is a snag failure (125). |
+| `--allow-remote-otel HOST[:PORT]` | As for `snag up`; a refused value is a snag failure (125). |
 | `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
 A new report file is created with mode 0644 minus the umask; replacing an
@@ -446,6 +462,17 @@ $ snag validate -c snag-live.yaml
 warning: rules[1].expires_at: already past; the rule would be dropped at start
 warning: rules[2].expires_at: more than 168h ahead; snag up and snag import would refuse it
 snag-live.yaml: ok (2 proxies, 3 rules)
+```
+
+An `otel` endpoint that is not loopback gets a warning too: `snag up`
+refuses it unless it was started with `--allow-remote-otel` for that
+destination, a process flag this offline check cannot know. `POST
+/v1/validate` to a running snag applies the real check.
+
+```
+$ snag validate -c traced.yaml
+warning: otel.endpoint is not loopback; snag up refuses it unless started with --allow-remote-otel=HOST:PORT
+traced.yaml: ok (1 proxies, 0 rules)
 ```
 
 | Flag | Meaning |
@@ -945,6 +972,54 @@ snag: capture nope: snag api: 404 capture not found
 `snag run --har FILE` records every `http` proxy of a CI run without a
 capture in the config; see [snag run](#snag-run).
 
+## snag otel
+
+```
+snag otel [status] [--json]
+snag otel test
+```
+
+Show or test the trace export of a running snag (see
+[otel](CONFIG.md#otel)). Export is turned on and off by the config's
+`otel` block, or `--otel` on `snag up` and `snag run`; there is no command
+that switches it. snag does not read `OTEL_*` environment variables.
+
+`snag otel` (or `snag otel status`) prints the exporter's state, endpoint
+and counters, from `GET /v1/otel`. `--json` prints the block and the
+status as the API returns them.
+
+```
+$ snag otel
+otel: ok -> http://127.0.0.1:4318/v1/traces
+queue: 0/2048
+spans: queued 120, exported 120, rejected 0
+dropped: queue_full=0 export_failed=0 too_large=0 refused=0 shutdown=0
+exports: 4 ok, 0 failed, 0 retries
+last export: 10:42:07.311  last error: -
+```
+
+Without a block it prints `otel: off (the config has no otel block)`.
+The state is `idle` until the first batch is sent, then `ok` or
+`failing`, or `refused` when the destination checks stopped the last
+export. The last error is a class only (`connection refused`,
+`connection failed`, `http 503`, `timeout`, `redirect`, `peer refused`,
+`own listener`, `address class`), never text from the collector.
+
+`snag otel test` sends one synthetic span (a new trace named `snag.test`,
+attribute `snag.test=true`) to the configured endpoint, once, through the
+same destination checks and transport as export, and prints how the
+collector answered. It changes no counter and is not queued. It exits 1
+when the span was not accepted (no 2xx answer, or the collector rejected
+it), and when no block is configured.
+
+```
+$ snag otel test
+ok trace=1f0e6a8c62d4f0b9a3c5e7d9b1a2c3d4 status=200 dur=1.3ms
+$ snag otel test
+failed trace=0c0f1e78f7ccf1f57b0bd2afd2fb29a1 status=0 dur=0.4ms
+snag: otel test: connection refused
+```
+
 ## snag preset
 
 ### snag preset ls
@@ -1281,6 +1356,7 @@ keep printing new events until interrupted.
 | `--proxy` | Only events of this proxy. |
 | `--rule` | Only events of this rule. |
 | `--scenario` | Only events of this scenario: its phase changes and the decisions of its rules. |
+| `--trace TRACE_ID` | Only events of this trace (32 lowercase hex characters, not all zero; anything else is a usage error, exit 2, and an empty value matches every event). With an [otel](CONFIG.md#otel) block, a sampled request's events carry its trace ID. |
 
 ```
 $ snag log --kind fault --limit 1
@@ -1295,6 +1371,10 @@ milliseconds below one second, `retry_after=early:14ms`;
 `retry_after=honored` to a retry that waited long enough and
 `retry_after=armed:2s` to a response that armed a deadline, before the
 detail text. `--json` carries the `retry_after` object.
+
+An event that carries a trace ID shows its first 8 hex characters,
+`trace=4bf92f35`, before the detail text; `--json` carries `trace_id`,
+`span_id` and `parent_span_id`.
 
 ```
 $ snag log --proxy api --kind fault --limit 2

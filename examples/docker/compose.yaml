@@ -50,6 +50,22 @@ services:
     # tmpfs:
     #   - /var/lib/snag:uid=65532,gid=65532,mode=0700
 
+    # Trace export (off by default). Inside the container 127.0.0.1 is
+    # snag's own loopback, so spans go to the otel-collector service below
+    # by name, and that destination must be allowed with a flag. Spans
+    # cross the bridge network in plain HTTP. To turn it on, uncomment the
+    # command line below and the otel-collector service (combine the flags
+    # with the remote API command above if you use both).
+    #
+    # command: ["up", "-c", "/etc/snag/snag.yaml", "--no-ui", "--otel=http://otel-collector:4318", "--allow-remote-otel=otel-collector:4318"]
+
+  # Receives snag's spans over OTLP/HTTP on port 4318 (not published) and
+  # prints them: docker compose logs otel-collector. Pin a version you have
+  # checked, and replace its default exporter to send spans on to a tracing
+  # backend.
+  # otel-collector:
+  #   image: otel/opentelemetry-collector
+
   app:
     image: alpine:3      # placeholder: replace with your application
     command: ["sleep", "infinity"]
