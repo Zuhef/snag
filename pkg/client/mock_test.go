@@ -485,7 +485,7 @@ func TestMockClientValidateKind(t *testing.T) {
 		t.Fatalf("guessed route: %+v %v", res, err)
 	}
 	var ae *client.APIError
-	if _, err := c.ValidateKind(ctx, "capture", block); !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || ae.Field != "kind" {
+	if _, err := c.ValidateKind(ctx, "bogus", block); !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || ae.Field != "kind" {
 		t.Fatalf("unknown kind: %v", err)
 	}
 

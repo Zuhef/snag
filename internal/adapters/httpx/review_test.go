@@ -454,3 +454,43 @@ func TestHeaderOverrideBadValues(t *testing.T) {
 		}
 	}
 }
+
+// An upstream's 103 Early Hints reaches the client before the final
+// response, with its own headers.
+func TestUpstreamEarlyHintsForwarded(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.Header().Set("X-Final", "1")
+		io.WriteString(w, "done")
+	}))
+	defer up.Close()
+	hs := newHarness(t, up.Listener.Addr().String(), "")
+	conn, err := net.Dial("tcp", hs.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(waitLimit))
+	io.WriteString(conn, "GET /eh HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	br := bufio.NewReader(conn)
+	hint, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hint.StatusCode != http.StatusEarlyHints || hint.Header.Get("Link") == "" {
+		t.Fatalf("first response %d %v, want 103 with Link", hint.StatusCode, hint.Header)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || string(b) != "done" || resp.Header.Get("X-Final") != "1" {
+		t.Fatalf("final %d %q %v err %v", resp.StatusCode, b, resp.Header, err)
+	}
+	if ev := hs.rec.waitTerminals(t, 1)[0]; ev.Status != http.StatusOK {
+		t.Fatalf("terminal status %d, want 200", ev.Status)
+	}
+}

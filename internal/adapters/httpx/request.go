@@ -37,7 +37,8 @@ type step struct {
 
 // reqState is the per-request state shared by ServeHTTP, the
 // ReverseProxy hooks and the body readers. All of them run on the
-// request's handler goroutine, so it needs no locking.
+// request's handler goroutine, so it needs no locking (harState says
+// which of its fields the transport uses).
 type reqState struct {
 	ctx    context.Context
 	rs     *rules.RuleSet
@@ -115,6 +116,9 @@ type reqState struct {
 	mockReply *rules.MockReply
 	mockRoute string
 	mockMiss  bool
+
+	// har records the request into its captures (nil: none).
+	har *harState
 }
 
 type stateKey struct{}
@@ -171,11 +175,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		st.capture = min(st.capture, maxCaptureBytes)
 	}
+	if f := h.env.Captures; f != nil {
+		if recs := f(); len(recs) > 0 {
+			st.har = newHARState(w, r, recs)
+			w = st.har.w
+		}
+	}
 	// The terminal event is emitted after the response, also when
 	// ReverseProxy aborts the response with http.ErrAbortHandler.
 	defer h.emitTerminal(st)
 	defer st.sseCleanup()
+	h.serve(st, w, r)
+	if st.har != nil {
+		st.har.returned = true // an abort panic skips this
+	}
+}
 
+// serve answers r, after ServeHTTP has set up st and the terminal event.
+func (h *handler) serve(st *reqState, w http.ResponseWriter, r *http.Request) {
 	if !h.env.Spec.AllowRemote && !hostAllowed(r.Host) {
 		h.emitError(st, "Host "+strconv.Quote(truncToken(r.Host))+" refused (DNS rebinding guard): not localhost or an IP literal; set allow_remote: true on the proxy to accept other host names")
 		const msg = "snag: unexpected Host header; use localhost or an IP address, or set allow_remote: true on this proxy\n"
@@ -283,7 +300,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st.upCancel = pcancel
 	pr := r.WithContext(pctx)
 	if r.Body != nil && r.Body != http.NoBody {
-		pr.Body = &clientBody{ReadCloser: r.Body, failed: &st.clientBodyErr}
+		pr.Body = &clientBody{ReadCloser: r.Body, failed: &st.clientBodyErr, har: st.har}
 	}
 	h.proxy.ServeHTTP(w, pr)
 	if st.abortAfter {
@@ -418,6 +435,9 @@ func (h *handler) writeAbort(st *reqState, w http.ResponseWriter, status int, bo
 		st.noteRetryAfter(hdr.Values("Retry-After"), status, true, st.abortRule)
 	}
 	if status < 200 {
+		if hs := st.har; hs != nil {
+			hs.rawStatus, hs.rawHeader = status, hdr // writeRawAbort adds Connection: close
+		}
 		writeRawAbort(w, status, hdr)
 		return
 	}
@@ -672,6 +692,9 @@ func (h *handler) emitTerminal(st *reqState) {
 		ev.Body = makeBodyDiff(st.before, st.after)
 	}
 	h.env.Emit(ev)
+	if st.har != nil {
+		h.recordHAR(st, &ev)
+	}
 }
 
 // bodyChanged reports whether a body action took effect.
@@ -779,10 +802,14 @@ type clientBody struct {
 	io.ReadCloser
 	failed *atomic.Bool
 	closed atomic.Bool
+	har    *harState // nil when not recording
 }
 
 func (b *clientBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if b.har != nil {
+		b.har.readBody(p[:n], err)
+	}
 	// After Close (the transport giving up on the body because of some
 	// other failure, such as the upstream going away) a read error is
 	// not the client's.

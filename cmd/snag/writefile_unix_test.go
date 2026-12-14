@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -207,5 +208,58 @@ func TestWriteFileAtomicForeignMode(t *testing.T) {
 	}
 	if m := fileMode(t, planted); m != 0o600 {
 		t.Errorf("own 0600 file replaced with mode %v", m)
+	}
+}
+
+// TestWriteFileAtomicFromInPlaceFailure checks that a failing writer is
+// an error also for a target reached through a link, and leaves the
+// target as it was.
+func TestWriteFileAtomicFromInPlaceFailure(t *testing.T) {
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	err := writeFileAtomicFrom(link, 0o600, func(w io.Writer) error {
+		_, _ = w.Write([]byte("partial"))
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err %v, want %v", err, boom)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "old" {
+		t.Fatalf("target now holds %q", b)
+	}
+}
+
+// TestWriteFileAtomicLinkNoTempDir checks that content already in memory
+// is written through a link without a temporary directory, and that a
+// streamed write that cannot stage leaves the file as it was.
+func TestWriteFileAtomicLinkNoTempDir(t *testing.T) {
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", filepath.Join(dir, "missing"))
+	if err := writeFileAtomic(link, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "new" {
+		t.Fatalf("target holds %q", b)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link replaced: %v %v", fi, err)
+	}
+	err := writeFileAtomicFrom(link, 0o600, func(w io.Writer) error { _, err := w.Write([]byte("streamed")); return err })
+	if b, _ := os.ReadFile(target); err != nil && string(b) != "new" {
+		t.Fatalf("a failed stage touched the target: %q", b)
 	}
 }

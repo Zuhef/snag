@@ -27,6 +27,12 @@ const (
 	WriteTimeout      = 30 * time.Second
 	IdleTimeout       = 120 * time.Second
 	MaxHeaderBytes    = 64 << 10
+	// HARWriteTimeout replaces WriteTimeout for a HAR download, which has
+	// no read deadline.
+	HARWriteTimeout = 5 * time.Minute
+	// HARBusyWait bounds how long a HAR download waits for the one before
+	// it to finish; then it is a 503.
+	HARBusyWait = 10 * time.Second
 )
 
 // ContentSecurityPolicy is sent on every response.
@@ -62,6 +68,9 @@ type Options struct {
 	// Logger receives operational logs. It never receives the token.
 	// Nil discards.
 	Logger *slog.Logger
+	// Version is snag's build version, written as the creator version of
+	// downloaded HAR documents.
+	Version string
 }
 
 // Server is snag's control API: REST under /v1, the /v1/events
@@ -99,6 +108,13 @@ type Server struct {
 	statsEvery time.Duration
 	stateEvery time.Duration
 	pingEvery  time.Duration
+	// readTimeout and writeTimeout are the http.Server's; harWait bounds
+	// the wait for the snapshot slot; encodeHook, when set, runs with the
+	// request's context before each check of a HAR download (tests set
+	// them).
+	readTimeout, writeTimeout time.Duration
+	harWait                   time.Duration
+	encodeHook                func(context.Context)
 
 	// indexPage is index.html with Subresource Integrity (see uiIndex).
 	indexOnce sync.Once
@@ -146,6 +162,9 @@ func New(eng *engine.Engine, opts Options) (*Server, error) {
 		statsEvery:            time.Second,
 		stateEvery:            250 * time.Millisecond,
 		pingEvery:             20 * time.Second,
+		readTimeout:           ReadTimeout,
+		writeTimeout:          WriteTimeout,
+		harWait:               HARBusyWait,
 	}
 	if s.logger == nil {
 		s.logger = slog.New(slog.DiscardHandler)
@@ -267,8 +286,8 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	s.srv = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: ReadHeaderTimeout,
-		ReadTimeout:       ReadTimeout,
-		WriteTimeout:      WriteTimeout,
+		ReadTimeout:       s.readTimeout,
+		WriteTimeout:      s.writeTimeout,
 		IdleTimeout:       IdleTimeout,
 		MaxHeaderBytes:    MaxHeaderBytes,
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelDebug),
@@ -362,6 +381,12 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/v1/scenarios", s.handleScenarios)
 	mux.HandleFunc("/v1/scenarios/{name}", s.handleScenario)
 	mux.HandleFunc("/v1/scenarios/{name}/{verb}", s.handleScenarioVerb)
+	mux.HandleFunc("/v1/captures", s.handleCaptures)
+	mux.HandleFunc("/v1/captures/{name}", s.handleCapture)
+	mux.HandleFunc("/v1/captures/{name}/enable", s.handleCaptureToggle(true))
+	mux.HandleFunc("/v1/captures/{name}/disable", s.handleCaptureToggle(false))
+	mux.HandleFunc("/v1/captures/{name}/clear", s.handleCaptureClear)
+	mux.HandleFunc("/v1/captures/{name}/har", s.handleCaptureHAR)
 	mux.HandleFunc("/v1", notFound)
 	mux.HandleFunc("/v1/", notFound)
 	mux.HandleFunc("/metrics", s.handleMetrics)

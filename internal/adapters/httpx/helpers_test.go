@@ -17,6 +17,7 @@ import (
 
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -26,6 +27,15 @@ const waitLimit = 10 * time.Second
 // forceL4 makes every harness wrap client connections with l4.WrapConn,
 // as the proxy manager does in production.
 var forceL4 bool
+
+// forceHAR makes every harness without captures of its own record into a
+// "*" capture with bodies (1 KiB cap) and a capture without them, and
+// check at cleanup that each recorded one valid entry per terminal event
+// and released every body byte. forcedHAR counts the harnesses checked.
+var (
+	forceHAR  bool
+	forcedHAR atomic.Int64
+)
 
 // recorder collects emitted events.
 type recorder struct {
@@ -120,6 +130,8 @@ type harnessOpts struct {
 	// rs, when set, is the harness's first rule set in place of one
 	// compiled from the rules YAML.
 	rs *rules.RuleSet
+	// captures, when set, records proxy "web" into its captures.
+	captures *har.Manager
 }
 
 // compileRules compiles a rules YAML fragment (list items) for proxy
@@ -152,6 +164,14 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 	if forceL4 {
 		o.wrapL4 = true
 	}
+	forced := forceHAR && o.captures == nil
+	if forced {
+		o.captures = har.NewManager()
+		o.captures.Reconcile([]har.CaptureConfig{
+			{Name: "c0", Proxy: "*", Enabled: true, MaxEntries: 100_000, MaxBytes: 128 << 20, Policy: har.NewPolicy(true, 1024, nil, nil)},
+			{Name: "c1", Proxy: "*", Enabled: true, MaxEntries: 100_000, MaxBytes: 128 << 20, Policy: har.NewPolicy(false, 0, nil, nil)},
+		}, []string{"web"})
+	}
 	hs := &harness{t: t, rec: newRecorder()}
 	if o.rs != nil {
 		hs.rs.Store(o.rs)
@@ -176,6 +196,9 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 	}
 	if o.ruleSet != nil {
 		env.RuleSet = o.ruleSet
+	}
+	if m := o.captures; m != nil {
+		env.Captures = func() []*har.Recorder { return m.Recorders("web") }
 	}
 	h, err := New(env)
 	if err != nil {
@@ -218,7 +241,33 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		MaxIdleConnsPerHost: 4,
 	}}
 	t.Cleanup(hs.close)
+	if forced {
+		t.Cleanup(func() { hs.checkHAR(o.captures) })
+	}
 	return hs
+}
+
+// checkHAR closes the harness and checks that each capture of m holds
+// one entry per terminal event, all passing harcheck, and that no body
+// byte is still reserved.
+func (hs *harness) checkHAR(m *har.Manager) {
+	hs.t.Helper()
+	hs.close()
+	// A forced shutdown can leave a handler finishing after close.
+	n := len(hs.rec.terminals())
+	for deadline := time.Now().Add(waitLimit); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		s, _ := m.Status("c0")
+		if n = len(hs.rec.terminals()); s.LastSeq >= uint64(n) {
+			break
+		}
+	}
+	for _, name := range []string{"c0", "c1"} {
+		harEntries(hs.t, m, name, n)
+		if s, _ := m.Status(name); s.LastSeq != uint64(n) || s.Dropped != (har.Dropped{}) {
+			hs.t.Fatalf("capture %s: %+v, %d terminal events", name, s, n)
+		}
+	}
+	forcedHAR.Add(1)
 }
 
 func (hs *harness) url(path string) string { return "http://" + hs.addr + path }

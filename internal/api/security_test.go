@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/zuhef/snag/internal/engine"
 )
 
 // rawRequest writes req (with "\n" line ends turned into CRLF) to the
@@ -126,7 +128,8 @@ func TestOriginEdgeCases(t *testing.T) {
 // (simple requests: forms, text/plain fetches, no custom headers) are
 // refused, whatever the content type.
 func TestCookieCSRFSimpleRequests(t *testing.T) {
-	h := newHarness(t)
+	h := newCaptureHarness(t, engine.Options{})
+	record(t, h, "web", 1, 10)
 	cookie := h.cookieLogin()
 	before := h.eng.Version()
 	for _, c := range []struct{ method, path, ct, body string }{
@@ -148,6 +151,14 @@ func TestCookieCSRFSimpleRequests(t *testing.T) {
 		{http.MethodDelete, "/v1/proxies/db/mock/routes/r", "", ``},
 		{http.MethodPost, "/v1/proxies/db/mock/routes/r/enable", "text/plain", ``},
 		{http.MethodPost, "/v1/proxies/db/mock/routes/r/disable", "text/plain", ``},
+		{http.MethodPost, "/v1/captures", "text/plain", `{"name":"c","proxy":"web"}`},
+		{http.MethodPut, "/v1/captures/api", "text/plain", `{"proxy":"web"}`},
+		{http.MethodPatch, "/v1/captures/api", "text/plain", `{"enabled":false}`},
+		{http.MethodDelete, "/v1/captures/api", "", ``},
+		{http.MethodPost, "/v1/captures/api/enable", "text/plain", ``},
+		{http.MethodPost, "/v1/captures/api/disable", "text/plain", ``},
+		{http.MethodPost, "/v1/captures/api/clear", "text/plain", ``},
+		{http.MethodPost, "/v1/captures/api/clear", "application/x-www-form-urlencoded", `through=1`},
 	} {
 		r := h.do(c.method, c.path, c.body, withCookie(cookie), withHeader("Content-Type", c.ct))
 		expect(t, r, http.StatusForbidden)
@@ -155,7 +166,7 @@ func TestCookieCSRFSimpleRequests(t *testing.T) {
 		r = h.do(c.method, c.path, c.body, withCookie(cookie), withHeader("Content-Type", c.ct), withHeader("Origin", "http://"+h.addr))
 		expect(t, r, http.StatusForbidden)
 	}
-	if h.eng.Version() != before || h.eng.Panic() {
+	if h.eng.Version() != before || h.eng.Panic() || captureStatus(t, h, "api").Entries != 1 {
 		t.Fatal("forged request changed state")
 	}
 }

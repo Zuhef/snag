@@ -34,7 +34,8 @@ const MaxStatsKeys = 4096
 // map reached MaxStatsKeys.
 const OtherKey = "_other"
 
-// Snapshot is a JSON-ready copy of the bus statistics. Maps are never nil.
+// Snapshot is a JSON-ready copy of the bus statistics. Maps other than
+// Captures are never nil.
 type Snapshot struct {
 	// Time is when the snapshot was taken (bus clock).
 	Time time.Time `json:"time"`
@@ -53,6 +54,31 @@ type Snapshot struct {
 	Proxies map[string]ProxyStats `json:"proxies"`
 	// Rules holds per-rule statistics, keyed by rule name.
 	Rules map[string]RuleStats `json:"rules"`
+	// Captures holds the counters of the config's captures, keyed by
+	// name. The Bus never sets it: the control API fills it from the
+	// captures themselves.
+	Captures map[string]CaptureStats `json:"captures,omitempty"`
+}
+
+// CaptureStats are the counters of one capture.
+type CaptureStats struct {
+	Entries int            `json:"entries"`
+	Bytes   int64          `json:"bytes"`
+	Evicted uint64         `json:"evicted"`
+	Dropped CaptureDropped `json:"dropped"`
+}
+
+// CaptureDropped counts a capture's entries by why they were not stored
+// whole.
+type CaptureDropped struct {
+	// TooLarge entries did not fit the store even without bodies.
+	TooLarge uint64 `json:"too_large"`
+	// BudgetBodies entries were kept without bodies because the in-flight
+	// budget had no room.
+	BudgetBodies uint64 `json:"budget_bodies"`
+	// PolicyChanged entries were built under a policy that was tightened
+	// before they finished.
+	PolicyChanged uint64 `json:"policy_changed"`
 }
 
 // ProxyStats aggregates the events of one proxy.

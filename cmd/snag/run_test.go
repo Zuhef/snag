@@ -569,8 +569,8 @@ expect:
 }
 
 // TestRunCountsInFlightRequests: a request still in flight when the
-// command exits is counted in the report, since the statistics are read
-// only after the proxies drained.
+// command exits is counted in the report and recorded in the --har file,
+// since both are read only after the proxies drained.
 func TestRunCountsInFlightRequests(t *testing.T) {
 	isolateHome(t)
 	// The proxy sends the upstream's address as Host, so the upstream
@@ -619,7 +619,8 @@ func TestRunCountsInFlightRequests(t *testing.T) {
 	t.Setenv(envChildOut, filepath.Join(dir, "child.txt"))
 	t.Setenv(envChildExit, "0")
 	t.Setenv(envChildHTTP, "web:1:/gate")
-	r := runCLI(t, "run", "-c", cfg, "--report", report, "--", self, "-test.run=^$")
+	harFile := filepath.Join(dir, "run.har")
+	r := runCLI(t, "run", "-c", cfg, "--report", report, "--har", harFile, "--", self, "-test.run=^$")
 	slow.Wait()
 	if r.code != 0 {
 		t.Fatalf("exit %d %q", r.code, r.stderr)
@@ -636,5 +637,8 @@ func TestRunCountsInFlightRequests(t *testing.T) {
 	}
 	if got := rep.Proxies["web"].Requests; got != 2 {
 		t.Fatalf("requests %d, want 2 (the one in flight at exit included)", got)
+	}
+	if n := len(harEntries(t, harFile)); n != 2 {
+		t.Fatalf("HAR entries %d, want 2 (the one in flight at exit included)", n)
 	}
 }

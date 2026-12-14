@@ -27,11 +27,13 @@ import (
 // exits with SNAG_INTEG_EXIT. Modes "redis-server" and "redis-cli" are the
 // fakes the test server script tests put on PATH (redisfake_test.go), and
 // so are "mysqld", "mysql", "docker" and "mariadb-container"
-// (mysqlfake_test.go).
+// (mysqlfake_test.go). Mode "http-har" is in capture_test.go.
 func runChild(mode string) int {
 	switch mode {
 	case "http-traffic":
 		return childHTTPTraffic()
+	case "http-har":
+		return childHARTraffic()
 	case "redis-server":
 		return fakeRedisServer(os.Args[1:])
 	case "redis-cli":

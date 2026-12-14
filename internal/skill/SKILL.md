@@ -192,6 +192,20 @@ first said `no mock block` (exit 1), remove the block your add created
 with `snag mock drop --proxy api` instead. Never `snag mock import`,
 `block` or `drop` a block you did not create.
 
+Record what an `http` proxy sees as a redacted HAR file (secrets in
+headers, cookies and query parameters are hidden; bodies are not
+recorded unless you add `--bodies`, which records them not redacted, form
+parameters aside: never for authenticated traffic):
+
+```sh
+snag capture add --name t-x-har --proxy api
+snag capture download t-x-har -o t-x.har
+snag capture rm t-x-har
+```
+
+Captures have no `--ttl`: always remove yours. In CI, `snag run --har
+FILE` records every `http` proxy of the run instead.
+
 ## Commands
 
 | Command | Use |
@@ -203,6 +217,7 @@ with `snag mock drop --proxy api` instead. Never `snag mock import`,
 | `snag rule ls` / `snag rule rm NAME` | List and remove rules. |
 | `snag log --json --rule NAME` | Events of one rule (`--follow` to stream). |
 | `snag panic on` / `snag panic off` | Bypass every rule at once / resume. |
+| `snag capture download NAME -o FILE` | Write a capture to a HAR file. |
 | `snag run -c FILE -- CMD` | Private instance for one command (CI). |
 | `snag validate -c FILE` | Check a config file without starting anything. |
 

@@ -230,6 +230,9 @@ type Config struct {
 
 	// Scenarios are named timelines of phases that switch rules on and off.
 	Scenarios []Scenario `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+
+	// Captures record the exchanges of http proxies as redacted HAR.
+	Captures []CaptureSpec `yaml:"captures,omitempty" json:"captures,omitempty"`
 }
 
 // APIConfig configures the control API.

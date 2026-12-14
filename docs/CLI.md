@@ -10,6 +10,7 @@ snag validate  Check a config file without starting anything
 snag proxy     Manage proxies of a running snag (add, ls, rm, enable, disable)
 snag rule      Manage fault rules of a running snag (add, ls, get, set, rm, on, off)
 snag mock      Manage the mock routes of an http proxy of a running snag (ls, get, add, replace, set, rm, on, off, block, drop, export, import, reset, reload)
+snag capture   Record redacted HAR of the http proxies of a running snag (ls, get, add, set, rm, on, off, clear, download)
 snag preset    List presets and add rules from them (ls, apply)
 snag scenario  Run and manage scenarios (timelines of rule phases) of a running snag (ls, get, add, replace, rm, start, stop, status)
 snag panic     Show or set panic mode (bypass every rule at once)
@@ -33,6 +34,7 @@ snag version   Print the snag version
 - [snag proxy](#snag-proxy)
 - [snag rule](#snag-rule)
 - [snag mock](#snag-mock)
+- [snag capture](#snag-capture)
 - [snag preset](#snag-preset)
 - [snag panic](#snag-panic)
 - [snag reset](#snag-reset)
@@ -95,7 +97,7 @@ Client commands take these flags:
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
 | 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
 | 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, command not found, a report that could not be written). |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, command not found, a report or `--har` file that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
 
 `snag run` emits 121 and 122 only when the command itself exited 0, so they
@@ -119,8 +121,8 @@ Tables and text lines replace control and format characters (escape
 sequences, BEL, bidi overrides, newlines) with `?`. `rule get`,
 `export` and `mock export` print YAML, which escapes control characters
 (format characters such as bidi overrides are printed as they are);
-`mock get` does the same, and falls back to escaping format characters
-too when a route holds one. `--json` output keeps
+`mock get` and `capture get` do the same, and fall back to escaping
+format characters too when a value holds one. `--json` output keeps
 every value intact but writes DEL, the C1 controls U+0080-U+009F (8-bit
 CSI and OSC) and format characters such as U+202E as `\uXXXX` escapes, in
 addition to the control characters below U+0020 that JSON always escapes;
@@ -195,7 +197,7 @@ snag: api: with --allow-remote-api the token must be at least 32 characters
 ## snag run
 
 ```
-snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... -- COMMAND [ARGS...]
+snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--har FILE] [--scenario NAME]... -- COMMAND [ARGS...]
 ```
 
 Start the proxies of the config and the control API in-process, run COMMAND
@@ -219,6 +221,9 @@ not served.
 | `--scenario NAME` | Start this scenario of the config before the command (repeatable or comma separated, at most 16). See [Scenarios elsewhere in the CLI](#scenarios-elsewhere-in-the-cli). |
 | `--inconclusive fail\|pass` | Policy for an INCONCLUSIVE verdict (overrides `expect.inconclusive`): `fail` exits 121, `pass` exits 0. Another value is a snag failure (125). |
 | `--files-root DIR` | Directory `body_file` fixtures are read from, as for `snag up`. A refused root is a snag failure (125). |
+| `--har FILE` | Record every `http` proxy for the whole run (also proxies the command adds) as redacted HAR, and write FILE after the command exits (below). FILE may not be the `--report` or `--junit` file, unless it is a stream such as a pipe or terminal (125). |
+| `--har-bodies` | Also record request and response bodies, each cut to 65536 bytes. Bodies are not redacted, except the parameters of an uncompressed form body (see [CONFIG.md](CONFIG.md#captures)). Needs `--har` (125 without). |
+| `--har-max-bytes N` | Bytes of entries the recorder keeps, `1048576..134217728` (default `16777216`); the oldest entries go first, and at most 100000 are kept. Needs `--har`; out of range is 125. |
 | `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
 A new report file is created with mode 0644 minus the umask; replacing an
@@ -227,6 +232,36 @@ not a regular file is written in place under the same rules as
 `snag export -o`. If a signal arrives after the command has exited and snag
 has not finished writing the reports 2 seconds later (a FIFO nobody reads,
 say), snag exits with 128+N.
+
+**`--har`.** The recorder is the one a [capture](CONFIG.md#captures)
+uses, with the same redaction and nothing added to it: it hides what is
+always hidden, and a capture's own `redact` names do not apply to it. It
+is not part of the config: `GET /v1/config`, exports and
+`GET /v1/captures` never show it, and the command's `PUT /v1/config` or
+`snag import` cannot remove it. Its `--har-max-bytes` counts against the
+268435456 bytes all captures may hold, so a config whose captures leave
+less room is refused before the command starts (125,
+`captures: total max_bytes exceeds 268435456 bytes (16777216 reserved by
+snag run --har)`), and so is a `PUT /v1/config` of the command that
+would leave less (422). `snag validate` does not know about `--har` and
+accepts such a config.
+
+FILE is written after the command has exited and the proxies have
+stopped, also when the command failed or was killed by a signal, and
+before the reports. Requests still in flight when the command exits get
+the same 2 seconds as for the statistics; one cut at that limit may be
+missing from FILE. A new FILE is created readable by its owner only
+(0600 minus the umask, from the moment it exists); otherwise the
+`snag export -o` rules apply, except that a file of yours behind a
+symbolic link (`/dev/stdout` sent to a file included) is written only
+once the whole document is held in the system temporary directory, which
+must exist and have room. A signal while snag is blocked writing it ends
+snag as for the reports. When a link that names FILE as `--report` or
+`--junit` resolves only once FILE exists, the clash is found after the
+command ran: FILE keeps the HAR, no report is written, and snag exits 125.
+`--har -` names a file called `-`, as `--report -` does. A FILE that
+cannot be written is a snag failure (125): the reports are still
+written, with `exit_code` 125 and without `har`.
 
 ### Expectations
 
@@ -281,7 +316,7 @@ Exit status, first match wins:
 
 1. snag itself failed (start errors, invalid `expect` block, a check a
    proxy cannot measure, a refused files root, conflicting flags, a
-   report that could not be written): **125**.
+   report or `--har` file that could not be written): **125**.
 2. The command exited non-zero: **the command's status** (128+N when it
    was killed by signal N).
 3. At least one check FAILED: **122**.
@@ -318,6 +353,8 @@ The JSON report (`--report`):
 | `lifetime` | The whole run, never reset: `resets` (statistics resets during the run) and `rules`, keyed by name: every rule enabled at any time during the run (with zero counts when it never fired) and every rule that fired, each with `fired`, `by_action` and `last_fired` (omitted when it never fired). |
 | `expectations` | Omitted when there was nothing to check. `verdict` (`PASS`, `FAIL` or `INCONCLUSIVE`), `inconclusive` (the policy, `fail` or `pass`) and `checks`. |
 | `scenarios` | Every scenario of the final config that ran during `snag run`, in config order (`[]` when none ran), started by `--scenario` or by the command through the API. Only the last run of a scenario is listed, and a scenario removed from the config before the end is left out. Each has `name`, `run`, `result`, `started_at`, `ended_at`, `duration_ms`, `managed` (the names of the rules the run managed, sorted: those of the run, not of a definition an import replaced after it, except when its stats were dropped), `phases`: one per phase the run entered, with `name`, `index`, `started_at`, `ends_at` and `ended_at` (when known) and `stats` as `GET /v1/scenarios/{name}` reports them, and `stats_truncated` (`true` when the engine dropped the run's phase stats to bound memory, omitted otherwise). `duration_ms` comes from the wall clock and is never negative. The definition and its `set:` entries are left out, so header values never reach the report. |
+| `har` | With `--har` and once FILE was written: `file`, `entries` (in FILE), `evicted` (the oldest entries dropped to stay within the limits) and `dropped`: entries never stored whole, by reason: `too_large` (did not fit even without bodies), `policy_changed` (always 0 here) and `budget_bodies` (kept without their bodies, because the process-wide body budget was full). |
+| `captures` | The [captures](CONFIG.md#captures) of the final config, keyed by name, each with `entries`, `bytes`, `evicted` and `dropped` as above. Omitted when there are none; the `--har` recorder is never listed. |
 
 A command that runs `snag reset` clears what `proxies` and `rules` show;
 `lifetime` and the expectation checks are unaffected.
@@ -508,13 +545,24 @@ stub  http      127.0.0.1:18001  mock                  listening  0
 ### snag proxy rm | enable | disable
 
 ```
-snag proxy rm NAME...        # aliases: remove, delete. Rules and retry_after.proxies must not reference the proxy.
+snag proxy rm NAME...        # aliases: remove, delete. Rules, captures and retry_after.proxies must not reference the proxy.
 snag proxy enable NAME...    # start listening
 snag proxy disable NAME...   # stop listening; connections are refused
 ```
 
 `enable` and `disable` keep a proxy's mock block, its routes and their
 hits.
+
+A proxy that a rule or a capture names cannot be removed; the error names
+each reference (remove those first). A capture of every proxy (`"*"`)
+does not count:
+
+```
+$ snag proxy rm web
+snag: validation failed
+  rules[0].proxy: unknown proxy "web"
+  captures[0].proxy: unknown proxy "web"
+```
 
 ## snag rule
 
@@ -810,6 +858,92 @@ proxy stub: block_unmatched off (no upstream: unmatched requests are still answe
 $ snag mock drop --proxy web
 removed the mock block of web
 ```
+
+## snag capture
+
+Manage the [captures](CONFIG.md#captures) of a running snag and download
+them. A capture records the requests and responses of one `http` proxy,
+or of every `http` proxy (`"*"`), as redacted HAR 1.2 entries in a bounded
+store on the server; the HAR file is written only on the client.
+
+```
+snag capture add (-f FILE | --name N --proxy P|'*' [--bodies] [--max-entries N] [--max-bytes N]
+                 [--max-body-bytes N] [--redact-header H]... [--redact-param Q]... [--disabled])
+snag capture ls [--json]                 # alias: list
+snag capture get NAME [--json]
+snag capture set NAME key.path=value...
+snag capture rm NAME...                  # aliases: remove, delete
+snag capture on NAME...                  # aliases: enable, start
+snag capture off NAME...                 # aliases: disable, stop
+snag capture clear NAME
+snag capture download NAME -o FILE [--clear]
+```
+
+Every subcommand takes `--api` and `--api-host` like the other API
+commands. Command line problems (a missing `-o`, `-f` with a flag that
+builds the capture, a size out of range) exit 2 before anything is sent.
+
+| Command | What it does |
+|---|---|
+| `add` | Adds a capture from `-f FILE` (YAML or JSON, `-` reads stdin) or from the flags. It records from the moment it is added unless `--disabled`. Sizes are byte counts with the bounds of the [config](CONFIG.md#captures): `--max-entries` `1..100000`, `--max-bytes` `1048576..134217728`, `--max-body-bytes` `1..8388608`; a flag left out takes the default. `--redact-header` and `--redact-param` repeat. |
+| `ls` | Lists the captures in order with `STATE` (`on` while recording), `ENTRIES` and `BYTES` (what the store holds now) and `DROPPED` (entries never stored: `too_large` plus `policy_changed`; entries kept without bodies are not counted). `--json` prints the captures with their status as the API returns them, every reason apart. |
+| `get` | Prints one capture as YAML that `add -f` takes back (or JSON with its status with `--json`). |
+| `set` | Changes fields with a JSON merge patch, typed as for [`snag rule set`](#snag-rule-set): `max_entries=5000`, `bodies=true`, `'redact.headers=["x-tenant"]'` (a list is replaced whole). The name cannot be changed. Hiding more than before clears the entries. |
+| `rm`, `on`, `off` | Remove captures with their entries, start or stop recording. `off` keeps the entries. They stop at the first failure. |
+| `clear` | Removes every entry; the capture keeps recording. |
+| `download` | Writes the entries as one HAR document to `-o FILE` (required), or to stdout with `-o -`; the line saying where goes to stderr. |
+
+`download` writes FILE as [`snag export -o`](#snag-export) does: a new
+file is created readable by its owner only (0600 minus the umask, also
+while it is being written), a file of yours keeps its mode, and a FIFO or
+device is written in place. A regular FILE is replaced only once the whole
+document arrived and was synced to disk, and a file of yours behind a
+symbolic link is written in place only then (the document is held in the
+system temporary directory until then, so it must exist and have room); an
+interrupted download, or a capture removed or made to hide more meanwhile,
+fails without touching it. `--clear` then removes the
+downloaded entries and only those (entries recorded during the download
+are kept); nothing is removed when the download or the write failed, and
+when the clear itself fails the file is kept and the error says so. One
+download runs at a time on the server: another waits up to 10 seconds,
+then fails with `503` and `Retry-After: 5`. A download in flight when
+snag stops is cut off.
+
+```
+$ snag capture add --name api-har --proxy web --redact-header x-tenant
+added capture api-har: proxy web, on, bodies off
+$ snag capture ls
+NAME     PROXY  STATE  ENTRIES  BYTES  DROPPED
+all      *      on     3        4935   0
+api-har  web    on     3        4914   0
+$ snag capture get api-har
+name: api-har
+proxy: web
+enabled: true
+max_entries: 1000
+max_bytes: 16777216
+max_body_bytes: 65536
+redact:
+    headers:
+        - x-tenant
+$ snag capture set api-har max_entries=5000
+updated capture api-har: proxy web, on, bodies off
+$ snag capture off api-har
+capture api-har off
+$ snag capture download api-har -o api.har --clear
+downloaded capture api-har to api.har, cleared through entry 3
+$ snag capture download all -o - | jq '.log.entries | length'
+downloaded capture all to stdout
+3
+$ snag capture clear all
+capture all cleared
+$ snag capture rm api-har nope
+removed capture api-har
+snag: capture nope: snag api: 404 capture not found
+```
+
+`snag run --har FILE` records every `http` proxy of a CI run without a
+capture in the config; see [snag run](#snag-run).
 
 ## snag preset
 

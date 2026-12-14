@@ -32,6 +32,7 @@ import (
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/clock"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
@@ -85,6 +86,13 @@ type Options struct {
 	// refused. FilesRootPath is its resolved path, for display.
 	FilesRoot     *os.Root
 	FilesRootPath string
+	// RunRecorder, when set, installs har.Manager's run recorder, which
+	// records every http proxy whatever the config's captures say; its
+	// Name and Proxy are ignored; Enabled false reserves its max_bytes and
+	// records nothing. Its max_bytes is reserved out of
+	// rules.MaxCaptureBytesTotal: a config whose captures do not leave
+	// room for it is refused. Nil: none.
+	RunRecorder *har.CaptureConfig
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
@@ -97,6 +105,7 @@ type Engine struct {
 	bus      *events.Bus
 	ownBus   bool
 	mgr      *proxy.Manager
+	har      *har.Manager
 	clock    clock.Clock
 	onCommit func(cfg *rules.Config)
 
@@ -168,6 +177,8 @@ type Engine struct {
 	loadSeq atomic.Uint64
 
 	filesRootPath string
+	// runReserve is the run recorder's max_bytes, 0 without one.
+	runReserve int64
 }
 
 // New applies defaults to a copy of cfg, validates it, replaces seed 0 with
@@ -192,6 +203,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		clock:     opts.Clock,
 		onCommit:  opts.OnCommit,
 
+		har:           har.NewManager(),
 		onEffective:   opts.OnEffective,
 		filesRoot:     opts.FilesRoot,
 		filesRootPath: opts.FilesRootPath,
@@ -205,7 +217,17 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	if e.clock == nil {
 		e.clock = clock.Real
 	}
+	if r := opts.RunRecorder; r != nil {
+		if r.MaxBytes < rules.MinCaptureMaxBytes || r.MaxBytes > rules.MaxCaptureMaxBytes ||
+			r.MaxEntries < 1 || r.MaxEntries > rules.MaxCaptureMaxEntries {
+			return nil, fmt.Errorf("engine: run recorder: max_entries %d or max_bytes %d out of range", r.MaxEntries, r.MaxBytes)
+		}
+		e.runReserve = r.MaxBytes
+	}
 	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if err := e.checkRunReserve(c); err != nil {
 		return nil, err
 	}
 	now := e.clock.Now()
@@ -236,6 +258,10 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	}
 	e.files = files
 	e.mono = mono
+	e.reconcileCaptures(c) // a new manager: nothing to clear
+	if opts.RunRecorder != nil {
+		e.har.SetRunRecorder(*opts.RunRecorder)
+	}
 	e.cfg.Store(c)
 	e.rs.Store(rs)
 	lc := c.Log
@@ -261,6 +287,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 	}
 	mgr, err := proxy.NewManager(proxy.Options{
 		RuleSet:       e.rs.Load,
+		Captures:      e.har.Recorders,
 		Log:           e.logConfig,
 		Emit:          e.bus.Publish,
 		Logger:        e.logger,
@@ -440,9 +467,10 @@ func (e *Engine) Reset() (uint64, error) {
 	e.rs.Store(rs)
 	e.runs.Store(&tab)
 	e.mono = mono
+	cleared := e.reconcileCaptures(next) // the captures are unchanged: keeps their entries
 	e.bus.ResetStats()
 	detail := fmt.Sprintf("reset v%d: %d rules disabled, statistics cleared", rs.Version(), len(next.Rules))
-	e.emitConfig(withExpired(detail, expired), expired)
+	e.emitConfig(withExpired(withCleared(detail, cleared), expired), expired)
 	e.runEventsLocked(ended, rs.Version(), false, true, now)
 	e.afterCommitLocked(now)
 	return rs.Version(), nil
@@ -613,6 +641,9 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	if err := next.Validate(); err != nil {
 		return ApplyResult{}, err
 	}
+	if err := e.checkRunReserve(next); err != nil {
+		return ApplyResult{}, err
+	}
 	expired, mono, err := normalizeTTL(next, cur, now, e.mono)
 	if err != nil {
 		return ApplyResult{}, err
@@ -630,6 +661,10 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	if rs, err = attachMocks(rs, next, files, prev.Mocks()); err != nil {
 		return ApplyResult{}, err
 	}
+	// Runs once, only on success, before new proxies serve: "*" covers a
+	// new proxy's first request. Panic, scenario, fail-safe and mock-reset
+	// commits leave cfg unchanged, so they need no capture reconcile.
+	var cleared []string
 	commit := func() {
 		e.files = files
 		e.cfg.Store(next)
@@ -638,6 +673,7 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 		e.logCfg.Store(&lc)
 		e.mono = mono
 		e.runs.Store(&tab)
+		cleared = e.reconcileCaptures(next)
 	}
 	var started, stopped []string
 	if e.started {
@@ -650,12 +686,12 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	}
 	var detail string
 	if kind == commitExpire {
-		detail = fmt.Sprintf("expire v%d: deleted %s (ttl reached)", rs.Version(), strings.Join(expired, ","))
+		detail = withCleared(fmt.Sprintf("expire v%d: deleted %s (ttl reached)", rs.Version(), strings.Join(expired, ",")), cleared)
 		e.expiryPauseUntil = now.Add(minExpiryRearm)
 	} else if what, ok := strings.CutPrefix(kind, commitReload); ok {
-		detail = withExpired(fmt.Sprintf("mock reload v%d: %s", rs.Version(), what), expired)
+		detail = withExpired(withCleared(fmt.Sprintf("mock reload v%d: %s", rs.Version(), what), cleared), expired)
 	} else {
-		detail = withExpired(applyDetail(rs.Version(), next, started, stopped), expired)
+		detail = withExpired(applyDetail(rs.Version(), next, started, stopped, cleared), expired)
 	}
 	e.emitConfig(detail, expired)
 	e.runEventsLocked(changed, rs.Version(), !reflect.DeepEqual(cur.Scenarios, next.Scenarios), true, now)
@@ -672,9 +708,10 @@ func withExpired(detail string, expired []string) string {
 	return detail + "; expired " + strings.Join(expired, ",")
 }
 
-func applyDetail(version uint64, cfg *rules.Config, started, stopped []string) string {
+func applyDetail(version uint64, cfg *rules.Config, started, stopped, cleared []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "apply v%d: %d proxies, %d rules", version, len(cfg.Proxies), len(cfg.Rules))
+	b.WriteString(withCleared("", cleared))
 	if len(stopped) > 0 {
 		fmt.Fprintf(&b, "; stopped %s", strings.Join(stopped, ","))
 	}

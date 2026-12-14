@@ -22,6 +22,7 @@ import (
 
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -750,14 +751,32 @@ func TestGoroutineBaseline(t *testing.T) {
 	waitGoroutines(t, base)
 }
 
-func BenchmarkPassThrough(b *testing.B) {
+func BenchmarkPassThrough(b *testing.B) { benchPassThrough(b, harnessOpts{}) }
+
+// The same exchange recorded into a capture without bodies, and into one
+// with bodies at the default 64 KiB cap (the whole 4 KiB body is kept).
+func BenchmarkCaptureHeadersOnly(b *testing.B) {
+	benchPassThrough(b, harnessOpts{captures: benchCaptures(har.NewPolicy(false, 0, nil, nil))})
+}
+
+func BenchmarkCaptureBodies64K(b *testing.B) {
+	benchPassThrough(b, harnessOpts{captures: benchCaptures(har.NewPolicy(true, 64<<10, nil, nil))})
+}
+
+func benchCaptures(p *har.Policy) *har.Manager {
+	m := har.NewManager()
+	m.Reconcile([]har.CaptureConfig{{Name: "c0", Proxy: "web", Enabled: true, MaxEntries: 1000, MaxBytes: 16 << 20, Policy: p}}, []string{"web"})
+	return m
+}
+
+func benchPassThrough(b *testing.B, o harnessOpts) {
 	body := bytes.Repeat([]byte("x"), 4096)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.Write(body)
 	}))
 	defer up.Close()
-	hs := newHarness(b, up.Listener.Addr().String(), "")
+	hs := newHarness(b, up.Listener.Addr().String(), "", o)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(body)))
 	b.ResetTimer()
@@ -794,5 +813,50 @@ func TestL4Wrapped(t *testing.T) {
 		"trailers":       TestTrailersAndHopByHop,
 	} {
 		t.Run(name, f)
+	}
+}
+
+// TestHARWrapped reruns the transparency tests with every harness
+// recording into captures: what the client sees must not change, and each
+// capture must hold one valid entry per request with no body byte left
+// reserved.
+func TestHARWrapped(t *testing.T) {
+	forceHAR = true
+	defer func() { forceHAR = false }()
+	for name, f := range map[string]func(*testing.T){
+		"passthrough":       TestPassThroughByteIdentical,
+		"keepalive":         TestKeepAliveReuse,
+		"truncate":          TestTruncate,
+		"delay_body":        TestDelayBody,
+		"sse":               TestSSEStreamsUnbuffered,
+		"websocket":         TestWebSocketUpgradeEcho,
+		"drop":              TestDrop,
+		"shutdown_force":    TestShutdownForcesInFlight,
+		"shutdown_grace":    TestShutdownGraceful,
+		"upstream_down":     TestUpstreamDown,
+		"baseline":          TestGoroutineBaseline,
+		"mid_body":          TestUpstreamDiesMidBody,
+		"trunc_stall":       TestTruncateKnownLengthDoesNotWaitForUpstream,
+		"trailers":          TestTrailersAndHopByHop,
+		"expect_continue":   TestExpectContinueAndHTTP10,
+		"mock_unread":       TestMockUnreadRequestBody,
+		"abort_1xx":         TestAbortInformationalStatus,
+		"abort_rate_limit":  TestAbortAndRateLimit,
+		"retry_after":       TestRetryAfterRefaultAndHonoured,
+		"rebinding":         TestRebindingHostRefused,
+		"upstream_error":    TestUpstreamErrorFlag,
+		"sse_flush":         TestSSEFlushPerEvent,
+		"sse_client_gone":   TestSSEPassThroughClientGone,
+		"delay_client_gone": TestClientGoneDuringDelay,
+		"mock_client_gone":  TestMockClientGone,
+		"mock_sse":          TestMockSSE,
+		"upgrade_close":     TestUpgradeUpstreamCloseReachesClient,
+		"early_hints":       TestUpstreamEarlyHintsForwarded,
+	} {
+		before := forcedHAR.Load()
+		t.Run(name, f)
+		if forcedHAR.Load() == before {
+			t.Errorf("%s: no harness was checked", name)
+		}
 	}
 }

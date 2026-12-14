@@ -1,9 +1,14 @@
 package rules
 
 import (
+	"fmt"
+	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zuhef/snag/internal/redact"
 )
 
 func TestMockTemplateParse(t *testing.T) {
@@ -45,6 +50,22 @@ func TestMockTemplateParse(t *testing.T) {
 		"{{request.header.Authorization}}":                    "sensitive",
 		"{{request.header.x-api-key}}":                        "sensitive",
 		"{{request.header.X-Csrf-Token}}":                     "sensitive",
+		"{{request.header.X-Session-Id}}":                     "sensitive",
+		"{{request.header.X-Forwarded-For}}":                  "sensitive",
+		"{{request.header.Cookie2}}":                          "sensitive",
+		"{{request.header.Sec-WebSocket-Protocol}}":           "sensitive",
+		"{{request.header.X-Hub-Signature}}":                  "sensitive",
+		"{{request.header.X-Amz-Credential}}":                 "sensitive",
+		"{{request.header.From}}":                             "sensitive",
+		"{{request.header.Referer}}":                          "sensitive",
+		"{{request.header.referer}}":                          "sensitive",
+		"{{request.header.X-Original-Url}}":                   "sensitive",
+		"{{request.header.x-original-url}}":                   "sensitive",
+		"{{request.header.DESTINATION}}":                      "sensitive",
+		"{{request.header.Link}}":                             "sensitive",
+		"{{request.header.LINK}}":                             "sensitive",
+		"{{request.header.Refresh}}":                          "sensitive",
+		"{{request.header.refresh}}":                          "sensitive",
 		"{{request.query.token}}":                             "sensitive",
 		"{{request.query.code}}":                              "sensitive",
 		"{{request.query.sig}}":                               "sensitive",
@@ -54,6 +75,23 @@ func TestMockTemplateParse(t *testing.T) {
 	for src, msg := range bad {
 		if _, err := parseMockTemplate(src); err == nil || !strings.Contains(err.Error(), msg) {
 			t.Errorf("%q: %v, want %q", src, err, msg)
+		}
+	}
+}
+
+// Every header a default capture hides or rewrites as a URL is refused,
+// taken from redact's own sets so a name added there must be refused too.
+func TestMockTemplateRefusesHARHeaders(t *testing.T) {
+	exact, parts := redact.HARHeaderNames()
+	if len(exact) == 0 || len(parts) == 0 {
+		t.Fatalf("empty sets: %d exact, %d parts", len(exact), len(parts))
+	}
+	for _, n := range slices.Concat(exact, parts) {
+		for _, v := range []string{n, strings.ToUpper(n), http.CanonicalHeaderKey(n)} {
+			_, err := parseMockTemplate("{{request.header." + v + "}}")
+			if want := fmt.Sprintf("header %q is sensitive and is never reflected", v); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %q", v, err, want)
+			}
 		}
 	}
 }

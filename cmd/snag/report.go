@@ -56,6 +56,23 @@ type runReport struct {
 	// Scenarios lists the last run of every scenario of the final config
 	// that ran, in config order; empty when none ran.
 	Scenarios []scenarioReport `json:"scenarios"`
+
+	// HAR describes the file --har wrote; omitted without --har or when
+	// it could not be written.
+	HAR *harReport `json:"har,omitempty"`
+	// Captures holds the counters of the captures of the final config,
+	// keyed by name; omitted when there are none.
+	Captures map[string]events.CaptureStats `json:"captures,omitempty"`
+}
+
+// harReport describes the HAR file of snag run --har.
+type harReport struct {
+	File    string `json:"file"`
+	Entries int    `json:"entries"`
+	// Evicted counts the oldest entries dropped to stay within the
+	// recorder's limits; Dropped the entries never stored whole.
+	Evicted uint64                `json:"evicted"`
+	Dropped events.CaptureDropped `json:"dropped"`
 }
 
 // lifetimeReport summarizes the whole run.
@@ -99,6 +116,9 @@ type reportInput struct {
 	expectations *expectResult
 
 	scenarios []scenarioReport
+
+	har      *harReport
+	captures map[string]events.CaptureStats
 }
 
 // buildReport assembles the run report.
@@ -117,6 +137,8 @@ func buildReport(in reportInput) *runReport {
 		Lifetime:      lifetimeOf(in.lifetime, in.enabled),
 		Expectations:  in.expectations,
 		Scenarios:     in.scenarios,
+		HAR:           in.har,
+		Captures:      in.captures,
 	}
 	if rep.Scenarios == nil {
 		rep.Scenarios = []scenarioReport{}

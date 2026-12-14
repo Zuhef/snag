@@ -2,6 +2,7 @@ package rules
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -68,6 +69,13 @@ func FuzzLoad(f *testing.F) {
 		evalProxies + scnRules + "  - {name: b, proxy: web, match: {host: '" + scnLongGlob + "'}, actions: [drop]}\nscenarios: [{name: s, phases: [{name: a, set: {b: {match: {host: x}}}}]}]\n",
 		evalProxies + scnRules + "  - {name: b, proxy: db, match: {statement: '[a'}, actions: [{pg_delay: {ms: 1}}]}\nscenarios: [{name: s, phases: [{name: a, set: {b: {scope: connection}, slow: {match: {statement: '(?P<'}}}}]}]\n",
 		`{"scenarios": [{"name": "s", "description": "\u202e", "phases": [{"name": "a", "duration": "25h", "set": {"x": {"ramp": 1}}}]}]}`,
+		evalProxies + "captures: [{name: a, proxy: web, enabled: false, bodies: true, max_body_bytes: 1, redact: {headers: [X-A, x-a], params: [' Q ', q]}}, {name: b, proxy: '*', max_entries: 100000, max_bytes: 134217728}]\n",
+		"captures: [{name: a, proxy: '*', redact: {}}, {name: b, proxy: '*', redact: {headers: [], params: []}}]",
+		"captures: []",
+		evalProxies + "captures: [{name: a, proxy: db}, {name: a, proxy: nope, max_bytes: 1e30, redact: {headers: ['a b']}}]\n",
+		`{"captures": [{"name": "a", "proxy": "*", "enabled": true, "max_bytes": 1048576, "redact": {"headers": [], "params": ["\u0130", "\u00c9t\u00e9"]}}]}`,
+		evalProxies + "captures: [{name: a, proxy: web, redact: {headers: [\u212a-auth, X-A, x-a, 'bad name'], params: [" + strings.Repeat("\u023a", 64) + ", p, P, '']}}]\n",
+		evalProxies + "captures: [{name: a, proxy: web, redact: {headers: [\u212a, X], params: [\u212a, K, " + strings.Repeat("\u023a", 42) + "]}}]\n",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

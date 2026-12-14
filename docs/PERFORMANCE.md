@@ -703,3 +703,37 @@ the old tree gave the same picture: a 3-minute run 11/12/12 threads,
 2-minute run 11/12/12 threads, 16/29/17 fds and 24.3/25.0/24.7 MiB.
 Threads, fds and RSS are the same before and after this work within
 one or two units and about 1 MiB.
+
+## HAR capture overhead
+
+In-process benchmarks in `internal/adapters/httpx/proxy_test.go`: one
+client sends `GET` requests one after another through the HTTP adapter
+to an upstream that answers with a 4 KiB body (client, proxy and
+upstream in one process, loopback). `BenchmarkPassThrough` has no
+capture; `BenchmarkCaptureHeadersOnly` records every exchange into a
+capture without bodies, and `BenchmarkCaptureBodies64K` into one with
+bodies at the default 64 KiB cap, so the whole 4 KiB response body is
+kept. Six interleaved rounds of one test binary (go1.27.5, no `-race`,
+`-test.benchtime 3s`, load 1.9 to 3.0); the table gives the median of
+the six runs (benchstat-style), with their range in brackets:
+
+```sh
+go test -c -o httpx.test ./internal/adapters/httpx/
+for i in 1 2 3 4 5 6; do
+  ./httpx.test -test.run '^$' -test.bench 'PassThrough|Capture' -test.benchtime 3s
+done
+```
+
+| benchmark | ns/op | B/op | allocs/op |
+|---|---:|---:|---:|
+| PassThrough | 176452 (169248–181902) | 15758 | 157 |
+| CaptureHeadersOnly | 197722 (187595–206230), +12.1% | 18274 | 206 |
+| CaptureBodies64K | 190222 (184674–209341), +7.8% | 26729 | 210 |
+
+Recording costs about 14 to 21 µs, 49 to 53 allocations and 2.5 KiB
+per request without bodies (10.7 KiB with the 4 KiB response body teed
+and kept); the spread between the two capture rows is run-to-run
+noise. A proxy that no capture records allocates exactly as before:
+`TestHARNoCaptureNoAlloc` compares a proxy without captures, one whose
+captures list returns nothing and one whose captures all record another
+proxy.

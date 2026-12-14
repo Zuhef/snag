@@ -238,6 +238,11 @@ type (
 	Filter = events.Filter
 	// Snapshot is a statistics snapshot (GET /v1/stats).
 	Snapshot = events.Snapshot
+	// CaptureStats are the counters of one capture (Snapshot.Captures).
+	CaptureStats = events.CaptureStats
+	// CaptureDropped counts a capture's entries by why they were not
+	// stored whole.
+	CaptureDropped = events.CaptureDropped
 	// ProxyStats aggregates the events of one proxy.
 	ProxyStats = events.ProxyStats
 	// RuleStats aggregates the fault events of one rule.
@@ -359,6 +364,8 @@ type State struct {
 	// FilesRoot is the directory body_file paths are read from, "" when
 	// there is none.
 	FilesRoot string `json:"files_root"`
+	// Captures lists every capture of the config with its status.
+	Captures []CaptureView `json:"captures"`
 }
 
 // PanicState is the result of SetPanic and SetPanicFor.
@@ -394,6 +401,9 @@ const (
 	// ValidateKindMockRoute is one mock route, checked like a mock block
 	// holding only it.
 	ValidateKindMockRoute = "mock_route"
+	// ValidateKindCapture is one capture, checked as it would replace the
+	// capture of its name in the current config, or be added to it.
+	ValidateKindCapture = "capture"
 )
 
 // ValidateResult is the result of Validate.

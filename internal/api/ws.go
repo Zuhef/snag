@@ -273,7 +273,7 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 	cur := s.stateFrame()
 	scenGen := s.eng.ScenarioGen()
 	if !write(cur) || !write(s.scenariosFrame()) ||
-		!write(StatsFrame{Type: "stats", Stats: bus.Stats()}) {
+		!write(StatsFrame{Type: "stats", Stats: s.stats()}) {
 		return
 	}
 	statsT := time.NewTicker(s.statsEvery)
@@ -342,7 +342,7 @@ func (s *Server) streamEvents(parent context.Context, c *websocket.Conn, sub *ev
 				return
 			}
 		case <-statsT.C:
-			if !reportDropped() || !write(StatsFrame{Type: "stats", Stats: bus.Stats()}) {
+			if !reportDropped() || !write(StatsFrame{Type: "stats", Stats: s.stats()}) {
 				return
 			}
 		case <-stateT.C:

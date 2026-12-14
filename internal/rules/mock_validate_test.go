@@ -130,6 +130,8 @@ func TestMockValidateBad(t *testing.T) {
 		{"placeholder", mockResp("{template: true, content_type: text/plain, body: 'ab{{request.nope}}'}"), p0 + ".body", "invalid placeholder at byte 2"},
 		{"unterminated", mockResp("{template: true, content_type: text/plain, body: 'x{{request.id'}"), p0 + ".body", "unterminated placeholder at byte 1"},
 		{"sensitive header", mockResp("{template: true, content_type: text/plain, body: '{{request.header.Authorization}}'}"), p0 + ".body", "sensitive"},
+		{"HAR-hidden header", mockResp("{template: true, content_type: text/plain, body: '{{request.header.X-Session-Id}}'}"), p0 + ".body", `header "X-Session-Id" is sensitive and is never reflected`},
+		{"HAR-hidden header in X- header", mockResp("{template: true, headers: {X-A: '{{request.header.X-Forwarded-For}}'}}"), p0 + ".headers.X-A", `header "X-Forwarded-For" is sensitive`},
 		{"sensitive query", mockResp("{template: true, content_type: text/plain, body: '{{request.query.access_token}}'}"), p0 + ".body", "sensitive"},
 		{"X- header placeholder", mockResp("{template: true, headers: {X-A: '{{bad}}'}}"), p0 + ".headers.X-A", "invalid placeholder at byte 0"},
 		{"65 placeholders", mockResp("{template: true, content_type: text/plain, body: '" + strings.Repeat("{{mock.hit}}", 65) + "'}"), p0 + ".template", "at most 64"},

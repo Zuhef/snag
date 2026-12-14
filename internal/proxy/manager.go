@@ -16,6 +16,7 @@ import (
 
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -40,6 +41,10 @@ type Options struct {
 	Emit func(events.Event)
 	// Logger receives operational diagnostics. Nil discards.
 	Logger *slog.Logger
+	// Captures returns the recorders of the named proxy (see
+	// adapter.Env.Captures); it is called on the data path and must be
+	// cheap. Nil records nothing.
+	Captures func(proxy string) []*har.Recorder
 	// Factories builds the Handler of every non-tcp protocol. tcp proxies
 	// need none: the Manager relays them itself.
 	Factories map[rules.Protocol]adapter.Factory
@@ -98,6 +103,9 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
+	}
+	if opts.Captures == nil {
+		opts.Captures = func(string) []*har.Recorder { return nil }
 	}
 	if opts.DialTimeout <= 0 {
 		opts.DialTimeout = DefaultDialTimeout
@@ -215,6 +223,8 @@ func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 			UpstreamTLS: tlsCfg,
 			NextReqID:   NextReqID,
 			Logger:      p.logger,
+			// Live, like RuleSet: a capture change never rebuilds the Env.
+			Captures: func() []*har.Recorder { return m.opts.Captures(spec.Name) },
 		}
 		h, err := factory(env)
 		if err != nil {

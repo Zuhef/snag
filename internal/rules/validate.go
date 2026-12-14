@@ -161,6 +161,7 @@ func (c *Config) Validate() error {
 	validateRetryAfter(c.RetryAfter, proxies, &errs)
 	validateScenarios(c, proxies, &errs)
 	validateMocks(c, &errs)
+	validateCaptures(c, proxies, &errs)
 	if len(errs) == 0 {
 		return nil
 	}

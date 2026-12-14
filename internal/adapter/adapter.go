@@ -15,6 +15,7 @@ import (
 	"net"
 
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -55,6 +56,12 @@ type Env struct {
 
 	// Logger receives operational diagnostics (never secrets or bodies).
 	Logger *slog.Logger
+
+	// Captures returns the recorders the proxy's exchanges are recorded
+	// into. A nil func and a nil result both mean none. Call it once per
+	// request, at its start; it is cheap (no allocation). The slice is
+	// shared and must not be modified.
+	Captures func() []*har.Recorder
 }
 
 // Handler serves connections for one proxy.

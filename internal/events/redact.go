@@ -14,7 +14,7 @@ import (
 func IsSensitiveHeader(name string) bool { return redact.IsSensitiveHeader(name) }
 
 // RedactedValue replaces the value of a sensitive header.
-const RedactedValue = "[redacted]"
+const RedactedValue = redact.RedactedValue
 
 // RedactHeaders returns a copy of h in which every sensitive header's
 // values are replaced by RedactedValue. h is not modified.

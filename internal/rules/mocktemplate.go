@@ -119,7 +119,8 @@ func parseMockPlaceholder(name string, at int) (mockPart, error) {
 		return mockPart{ph: mockQuery, s: q}, nil
 	}
 	if h, ok := strings.CutPrefix(name, "request.header."); ok && len(h) <= maxMockPlaceholderArg && isToken(h) {
-		if redact.IsSensitiveHeader(h) {
+		// A URL header's value can carry a credential the HAR request side hides.
+		if redact.IsSensitiveHARHeader(h) || redact.IsURLHeader(h) {
 			return mockPart{}, fmt.Errorf("placeholder at byte %d: header %q is sensitive and is never reflected", at, h)
 		}
 		return mockPart{ph: mockHeader, s: h}, nil

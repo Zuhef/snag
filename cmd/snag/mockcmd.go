@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"reflect"
 	"slices"
@@ -231,19 +232,27 @@ func newMockGetCmd(cf *clientFlags, proxy *string) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), r)
 			}
 			b, err := r.MarshalYAML()
-			if err == nil && strings.ContainsFunc(string(b), func(c rune) bool { return c != '\n' && c != '\t' && clean(string(c)) != string(c) }) {
-				// The encoder writes format characters raw: escape them.
-				b, err = escapedYAMLDoc(b)
-			}
 			if err != nil {
 				return err
 			}
-			_, err = cmd.OutOrStdout().Write(b)
-			return err
+			return writeYAML(cmd.OutOrStdout(), b)
 		}),
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
 	return cmd
+}
+
+// writeYAML writes the YAML document b, escaping the control and format
+// characters the encoder writes raw so that it is safe on a terminal.
+func writeYAML(w io.Writer, b []byte) error {
+	if strings.ContainsFunc(string(b), func(c rune) bool { return c != '\n' && c != '\t' && clean(string(c)) != string(c) }) {
+		var err error
+		if b, err = escapedYAMLDoc(b); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(b)
+	return err
 }
 
 // mockRouteFlags are the flags of "snag mock add" that build a route; none
@@ -440,7 +449,7 @@ changed.`,
 			if err != nil {
 				return err
 			}
-			patch, err := buildMockPatch(b, args[1:])
+			patch, err := buildSpecPatch(b, args[1:], mockRouteType, "route")
 			if err != nil {
 				return usageError(err)
 			}
@@ -454,33 +463,32 @@ changed.`,
 	}
 }
 
-// buildMockPatch turns "key.path=value" arguments into an RFC 7396 merge
-// patch for the route whose current JSON is current, as buildRulePatch
-// does for rules.
-func buildMockPatch(current []byte, args []string) (map[string]any, error) {
+// buildSpecPatch turns "key.path=value" arguments into an RFC 7396 merge
+// patch for the object of schema typ (a route or a capture, named by what)
+// whose current JSON is current, as buildRulePatch does for rules.
+func buildSpecPatch(current []byte, args []string, typ reflect.Type, what string) (map[string]any, error) {
 	orig, err := decodeGeneric(current)
 	if err != nil {
-		return nil, fmt.Errorf("decode route: %w", err)
+		return nil, fmt.Errorf("decode %s: %w", what, err)
 	}
 	// A second decode is the working copy (setIn edits in place).
 	doc, err := decodeGeneric(current)
 	if err != nil {
-		return nil, fmt.Errorf("decode route: %w", err)
+		return nil, fmt.Errorf("decode %s: %w", what, err)
 	}
 	for _, arg := range args {
-		a, err := parseTypedAssignment(arg, mockRouteType)
+		a, err := parseTypedAssignment(arg, typ)
 		if err != nil {
 			return nil, err
 		}
 		if a.path[0].Key == "name" {
-			return nil, errors.New("the route name cannot be changed (add a new route and remove this one)")
+			return nil, fmt.Errorf("the %s name cannot be changed (add a new %s and remove this one)", what, what)
 		}
 		if doc, err = setIn(doc, a.path, a.value, a.del, nil); err != nil {
 			return nil, err
 		}
 	}
-	// Both are route objects, so the patch is one too ({} when nothing
-	// changed).
+	// Both are objects, so the patch is one too ({} when nothing changed).
 	patch, _ := mergeDiff(orig, doc)
 	m, _ := patch.(map[string]any)
 	return m, nil

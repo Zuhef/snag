@@ -116,6 +116,8 @@ type StateView struct {
 	// FilesRoot is the directory body_file paths are read from, "" when
 	// there is none.
 	FilesRoot string `json:"files_root"`
+	// Captures lists every capture of the config with its status.
+	Captures []CaptureView `json:"captures"`
 }
 
 // VersionView is the body of responses to whole-config mutations.
@@ -189,6 +191,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		Scenarios:      s.eng.Scenarios(),
 		ScenarioRules:  s.eng.ScenarioRules(),
 		FilesRoot:      s.eng.FilesRootPath(),
+		Captures:       s.captureViews(cfg),
 	})
 }
 
@@ -1033,7 +1036,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	kind := r.URL.Query().Get("kind")
 	switch kind {
-	case "", ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario, ValidateKindMock, ValidateKindMockRoute:
+	case "", ValidateKindConfig, ValidateKindRule, ValidateKindProxy, ValidateKindScenario, ValidateKindMock, ValidateKindMockRoute, ValidateKindCapture:
 	default:
 		writeError(w, http.StatusBadRequest, "kind", "unknown kind")
 		return
@@ -1084,7 +1087,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return rules.DecodeJSON(data, v)
 	}
 	var cfg *rules.Config
-	var deadlineErr []rules.FieldError
+	var commitErr []rules.FieldError
 	prefix := ""
 	switch res.Kind {
 	case ValidateKindRule:
@@ -1100,7 +1103,7 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		// rules would be deleted on import.)
 		if writesDeadline(ru) {
 			if ae := checkWrittenDeadline(ru.ExpiresAt, s.eng.Now()); ae != nil {
-				deadlineErr = []rules.FieldError{{Field: ae.field, Message: ae.msg}}
+				commitErr = []rules.FieldError{{Field: ae.field, Message: ae.msg}}
 			}
 		}
 	case ValidateKindScenario:
@@ -1120,6 +1123,14 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 		cfg = s.eng.Config()
 		hasMock, _, _ := rules.TopLevelKey(data, isYAML, "mock")
 		prefix = placeProxy(cfg, p, !hasMock)
+	case ValidateKindCapture:
+		var c rules.CaptureSpec
+		if err := decode(&c); err != nil {
+			fail(fieldErrors(err))
+			return
+		}
+		cfg = s.eng.Config()
+		prefix = placeCapture(cfg, c)
 	case ValidateKindMock, ValidateKindMockRoute:
 		var m rules.MockSpec
 		var rt *rules.MockRoute
@@ -1157,23 +1168,24 @@ func (s *Server) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if _, err := rules.Compile(cfg, 0); err != nil {
 		var ve rules.ValidationErrors
 		if errors.As(err, &ve) {
-			fail(append(relativeErrors(ve, prefix), deadlineErr...))
+			fail(append(relativeErrors(ve, prefix), commitErr...))
 			return
 		}
 		fail([]rules.FieldError{{Message: err.Error()}})
 		return
 	}
-	if res.Kind == ValidateKindConfig {
-		// A valid config is checked as PUT /v1/config would: a deadline
-		// it writes may be at most 168h ahead. Past deadlines are not
-		// errors (those rules would be deleted).
+	if res.Kind == ValidateKindConfig || res.Kind == ValidateKindCapture {
+		// Checked as the commit would be: the captures must leave room for
+		// the run recorder, and a deadline the document writes may be at
+		// most 168h ahead. Past deadlines are not errors (those rules
+		// would be deleted).
 		var ve rules.ValidationErrors
-		if err := s.eng.CheckDeadlines(cfg); errors.As(err, &ve) {
-			deadlineErr = []rules.FieldError(ve)
+		if err := s.eng.CheckCommit(cfg); errors.As(err, &ve) {
+			commitErr = relativeErrors(ve, prefix)
 		}
 	}
-	if deadlineErr != nil {
-		fail(deadlineErr)
+	if commitErr != nil {
+		fail(commitErr)
 		return
 	}
 	res.OK = true
@@ -1233,7 +1245,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if !allowRead(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.eng.Bus().Stats())
+	writeJSON(w, http.StatusOK, s.stats())
 }
 
 func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
@@ -1284,6 +1296,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeScenarioMetrics(&buf, s.eng.Scenarios())
+	writeCaptureMetrics(&buf, s.eng.Captures())
 	writeProcessMetrics(&buf)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

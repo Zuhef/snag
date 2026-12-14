@@ -48,6 +48,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	c.RetryAfter.ApplyDefaults()
 	canonicalScenarios(c)
+	if len(c.Captures) == 0 {
+		c.Captures = nil
+	}
+	for i := range c.Captures {
+		c.Captures[i].ApplyDefaults()
+	}
 }
 
 // ApplyDefaults normalizes the listen address and sets pg.client_tls and

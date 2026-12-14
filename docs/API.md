@@ -117,7 +117,8 @@ one with more than 200,000 values with 400 `document too large (more than
 200000 values after alias expansion)` before it is parsed
 (`/v1/validate` answers `ok: false` with these errors); request headers at most
 64 KiB, `ReadHeaderTimeout` 5s, `ReadTimeout` and `WriteTimeout` 30s (none
-on the WebSocket), `IdleTimeout` 120s.
+on the WebSocket; a HAR download has no read deadline and a 5-minute write
+deadline, see [Captures](#captures)), `IdleTimeout` 120s.
 
 Request bodies: JSON bodies need `Content-Type: application/json` (a body
 sent without any Content-Type is treated as JSON). Where YAML is accepted,
@@ -203,12 +204,12 @@ its container this way: its client connects to the mapped port and sends
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule], files_root}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `files_root` is the directory `body_file` fixtures are read from (`""` when there is none, see [CONFIG.md](CONFIG.md#files-root)); `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
+| GET | `/v1/state` | | `{version, seed, panic, panic_expires_at, now, proxies: [ProxyView], rules: [Rule], files_root}`; `now` is the server's clock (RFC 3339), `panic_expires_at` is set while timed panic mode is on; `files_root` is the directory `body_file` fixtures are read from (`""` when there is none, see [CONFIG.md](CONFIG.md#files-root)); `captures` is `[CaptureView]` in config order (see [Captures](#captures)); `scenarios` and `scenario_rules` are described under [Scenarios](#scenarios) |
 | GET | `/v1/proxies` | | `[ProxyView]` |
 | POST | `/v1/proxies` | ProxySpec (JSON or YAML) | 201 ProxyView; 409 if the name exists or the listener cannot be bound |
 | GET | `/v1/proxies/{name}` | | ProxyView |
 | PUT | `/v1/proxies/{name}` | ProxySpec (JSON or YAML; `name` empty or equal) | ProxyView; a body without a `mock` member keeps the proxy's mock block (see [Mock routes](#mock-routes)) |
-| DELETE | `/v1/proxies/{name}` | | 204; 422 if rules or `retry_after.proxies` still reference it |
+| DELETE | `/v1/proxies/{name}` | | 204; 422 if rules, captures or `retry_after.proxies` still reference it, one entry per reference (`captures[0].proxy: unknown proxy "web"`); a capture of every proxy (`"*"`) does not count |
 | GET | `/v1/rules` | | `[Rule]` in evaluation order |
 | POST | `/v1/rules` | Rule (JSON or YAML) | 201 Rule (appended); 409 if the name exists |
 | GET | `/v1/rules/{name}` | | Rule |
@@ -221,12 +222,13 @@ its container this way: its client connects to the mapped port and sends
 | POST | `/v1/reset` | | `{version}`: every rule disabled, counters and statistics reset, proxies kept |
 | GET | `/v1/config` | | Config as JSON, or YAML when `Accept` prefers `application/yaml` |
 | PUT | `/v1/config` | Config (YAML or JSON) | `{version, expired}`: the whole config replaced in one step; `expired` lists rules dropped because their deadline had passed |
-| POST | `/v1/validate` | config, rule, proxy, scenario, mock block or mock route (JSON or YAML); query `kind`, `proxy` | 200: `{ok, kind, errors: [{field, error}]}`; 400 for an unknown `kind`, 404 for an unknown `proxy` |
+| POST | `/v1/validate` | config, rule, proxy, scenario, mock block, mock route or capture (JSON or YAML); query `kind`, `proxy` | 200: `{ok, kind, errors: [{field, error}]}`; 400 for an unknown `kind`, 404 for an unknown `proxy` |
 | GET | `/v1/presets` | | `{network: [...], http: [...], pg: [...], redis: [...], mysql: [...]}`; a Redis preset is `{name, code, message, phase, category, command, description}`, where `category` and `command` are the suggested `match.redis_category` and `match.redis_command` (absent when the preset suggests none); a MySQL preset is `{name, errno, sqlstate, phase, rollback, close, message, description}`, where `sqlstate` is absent on startup presets and `rollback` and `close` are absent when false |
 | GET | `/v1/stats` | | statistics snapshot (see below) |
 | GET | `/v1/log` | | `{events: [Event]}`, query `limit`, `proxy`, `rule`, `kind`, `scenario`, `since_seq` |
 | GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario` |
 | | `/v1/proxies/{name}/mock`... | | see [Mock routes](#mock-routes) |
+| | `/v1/captures`... | | see [Captures](#captures) |
 | | `/v1/scenarios`... | | see [Scenarios](#scenarios) |
 | GET | `/metrics` | | Prometheus text format 0.0.4 |
 | GET | `/auth?t=<token>` | | 303 to `/#session_key=<key>` with the session cookie |
@@ -249,8 +251,9 @@ Every successful change records one `config` event and increases the
 rule-set `version` (`/v1/panic` does not, unless it ends running
 scenarios or recompiles after a failed scenario rollback: see
 [Scenarios](#scenarios); a scenario run records one `config` event per run
-it changes). `POST /v1/proxies/{name}/mock/reset` is the other exception:
-it changes no config and leaves the version as it is. Changes are
+it changes). `POST /v1/proxies/{name}/mock/reset` and
+`POST /v1/captures/{name}/clear` are the other exceptions: they change no
+config and leave the version as it is. Changes are
 atomic: a change that fails validation or cannot bind a listener leaves
 everything as it was.
 
@@ -304,11 +307,12 @@ request and rules whose `expires_at` has passed are dropped and listed in
 
 **POST /v1/validate** takes the kind of document in the `kind` query
 parameter: `config`, `rule`, `proxy`, `scenario`, `mock` (a whole mock
-block) or `mock_route` (one route); another value answers 400
+block), `mock_route` (one route) or `capture`; another value answers 400
 `unknown kind`. Without `kind` it decides by shape: an object with a
 top-level `actions` key is a rule, one with `phases` a scenario, one with
 `responses` a mock route, one with `protocol`, `upstream` or `listen` a
-proxy, anything else a whole config; a mock block needs `kind=mock`. A
+proxy, anything else a whole config; a mock block needs `kind=mock` and a
+capture `kind=capture`. A
 document that is not an object (`null` included) is not ok
 (`document must be a JSON or YAML object`). A rule or proxy is
 validated inside a copy of the current config (replacing the one with the
@@ -325,7 +329,10 @@ checked as the matching write would check them: a rule's `expires_at`
 (without `ttl`) must lie ahead and at most 168h ahead, as for POST; in a
 config, an `expires_at` that differs from the running rule's must be at
 most 168h ahead, as for PUT `/v1/config`, while a past one is not an error
-(that rule would be dropped). Nothing is applied. Decoding errors are listed up to 1 MiB of field paths and
+(that rule would be dropped). A capture is validated inside a copy of the
+current config like a rule; a capture or a config must also leave room in
+the 256 MiB total for the recorder of `snag run --har`, when there is one
+(error on `captures`). Nothing is applied. Decoding errors are listed up to 1 MiB of field paths and
 messages; a last entry with an empty `field` counts the rest
 (`N more errors not shown ...`).
 
@@ -425,6 +432,125 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 ```json
 {"ok":false,"kind":"mock_route","errors":[{"field":"responses[0].status","error":"must be 200..599 (0 = default)"}]}
 ```
+
+## Captures
+
+The captures of the config (see [CONFIG.md](CONFIG.md#captures), which
+also describes the HAR document) have their own endpoints. Bodies are
+JSON or YAML by Content-Type, as for proxies and rules (PATCH: JSON merge
+patch only). A document that is not an object, `null` included, is
+refused with 400. Every change below except `clear` is one atomic commit
+with one `config` event and a new `version`. Errors of a change name
+fields relative to the capture (`max_bytes`, `redact.headers[0]`), except
+the 256 MiB total of all captures, which is reported on `captures`. Only
+the config's captures are reachable: the recorder `snag run --har`
+installs is not one of them, and its name `_run` is not a valid capture
+name, so every `/v1/captures/_run` path answers 404.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/captures` | | `[CaptureView]` in config order |
+| POST | `/v1/captures` | CaptureSpec | 201 CaptureView; 409 `capture already exists` |
+| GET | `/v1/captures/{name}` | | CaptureView; 404 `capture not found` |
+| PUT | `/v1/captures/{name}` | CaptureSpec (`name` empty or equal) | CaptureView, position kept |
+| PATCH | `/v1/captures/{name}` | RFC 7396 merge patch (JSON only) | CaptureView; `redact.headers` and `redact.params` are replaced whole; the name cannot change |
+| DELETE | `/v1/captures/{name}` | | 204; the entries are dropped |
+| POST | `/v1/captures/{name}/enable`, `/disable` | | CaptureView; disabling stops recording and keeps the entries |
+| POST | `/v1/captures/{name}/clear` | query `through` | CaptureView after the clear (below); the version does not change |
+| GET | `/v1/captures/{name}/har` | | the entries as one HAR 1.2 document, streamed (below) |
+| HEAD | `/v1/captures/{name}/har` | | the headers of a download, without `X-Snag-Capture-Seq` and without waiting for another download |
+
+Tightening a capture (a name added to `redact.headers` or
+`redact.params`, `bodies` turned off, or `max_body_bytes` lowered while
+`bodies` is on) empties it, so that no entry holds what the new settings
+hide; loosening it, and changing `max_entries` or `max_bytes`, keep the
+entries (the oldest are evicted if they no longer fit).
+
+`CaptureView` is the capture plus its runtime status:
+
+```json
+{"name":"api-har","proxy":"api","enabled":true,"max_entries":1000,"max_bytes":16777216,"max_body_bytes":65536,
+ "status":{"active":true,"entries":2,"bytes":2768,"evicted":0,
+           "dropped":{"too_large":0,"budget_bodies":0,"policy_changed":0},
+           "epoch":1,"first_seq":1,"last_seq":2,"started_at":"2026-12-13T10:00:00.5Z"}}
+```
+
+- `active`: the capture is recording (`enabled`).
+- `entries` and `bytes`: what the store holds; `bytes` is snag's estimate.
+- `evicted`: entries removed to stay within `max_entries` and `max_bytes`.
+- `dropped`: `too_large` entries did not fit the store even without
+  bodies, and `policy_changed` entries were recorded under a redaction
+  that was tightened before they finished; both were lost.
+  `budget_bodies` entries were kept, without bodies, because the bodies
+  being recorded in the whole process had reached 64 MiB.
+- `epoch` grows each time a tightening empties the store.
+- `first_seq` is the sequence number of the oldest entry held (0 when
+  empty), `last_seq` the last one handed out. Sequence numbers start at 1
+  and are never reused, not even by a capture removed and added again.
+- `started_at` and `stopped_at`: when recording last started and stopped;
+  absent until then.
+
+Send only the capture back: `status` is not part of a CaptureSpec and is
+refused as an unknown field (400).
+
+**Clear.** `POST /v1/captures/{name}/clear` removes every entry;
+`?through=SEQ` removes only those with a sequence number up to `SEQ`, a
+decimal of at least 1 given once (anything else, `through=0` included,
+is a 400 on field `through`). `through` is the only query parameter: a
+query that does not parse, or that names anything else, is a 400 too,
+never a clear of everything. It records one `config` event,
+`capture NAME cleared through SEQ (N entries)` or
+`capture NAME cleared (N entries)`. `POST /v1/reset` leaves captures and
+their entries alone.
+
+**Download.** `GET /v1/captures/{name}/har` answers `200` with
+`Content-Type: application/json`,
+`Content-Disposition: attachment; filename="NAME.har"`,
+`Cache-Control: no-store` and `X-Snag-Capture-Seq`: the last sequence
+number the capture had handed out when the snapshot was taken. Pass it to
+`clear?through=` to remove exactly what was downloaded: entries recorded
+since are kept. It can be above the last entry's after clears and
+evictions; it is 0 only for a capture that never recorded anything, and
+then there is nothing to clear (a clear without `through` would remove
+entries recorded since). A download changes nothing.
+
+- Only one download runs at a time. Another waits up to 10 s, then
+  answers 503 with `Retry-After: 5`.
+- A download has no read deadline and a write deadline of 5 minutes
+  instead of `WriteTimeout`.
+- The document is written as the snapshot is encoded, not buffered.
+  Once the `200` headers are sent, a download whose capture is removed or
+  tightened meanwhile, or that is still running when the server shuts
+  down, is cut off: the connection closes before the end of the document.
+  `snag` treats any document that does not end with `]}}` and a newline
+  as failed, and so should every client. No entry ends that way (each
+  ends with its `_snag.seq`), so this also catches a document cut
+  between entries over a connection that ends cleanly, such as HTTP/1.0.
+  Never clear after a failed download.
+- Like every `/v1` request, a dashboard (cookie) download needs the
+  session key: send it in the `X-Snag-Session-Key` header. The key in the
+  URL (`session_key=`) counts only on a request with an `Upgrade` header
+  (the event stream), which a download is not.
+
+Download, then clear what was downloaded once the file is complete
+(curl fails on a cut-off transfer, `-f` on an error status):
+
+```sh
+curl -sSf -D har.headers -o api.har -H "Authorization: Bearer $TOKEN" $API/v1/captures/api-har/har &&
+  [ "$(tail -c 4 api.har)" = ']}}' ] &&
+  seq=$(tr -d '\r' < har.headers | awk 'tolower($1) == "x-snag-capture-seq:" {print $2}') &&
+  [ "$seq" -gt 0 ] &&
+  curl -sSf -X POST -H "Authorization: Bearer $TOKEN" "$API/v1/captures/api-har/clear?through=$seq"
+```
+
+From Go, `client.DownloadHAR` returns the seq only for a whole document;
+call `ClearCapture(ctx, name, seq)` after the file is stored, and only
+when the seq is above 0.
+
+`GET /v1/config` includes every capture. A Go client built before capture
+support decodes that config strictly and fails with
+`unknown field "captures"` once the config has a capture; its `State` and
+`Stats` keep working, because they ignore members they do not know.
 
 ## Examples
 
@@ -634,7 +760,7 @@ Server-to-client text frames:
 | Frame | When |
 |---|---|
 | `{"type":"event","event":{...}}` | Each event matching the filter. |
-| `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot). |
+| `{"type":"stats","stats":{...}}` | Every second (the `/v1/stats` snapshot, `captures` included). |
 | `{"type":"state","version":N,"panic":B,"panic_expires_at":T}` | At connect, and when the rule-set version, panic mode or the end of timed panic mode changes. `panic_expires_at` only while timed panic mode is on. |
 | `{"type":"dropped","n":N}` | The client was too slow and N events were lost. |
 | `{"type":"scenarios","scenarios":[...]}` | See [Scenarios](#scenarios). |
@@ -666,7 +792,7 @@ github.com/zuhef/snag/pkg/client Client.Events`).
 ## Statistics and metrics
 
 `GET /v1/stats` returns `{time, since, seq, resets, sink_dropped,
-sink_errors, proxies, rules}`. `since` is the start or the last reset;
+sink_errors, proxies, rules, captures}`. `since` is the start or the last reset;
 `resets` counts the resets since the start. `snag run` keeps whole-run
 totals across resets for its report and its expectations. Per proxy: `requests`,
 `passes`, `faults`, `conn_faults` (connection-level faults), `errors`,
@@ -682,7 +808,11 @@ answered), `mock_misses` (requests the `unmatched` response answered) and
 `mock_routes` (`mocked` by route name), each absent while 0 or empty. Refaults also count in `faults_by_action` as `retry_after_refault` and
 under the rule `_retry_after`. Per rule: `fired`,
 `by_action` and `last_fired`. Each map holds at most 4096 keys; later keys
-are counted under `_other`.
+are counted under `_other`. `captures` holds the counters of the config's
+captures by name, `{entries, bytes, evicted, dropped: {too_large,
+budget_bodies, policy_changed}}` as in a [CaptureView](#captures)'s status
+(absent when there are none; never the recorder of `snag run --har`);
+`POST /v1/reset` does not reset them.
 
 `GET /metrics` serves the same data (without `resets` and
 `requests_with_errors`) in Prometheus text format 0.0.4, with
@@ -697,6 +827,13 @@ per proxy `snag_retry_after_armed_total`,
 `snag_retry_after_honored_total`, `snag_retry_after_violations_total`,
 `snag_retry_after_refaults_total` and `snag_mock_misses_total`, and per
 proxy and route `snag_mock_responses_total`.
+Per capture, labeled `capture` (the recorder of `snag run --har` as
+`_run`), come `snag_capture_entries` and `snag_capture_bytes` (gauges),
+`snag_capture_evicted_total`, `snag_capture_dropped_total` with `reason`
+`too_large` or `policy_changed` (entries lost), and
+`snag_capture_bodies_omitted_total` (entries kept without bodies,
+`dropped.budget_bodies` in the status); a removed capture's series are
+gone at the next scrape.
 After them come the standard process gauges: `go_goroutines`,
 `go_memstats_heap_inuse_bytes`, `process_start_time_seconds` and, on Linux
 only, `process_open_fds` and `process_resident_memory_bytes`. They are

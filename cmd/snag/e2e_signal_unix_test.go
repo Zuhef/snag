@@ -114,3 +114,38 @@ func TestE2ERunSignalWhileWritingReport(t *testing.T) {
 	cmd.Env = testEnv(t.TempDir())
 	signalWhileBlocked(t, cmd)
 }
+
+// TestE2ERunSignalWhileWritingHAR checks that SIGTERM ends "snag run"
+// while it is blocked writing the --har file (here to a stdout nobody
+// reads) after the child has exited.
+func TestE2ERunSignalWhileWritingHAR(t *testing.T) {
+	bin := snagBinary(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "har.yaml")
+	if err := os.WriteFile(cfg, []byte(fmt.Sprintf(harRunCfg, "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "run", "-c", cfg, "--har", "/dev/stdout", "--", self, "-test.run=^$")
+	// 200 entries with a 1000-byte query do not fit in a pipe.
+	cmd.Env = testEnv(dir, envChild+"=env", envChildOut+"="+filepath.Join(dir, "child.txt"), envChildExit+"=0",
+		envChildHTTP+"=api:200:/a?q="+strings.Repeat("x", 1000))
+	signalWhileBlocked(t, cmd)
+}
+
+// TestE2ECaptureDownloadSignalWhileWriting checks that SIGTERM ends
+// "snag capture download -o -" blocked writing to a stdout nobody reads.
+func TestE2ECaptureDownloadSignalWhileWriting(t *testing.T) {
+	bin := snagBinary(t)
+	isolateHome(t)
+	in, _ := startMockInstance(t, captureCfg, nil)
+	for range 200 {
+		proxyGet(t, in, "api", "/a?q="+strings.Repeat("x", 1000))
+	}
+	cmd := exec.Command(bin, "capture", "download", "all", "-o", "-")
+	cmd.Env = testEnv(t.TempDir(), client.EnvAPI+"="+os.Getenv(client.EnvAPI), client.EnvToken+"="+os.Getenv(client.EnvToken))
+	signalWhileBlocked(t, cmd)
+}

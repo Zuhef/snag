@@ -323,13 +323,18 @@ func (e *Engine) SetPanicTTL(ttl time.Duration) {
 	e.rearmLocked(now, 0)
 }
 
-// CheckDeadlines reports the deadlines of cfg that Apply would refuse if
-// cfg replaced the running config now: deadlines written by that change (a
-// ttl, or an expires_at that is new or differs from the running rule's)
-// more than rules.MaxRuleTTL ahead. A deadline the running rule already
-// has is carried over and not checked. Past deadlines are not errors
-// (Apply deletes those rules). cfg is not modified.
-func (e *Engine) CheckDeadlines(cfg *rules.Config) error {
+// CheckCommit reports what Apply would refuse in a validated cfg beyond
+// Validate if cfg replaced the running config now: first captures that
+// leave no room for the run recorder's max_bytes, then deadlines written by
+// that change (a ttl, or an expires_at that is new or differs from the
+// running rule's) more than rules.MaxRuleTTL ahead. A deadline the running
+// rule already has is carried over and not checked. Past deadlines are not
+// errors (Apply deletes those rules). cfg must have defaults applied and
+// is not modified.
+func (e *Engine) CheckCommit(cfg *rules.Config) error {
+	if err := e.checkRunReserve(cfg); err != nil {
+		return err
+	}
 	_, _, err := normalizeTTL(cfg.DeepCopy(), e.cfg.Load(), e.clock.Now(), nil)
 	return err
 }

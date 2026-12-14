@@ -57,6 +57,10 @@ func (h *handler) shapeResponse(st *reqState, resp *http.Response) error {
 		}
 	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
+		if hs := st.har; hs != nil {
+			// What the client gets if the hijack works; else a 502 is recorded.
+			hs.rawStatus, hs.rawHeader, hs.upgrade = resp.StatusCode, resp.Header, true
+		}
 		return nil
 	}
 	if !hasBody(resp) {

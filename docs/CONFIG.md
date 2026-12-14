@@ -40,6 +40,7 @@ snag: bad.yaml: 5 problem(s)
 - [Presets](#presets)
 - [expect](#expect) (checks of `snag run`)
 - [scenarios](#scenarios) (timelines of rule phases)
+- [captures](#captures) (redacted HAR recording of http proxies)
 - [Limits](#limits)
 
 ## Decoding rules
@@ -58,8 +59,8 @@ snag: bad.yaml: 5 problem(s)
   mappings and `!!seq` on lists. Any other tag (`!!binary`, `!!timestamp`,
   `!!set`, `!local`, `!!python/...`), a mismatched tag (`name: !!int 8`) or a
   value its tag cannot hold (`!!int n8`) is an error naming the field.
-- `enabled` on proxies, rules and mock routes defaults to `true` when
-  omitted.
+- `enabled` on proxies, rules, mock routes and captures defaults to
+  `true` when omitted.
 - A listen address written as a bare `:port` is rewritten to
   `127.0.0.1:port`. Any other listen address needs an explicit host.
 - A document is at most 8 MiB, at most 200,000 values and 16 MiB of keys
@@ -91,6 +92,7 @@ proxies: []     # see proxies below
 rules: []       # see rules below
 retry_after: {} # optional; see retry_after below (checks clients honour Retry-After)
 expect: {}      # optional; see expect below (only snag run evaluates it)
+captures: []    # optional; see captures below (records http traffic as redacted HAR)
 ```
 
 | Field | Type | Default | Notes |
@@ -103,6 +105,7 @@ expect: {}      # optional; see expect below (only snag run evaluates it)
 | `rules` | list | `[]` | At most 1024. Evaluated in list order. |
 | `retry_after` | object | absent | Checks that clients wait as long as `Retry-After` asks. See [retry_after](#retry_after). |
 | `expect` | object | absent | What `snag run` checks when its command exits. See [expect](#expect). |
+| `captures` | list | `[]` | At most 16. Records the traffic of http proxies as redacted HAR entries. See [captures](#captures). |
 
 How the seed is used: every rule has its own random generator seeded with
 `fnv64a(seed || rule name)`, used for `percent` triggers. HTTP and gRPC
@@ -121,7 +124,7 @@ the same decisions.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `capture_bodies` | bool | `false` | HTTP only: when a body action (`truncate`, `corrupt_body`, `json_mutate`) changed a response body, the event records the body before and after (`body.before`, `body.after`). Bodies are not redacted. |
+| `capture_bodies` | bool | `false` | HTTP only: when a body action (`truncate`, `corrupt_body`, `json_mutate`) changed a response body, the event records the body before and after (`body.before`, `body.after`). Bodies are not redacted. Independent of [captures](#captures) `bodies`, which records every exchange. |
 | `max_body_bytes` | int | `4096` | Cap for each captured side, in bytes. `0..67108864` (64 MiB). `0` means the default. Retained bodies are also bounded in total (see README, Limitations): with a raised cap, older events may carry `body: {"truncated": true}` with no `before`/`after`. `GET /v1/log` answers (dashboard, TUI, `snag log`) are also limited to 32 MiB of JSON, in which bodies can take up to six times their size, so there too older events may show the placeholder. |
 | `pg_statements` | bool | `false` | Record Postgres statement text in the event `detail`, normalized: string and numeric literals become `?`, comments are dropped, whitespace is collapsed, at most 200 characters. |
 | `redis_keys` | bool | `false` | Record the first examined key of each Redis command in the event (`redis.key`), escaped (bytes outside printable ASCII, and the backslash, become `\xNN`) and cut to at most 200 bytes. Keys are your application's data. Without it, a Redis event records only the command name (`unknown` for a command snag's table does not know) and the number of keys, never an argument or a reply. |
@@ -316,14 +319,29 @@ or random values.
 | `mock.route` | The route name. |
 | `mock.hit` | The route's hit count for this request, from 1. |
 
-Credentials cannot be reflected. A header placeholder is refused for the
-headers the event log never records (`Authorization`,
-`Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and names
-containing `token`, `secret`, `key`, `auth` or `password`), and a query
-placeholder for parameters named exactly `code` or `sig`, or whose names
-contain `token`, `secret`, `key`, `auth`, `password`, `session`,
-`credential` or `signature`:
+A template cannot reflect a request header or query parameter whose
+name a capture hides by default, or a header whose URLs it redacts
+(see "What is always hidden" under [captures](#captures)). A header
+placeholder is refused for `Authorization`, `Proxy-Authorization`,
+`Cookie`, `Set-Cookie`, `Cookie2`, `Set-Cookie2`, `X-Api-Key`,
+`Sec-WebSocket-Protocol`, `From`, `Forwarded`, `X-Forwarded-For`,
+`X-Real-Ip`, `X-Client-Ip`, `True-Client-Ip`, `CF-Connecting-IP`, names
+containing `token`, `secret`, `key`, `auth`, `password`, `session`,
+`credential` or `signature`, and the headers whose URLs a capture
+redacts: `Location`, `Content-Location`, `Referer`, `X-Original-Url`,
+`X-Original-Uri`, `X-Rewrite-Url`, `X-Forwarded-Uri`,
+`X-Envoy-Original-Path`, `X-Request-Uri`, `Destination`, `Link` and
+`Refresh`. A query placeholder is refused for parameters named exactly
+`code` or `sig`, or whose names contain `token`, `secret`, `key`,
+`auth`, `password`, `session`, `credential` or `signature`. Either is a
+load error:
 `placeholder at byte 0: header "authorization" is sensitive and is never reflected`.
+The check is by name only. It does not cover a credential the client
+sends under another name, a capture's own `redact` names, values the
+upstream echoes, or values a capture hides only because it hides the
+whole URL (one over 64 KiB, or one that does not parse, such as a bad
+`Host`): a capture records what a template or the upstream copies into
+a response as sent (see [captures](#captures)).
 
 Where templates are allowed:
 
@@ -1774,6 +1792,185 @@ that only a phase enables counts once that phase has begun. A rule that
 `rules:` enables but every phase of a `--scenario` run turns off counts
 only if it is on again (the run ended) before the command exits.
 
+## captures
+
+A capture records every request and response of an http proxy, or of
+every http proxy, as a redacted HAR 1.2 entry in a bounded in-memory
+store. The oldest entries are evicted first when a store passes its
+`max_entries` or `max_bytes`.
+
+```yaml
+captures:
+  - name: api-har           # unique, [a-z0-9][a-z0-9-]{0,62}
+    proxy: api              # an http proxy of the config, or "*" for every http proxy
+    enabled: true           # false: stop recording and keep the entries
+    max_entries: 1000       # 1..100000
+    max_bytes: 16777216     # 1 MiB..128 MiB
+    bodies: false           # record request and response bodies (verbatim; see below)
+    max_body_bytes: 65536   # 1..8388608, per body
+    redact:                 # names hidden on top of the defaults below
+      headers: [x-tenant]   # header names
+      params: [user_hint]   # query and form parameter names
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | Unique among captures. |
+| `proxy` | string | required | An `http` proxy of the config, or `"*"`: every http proxy, including ones added later (with none it records nothing). gRPC, Postgres, MySQL, Redis and TCP proxies cannot be captured (`captures[0].proxy: only http proxies can be captured (proxy "db" is pg)`). A proxy named here cannot be deleted or renamed while a capture names it (`captures[i].proxy: unknown proxy "db"`). |
+| `enabled` | bool | `true` | `false` stops recording and keeps the entries recorded so far. A request already in flight when it is turned off may still be recorded. |
+| `max_entries` | int | `1000` | `1..100000`. `0` or absent means the default. |
+| `max_bytes` | int | `16777216` (16 MiB) | `1048576..134217728` (1 MiB..128 MiB). The memory the entries may take, as snag estimates it (allocator rounding can add a few percent). An entry too large for the store on its own is kept without its bodies, or dropped. `0` or absent means the default. All captures together: at most 256 MiB (`captures: total max_bytes exceeds 268435456 bytes`). |
+| `bodies` | bool | `false` | Record request and response bodies, each cut to `max_body_bytes`. |
+| `max_body_bytes` | int | `65536` (64 KiB) | `1..8388608` (8 MiB), for each body of an entry. Checked and written back even while `bodies` is `false`. `0` or absent means the default. |
+| `redact.headers` | list | `[]` | At most 64 header names (valid header field names), at most 128 bytes each. Their values are hidden on top of the defaults. |
+| `redact.params` | list | `[]` | At most 64 query and form parameter names, 1..128 bytes each once lower-cased, valid UTF-8 without control or format characters. Their values are hidden on top of the defaults. |
+
+`GET /v1/config` shows the defaults filled in, and the `redact` names
+lower-cased and trimmed, without duplicates, in the order written;
+`GET`→`PUT`→`GET` returns the same document. Names match
+case-insensitively and exactly (`x-tenant` does not hide `X-Tenant-Id`).
+
+**What is always hidden.** Redaction cannot be turned off; `redact` only
+adds names. In every entry:
+
+- Header values of `Authorization`, `Proxy-Authorization`, `Cookie`,
+  `Set-Cookie`, `Cookie2`, `Set-Cookie2`, `X-Api-Key`,
+  `Sec-WebSocket-Protocol`, the headers that name the client or its
+  address (`From`, `Forwarded`, `X-Forwarded-For`, `X-Real-Ip`,
+  `X-Client-Ip`, `True-Client-Ip`, `CF-Connecting-IP`), and every header
+  whose name contains `token`, `secret`, `key`, `auth`, `password`,
+  `session`, `credential` or `signature`, become `[redacted]`.
+- Query parameter values, and form parameter values of a recorded
+  `application/x-www-form-urlencoded` body, are hidden for `code`, `sig`
+  and every name that contains one of the words above.
+- Every cookie value is hidden; cookie names and attributes are kept.
+- URLs lose their user info and fragment. URLs in `Location`,
+  `Content-Location`, `Referer`, `X-Original-Url`, `X-Original-Uri`,
+  `X-Rewrite-Url`, `X-Forwarded-Uri`, `X-Envoy-Original-Path`,
+  `X-Request-Uri`, `Destination`, `Link` and `Refresh` are redacted as the
+  request URL is. A URL over 64 KiB, or one that does not parse, is hidden
+  whole.
+
+Secrets in URL paths and in bodies are not detected; the host and the
+URL path are not redacted (unless the whole URL is hidden, see above).
+Redaction is by name and place: a value that a mock template or the
+upstream copies into another header or into a body is recorded as sent.
+A capture's own `redact` names are not refused in mock templates,
+because captures change independently of mocks.
+
+Each side of an entry keeps at most 256 headers and 64 KiB of header
+names and values, and 128 cookies; what is cut is flagged in the entry.
+
+**Bodies.** Off by default. When on, bodies are stored as the client
+sent and received them, and are not redacted: only the parameters of an
+uncompressed form body are redacted as a query is. A
+compressed form body is not kept, and other compressed bodies are kept
+compressed. Turn `bodies` on only for traffic whose bodies carry no
+secrets (no login forms, tokens or personal data in JSON). Bodies being
+recorded share a 64 MiB budget for the whole process; when it is full, an
+entry is recorded without its bodies. `log.capture_bodies` is a different
+feature: it attaches the before and after bodies of fault-changed
+responses to events, and is independent of `bodies` here.
+
+**What an entry shows.** Each request that reaches the proxy's handler
+gets one entry, recorded when the exchange ends; requests net/http
+rejects itself (malformed, headers too large, an unsupported `Expect`)
+get none. The request is recorded as the client sent it: its headers as
+received, a trigger header included (redacted by the same rules as any
+other), and without the changes rules make to the request sent upstream.
+`Host` is part of the URL, not of the header list, and `OPTIONS *` is
+recorded with the path `/*`. net/http takes the framing headers
+(`Transfer-Encoding`, `Trailer`, and the `Content-Length` of a chunked
+request) out of the request before snag sees it, so they are not listed.
+A request body not read to its end (a mock route answered, or the client
+failed while sending it) has the declared length as `bodySize`, or `-1`
+when none was declared; with `bodies` on it also sets
+`_snag.request_body_truncated`. The response is recorded as the client
+got it, after every fault: its status, its headers as net/http sends
+them (without a `Content-Length` it refuses or a 204 or 304 cannot
+carry, nor a 304's `Content-Type`) and, as `bodySize`, the exact number
+of body bytes sent. Not recorded: the headers net/http adds while
+writing the response (`Date`, `Transfer-Encoding`, `Connection`, a
+sniffed `Content-Type`, a `Content-Length` it computes), trailers,
+the replacement of a `Connection` header that a `set_headers` rule set
+(the entry keeps the rule's value even when net/http, closing the
+connection, sends `Connection: close` or none), and
+informational (1xx) responses sent before the final one, such as an
+upstream's `103 Early Hints`; an `abort` with a 1xx status is recorded
+with that status. A dropped connection, a client gone before any
+response, or a response cut off before any of it left snag (which can
+happen when an upstream fails after its headers, before its first body
+byte) is recorded with status 0 and no response headers
+(`_snag.dropped`, `_snag.client_gone`, `_snag.upstream_error`). A client
+gone part way through the response body also sets `_snag.client_gone`,
+with the bytes it was sent as `bodySize`; net/http cancels a request
+whose client closes its side of the connection, so a client that only
+half-closes counts as gone. An upgraded connection (WebSocket) is
+recorded with its `101` and headers, `_snag.upgraded`, no body, and a
+time that covers the whole tunnel.
+
+**Changing captures.** Adding, changing or removing captures never
+restarts a listener. A change that hides more than before (a `redact`
+name added, `bodies` turned off, `max_body_bytes` lowered while `bodies`
+is on) clears that capture's entries, so nothing recorded under the
+looser settings is kept. A change that hides less keeps them, and lower
+limits evict the oldest entries. A capture is known by its name: renaming
+one removes the old capture with its entries and adds a new, empty one.
+A whole config replaced without `captures` (`snag import`,
+`PUT /v1/config`) removes every capture and its entries. Panic mode,
+`POST /v1/reset` and scenarios leave captures and their entries alone;
+during panic mode a capture records the traffic as it passes unchanged.
+
+**Getting the HAR.** Entries stay in snag's memory until a client
+downloads them: `snag capture download NAME -o FILE [--clear]`
+([CLI](CLI.md#snag-capture)) or `GET /v1/captures/{name}/har`
+([API](API.md#captures)), which also says, in `X-Snag-Capture-Seq`, how
+far the document goes, so that `POST /v1/captures/{name}/clear?through=SEQ`
+removes exactly what was downloaded. snag never writes HAR files itself,
+except the one `snag run --har FILE` writes at the end of a run. One
+download runs at a time. A download in flight when snag stops, or when its
+capture is removed or made to hide more, is cut off (the client sees an
+incomplete document, and `--clear` removes nothing).
+
+`snag run --har FILE` uses a recorder of its own that records every http
+proxy of the run and is not part of `captures`. Its `max_bytes`
+(`--har-max-bytes`, 16 MiB by default) counts against the 256 MiB total,
+so under `snag run --har` a config whose captures take more than the rest
+is refused (`captures: total max_bytes exceeds 268435456 bytes (16777216
+reserved by snag run --har)`). `snag validate` cannot know about
+`--har` and accepts such a config.
+
+**Limits of the HAR.** What the file holds, and how tools may read it:
+
+- Redaction works by header and parameter name and by place (see
+  above). Kept as sent: secrets in URL paths, bodies other than the
+  parameters of an uncompressed `application/x-www-form-urlencoded` form
+  (JSON and multipart bodies included), and URLs nested in the value of
+  another parameter.
+- A request is recorded as received, headers that trigger rules
+  included, not as a rule changed it for the upstream.
+- A `Connection` header set by a `set_headers` rule keeps the rule's value
+  even when net/http sends `Connection: close` or none.
+- Dropped connections and clients gone before any response are entries
+  with status 0. Playwright's `routeFromHAR` (checked with 1.63) replays
+  such an entry as an empty `200`.
+- Bodies are not decompressed. A compressed response body is written as
+  base64 of the compressed bytes (`"encoding": "base64"`, with a
+  `comment` naming the `Content-Encoding`), and the `Content-Encoding`
+  header is kept. Playwright's `routeFromHAR` (1.63) replays those
+  compressed bytes with that header and the page receives them still
+  compressed. A request body that is not valid UTF-8 is written as base64
+  with `"_encoding": "base64"` in `postData`, which is not part of HAR
+  1.2: other tools may read it as text.
+- A recorded form body is written as `params` without `text`.
+  Playwright's `routeFromHAR` (1.63) matches a `POST` by its body text, so
+  it does not match such an entry and treats the request as not found.
+- With `snag run --har`, requests still in flight when the command exits
+  get up to 2 seconds to finish; a request cut at that limit may be
+  missing from the file.
+- Timestamps and timings are wall-clock times, so they differ between
+  runs with the same seed.
+
 ## Limits
 
 | Limit | Value |
@@ -1801,6 +1998,13 @@ only if it is on again (the run ended) before the command exits.
 | All `mock` blocks together | 393,216 bytes (384 KiB) as compact JSON (`mock blocks exceed 393216 bytes encoded; move bodies to body_file`) |
 | `body_file` | path 1024 bytes; file 8 MiB; 256 distinct files and 64 MiB per config |
 | Mock template placeholders | 64 per response; a substituted value 1024 bytes before escaping |
+| Captures | 16 |
+| Capture `max_entries` | 1..100,000 (default 1000) |
+| Capture `max_bytes` | 1 MiB..128 MiB each (default 16 MiB); 256 MiB for all captures together |
+| Capture `max_body_bytes` | 1..8 MiB per body (default 64 KiB) |
+| Capture `redact.headers`, `redact.params` | 64 names each, 1..128 bytes per name |
+| Captured entry | 256 headers and 64 KiB of header names and values per side, 128 cookies per side (not configurable) |
+| Bodies being recorded by captures | 64 MiB for the whole process (not configurable) |
 | `retry_after.max_keys` | 1..16,384 (default 4096) |
 | `retry_after.statuses`, `key_headers` | 16 and 4 entries |
 | `retry_after.tolerance_ms` | 0..60,000 |

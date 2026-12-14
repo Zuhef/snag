@@ -103,8 +103,8 @@ func (c *Client) PutProxyYAML(ctx context.Context, name string, doc []byte) (*Pr
 }
 
 // DeleteProxy removes a proxy (DELETE /v1/proxies/{name}). It is a
-// validation error while a rule or retry_after.proxies still references
-// the proxy.
+// validation error while a rule, a capture or retry_after.proxies still
+// references the proxy.
 func (c *Client) DeleteProxy(ctx context.Context, name string) error {
 	path, err := namePath("/v1/proxies", "proxy", name)
 	if err != nil {
@@ -446,8 +446,8 @@ func (c *Client) putConfigResult(ctx context.Context, doc []byte, ct string) (*C
 // other value (a Rule, ProxySpec, *Config, map...) is JSON-encoded. The
 // server decides the kind by shape: a top-level "actions" key is a rule;
 // "phases" a scenario; "responses" a mock route; "protocol", "upstream" or
-// "listen" a proxy; anything else a config. A mock block has no such key:
-// check it with ValidateKind.
+// "listen" a proxy; anything else a config. A mock block and a capture
+// have no such key: check them with ValidateKind.
 //
 // An invalid document is not an error: check ValidateResult.OK.
 func (c *Client) Validate(ctx context.Context, doc any) (*ValidateResult, error) {

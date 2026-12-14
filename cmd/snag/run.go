@@ -3,9 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +16,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zuhef/snag/internal/api"
+	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/internal/scenario"
@@ -34,6 +39,11 @@ type runOptions struct {
 	scenarios []string
 
 	filesRoot string
+
+	// har is the HAR file of --har ("" for none).
+	har         string
+	harBodies   bool
+	harMaxBytes int64
 }
 
 // newRunCmd builds "snag run".
@@ -67,6 +77,15 @@ changes the exit status. For --fail-unfired, a rule counts as enabled
 when it was on in the rules in force (a scenario phase included) at any
 time the command could send traffic.
 
+--har FILE records every http proxy for the whole run, also those the
+command adds, as redacted HAR entries, and writes them to FILE when the
+command has exited (also when it failed or was killed). A new FILE is
+readable by its owner only. The recorder keeps the newest 100000 entries
+within --har-max-bytes (default 16777216, at most 134217728), which counts
+against the 268435456 bytes all captures may hold; --har-bodies adds the
+bodies, each cut to 65536 bytes and not redacted (except the parameters of
+an uncompressed form body).
+
 Mock responses read body_file paths from the files root: --files-root DIR,
 else the directory snag-files next to the -c file when it exists. A root
 that is a symbolic link, not a directory, world-writable, / or the home
@@ -76,7 +95,7 @@ Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
       proxy cannot measure, a refused files root, conflicting flags, a
       port in use, command not found, a --scenario that could not start, a
-      report that could not be written);
+      report or HAR file that could not be written);
   the command's own status when it is not 0 (128+N when it was killed by
       signal N);
   122 when the command exited 0 and at least one expectation FAILED;
@@ -114,6 +133,9 @@ expectations.verdict tell the cases apart.`,
 	f.StringVar(&o.inconclusive, "inconclusive", "", "policy for INCONCLUSIVE expectations: fail (exit 121) or pass (overrides expect.inconclusive)")
 	f.BoolVar(&o.noExpect, "no-expect", false, "do not evaluate the expect block")
 	f.StringSliceVar(&o.scenarios, "scenario", nil, "start this scenario of the config before the command (repeatable)")
+	f.StringVar(&o.har, "har", "", "write the HTTP traffic of the run to FILE as redacted HAR")
+	f.BoolVar(&o.harBodies, "har-bodies", false, "record bodies in the --har file (not redacted, except form parameters)")
+	f.Int64Var(&o.harMaxBytes, "har-max-bytes", rules.RunCaptureDefaultMaxBytes, "bytes of entries the --har recorder keeps (1048576..134217728)")
 	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return withCode(codeRunFailure, err) })
 	return cmd
@@ -136,6 +158,15 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	}
 	if len(o.scenarios) > maxRunScenarios {
 		return fail(fmt.Errorf("--scenario: at most %d scenarios, got %d", maxRunScenarios, len(o.scenarios)))
+	}
+	if o.har == "" && (o.harBodies || cmd.Flags().Changed("har-max-bytes")) {
+		return fail(errors.New("--har-bodies and --har-max-bytes need --har"))
+	}
+	if o.harMaxBytes < rules.MinCaptureMaxBytes || o.harMaxBytes > rules.MaxCaptureMaxBytes {
+		return fail(fmt.Errorf("--har-max-bytes must be %d..%d, got %d", rules.MinCaptureMaxBytes, rules.MaxCaptureMaxBytes, o.harMaxBytes))
+	}
+	if o.har != "" && (samePath(o.har, o.report) || samePath(o.har, o.junit)) {
+		return fail(errSameHARPath)
 	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {
@@ -194,7 +225,12 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	stopSignals := notifySignals(sigs)
 	defer stopSignals()
 
-	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root})
+	var recorder *har.CaptureConfig
+	if o.har != "" {
+		recorder = &har.CaptureConfig{Enabled: true, MaxEntries: rules.RunCaptureDefaultMaxEntries, MaxBytes: o.harMaxBytes,
+			Policy: har.NewPolicy(o.harBodies, rules.DefaultCaptureMaxBodyBytes, nil, nil)}
+	}
+	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root, runRecorder: recorder})
 	if err != nil {
 		return fail(err)
 	}
@@ -296,6 +332,24 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		code = runExitCode(code, res)
 		writeExpectSummary(cmd.ErrOrStderr(), res)
 	}
+	// Written after Close, so it holds every request the proxies
+	// finished, and before the report, which gives its exit code.
+	var harRep *harReport
+	if o.har != "" {
+		// The file can be a FIFO nobody reads: a signal must still end
+		// snag. The guard stays armed until runRun returns.
+		defer exitAfterSignal(sigs, nil)()
+		var harErr error
+		if harRep, harErr = writeRunHAR(in.eng.Captures(), o.har); harErr != nil {
+			code = codeRunFailure
+			runErr = errors.Join(runErr, harErr)
+		} else if samePath(o.har, o.report) || samePath(o.har, o.junit) {
+			// Checked again now that the HAR file exists: a dangling link
+			// in either flag resolves only now. The reports are not
+			// written, so the HAR is kept.
+			return fail(errors.Join(runErr, errSameHARPath))
+		}
+	}
 
 	rep := buildReport(reportInput{
 		seed:         seed,
@@ -310,6 +364,8 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		config:       final,
 		expectations: res,
 		scenarios:    scenarios,
+		har:          harRep,
+		captures:     captureStats(in.eng.Captures()),
 	})
 	// Nothing forwards signals any more. Writing the reports takes
 	// moments, but a report path can be a pipe or FIFO whose reader never
@@ -329,6 +385,61 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		return withCode(code, nil)
 	}
 	return nil
+}
+
+var errSameHARPath = errors.New("--har cannot name the file of --report or --junit")
+
+// samePath reports whether a and b name the same file that one write
+// would clobber with the other (b may be empty): a file that exists under
+// both names (links included), or the same path once made absolute with
+// its directory's links resolved. A shared stream (a pipe, terminal,
+// character device or socket) is not: its writes follow each other.
+func samePath(a, b string) bool {
+	if b == "" {
+		return false
+	}
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(fa, fb) && fa.Mode()&(fs.ModeNamedPipe|fs.ModeCharDevice|fs.ModeSocket) == 0
+	}
+	return resolvedPath(a) == resolvedPath(b)
+}
+
+// resolvedPath is p made absolute, with the links of its directory
+// resolved where it exists.
+func resolvedPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(dir, filepath.Base(abs))
+	}
+	return abs
+}
+
+// writeRunHAR writes the run recorder's entries to path as a HAR document
+// (a new file readable by its owner only: bodies are not redacted, except
+// the parameters of an uncompressed form body).
+func writeRunHAR(m *har.Manager, path string) (*harReport, error) {
+	snap, _ := m.Snapshot(har.RunRecorderName)
+	st, _ := m.Status(har.RunRecorderName)
+	err := writeFileAtomicFrom(path, 0o600, func(w io.Writer) error { return har.Encode(w, version, snap, snap.Valid) })
+	if err != nil {
+		return nil, fmt.Errorf("write HAR file: %w", err)
+	}
+	return &harReport{File: path, Entries: len(snap.Slots), Evicted: st.Evicted, Dropped: st.Dropped}, nil
+}
+
+// captureStats returns the counters of the config's captures.
+func captureStats(m *har.Manager) map[string]events.CaptureStats {
+	list := m.List()
+	out := make(map[string]events.CaptureStats, len(list))
+	for name, st := range list {
+		out[name] = events.CaptureStats{Entries: st.Entries, Bytes: st.Bytes, Evicted: st.Evicted, Dropped: st.Dropped}
+	}
+	return out
 }
 
 // isExitError reports whether err only says the child exited unsuccessfully.

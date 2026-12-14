@@ -55,7 +55,7 @@
 // Malformed or non-schema bodies (unknown fields, wrong types) are 400
 // with the field path. Documents that decode but fail validation are 422
 // {"error":"validation failed","field":<first>,"errors":[{"field","error"}]};
-// for endpoints that address one proxy or rule, paths are relative to that
+// for endpoints that address one proxy, rule or capture, paths are relative to that
 // object (for example "actions[0].abort.status"), for whole configs they are
 // absolute. Unknown names are 404, duplicate names 409, and an Apply whose
 // listener cannot be bound 409 with the reason.
@@ -81,6 +81,16 @@
 //	POST   /v1/proxies/{name}/mock/routes/{route}/disable  -> MockRoute
 //	POST   /v1/proxies/{name}/mock/reset                   -> VersionView (version unchanged)
 //	POST   /v1/proxies/{name}/mock/reload                  -> VersionView
+//	GET    /v1/captures              []CaptureView
+//	POST   /v1/captures              CaptureSpec (JSON or YAML) -> 201 CaptureView (409 duplicate)
+//	GET    /v1/captures/{name}       CaptureView
+//	PUT    /v1/captures/{name}       CaptureSpec (JSON or YAML; name empty or equal) -> CaptureView
+//	PATCH  /v1/captures/{name}       RFC 7396 merge patch -> CaptureView
+//	DELETE /v1/captures/{name}       204
+//	POST   /v1/captures/{name}/enable    -> CaptureView
+//	POST   /v1/captures/{name}/disable   -> CaptureView
+//	POST   /v1/captures/{name}/clear[?through=SEQ]   -> CaptureView (version unchanged)
+//	GET    /v1/captures/{name}/har   HAR 1.2 document, streamed; X-Snag-Capture-Seq (HEAD: headers only)
 //	GET    /v1/rules                 []Rule
 //	POST   /v1/rules                 Rule (JSON or YAML) -> 201 Rule (409 duplicate)
 //	GET    /v1/rules/{name}          Rule
@@ -93,7 +103,7 @@
 //	POST   /v1/reset                 -> VersionView
 //	GET    /v1/config                Config as JSON, or YAML when Accept prefers application/yaml
 //	PUT    /v1/config                whole Config, YAML or JSON by Content-Type -> VersionView
-//	POST   /v1/validate              ?kind=config|rule|proxy|scenario|mock|mock_route -> ValidateView
+//	POST   /v1/validate              ?kind=config|rule|proxy|scenario|mock|mock_route|capture -> ValidateView
 //	GET    /v1/presets               rules.PresetCatalog
 //	GET    /v1/stats                 events.Snapshot
 //	GET    /v1/log                   ?limit&proxy&rule&kind&since_seq -> LogView
@@ -102,11 +112,11 @@
 //	GET    /auth?t=<token>           303 to /#session_key=<key> with the session cookie
 //	GET    /, /assets/*              dashboard (when Options.ServeUI)
 //
-// POST and PUT of one rule or proxy take JSON or YAML, chosen by the
+// POST and PUT of one rule, proxy or capture take JSON or YAML, chosen by the
 // Content-Type as for PUT /v1/config: application/yaml, application/x-yaml,
 // text/yaml or text/x-yaml select YAML; application/json (the default
 // when there is no Content-Type) selects JSON; anything else is 415. The
-// body is the rule or proxy itself, not a config document. YAML is decoded
+// body is the object itself, not a config document. YAML is decoded
 // as strictly as the config loader decodes it (one document, no merge
 // keys, the same limits on values after alias expansion and on nesting),
 // so unknown fields and wrong types are 400 with the field path and
@@ -120,6 +130,17 @@
 // proxy without a mock member keeps the block; mock: null deletes it. A
 // mock POST, PUT, PATCH or DELETE is one commit, as above. Mock reset
 // changes no config: like panic, it leaves the version as it is.
+//
+// Capture changes are commits like proxy changes; clearing a capture's
+// entries changes no config and leaves the version. A capture view is the
+// capture plus "status", which a PUT or POST refuses (400). The HAR
+// download streams one document from a snapshot taken after waiting at
+// most HARBusyWait for the one download slot (then 503, Retry-After: 5).
+// It has a write deadline of HARWriteTimeout instead of WriteTimeout,
+// and is cut off (the connection is closed before the document ends) when
+// the capture is removed or tightened meanwhile or the server shuts down.
+// X-Snag-Capture-Seq is the snapshot's last seq; pass it to clear?through=.
+// The run recorder (_run) is not a capture here: every path answers 404.
 //
 // PATCH follows RFC 7396: objects merge, null deletes, arrays (such as
 // actions) are replaced whole, so a slider sends the full actions array.

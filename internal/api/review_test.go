@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zuhef/snag/internal/engine"
 )
 
 // A web page can fire GET /auth?t=<guess> at the API (image tags need no
@@ -133,12 +135,15 @@ func TestBoundAddressMustBeLoopback(t *testing.T) {
 // Every route except GET /auth refuses requests without valid
 // credentials, whatever the method, and never reaches a handler.
 func TestEveryRouteRequiresAuth(t *testing.T) {
-	h := newHarness(t)
+	h := newCaptureHarness(t, engine.Options{})
+	record(t, h, "web", 1, 10)
 	paths := []string{
 		"/", "/index.html", "/assets/app.js", "/assets/missing.js", "/some/spa/route", "/favicon.svg",
 		"/v1", "/v1/", "/v1/state", "/v1/proxies", "/v1/proxies/db", "/v1/rules", "/v1/rules/slow",
 		"/v1/rules/slow/enable", "/v1/rules/slow/disable", "/v1/panic", "/v1/reset", "/v1/config",
 		"/v1/validate", "/v1/presets", "/v1/stats", "/v1/log", "/v1/events", "/v1/nope",
+		"/v1/captures", "/v1/captures/api", "/v1/captures/api/enable", "/v1/captures/api/disable",
+		"/v1/captures/api/clear", "/v1/captures/api/har",
 		"/metrics", "/metrics/", "/auth/", "//auth", "/auth/x",
 	}
 	methods := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
@@ -161,7 +166,7 @@ func TestEveryRouteRequiresAuth(t *testing.T) {
 			}
 		}
 	}
-	if h.eng.Version() != before || h.eng.Panic() {
+	if h.eng.Version() != before || h.eng.Panic() || captureStatus(t, h, "api").Entries != 1 {
 		t.Fatal("unauthenticated request changed state")
 	}
 }

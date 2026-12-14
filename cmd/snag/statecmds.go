@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -192,9 +193,10 @@ by the time it is imported are dropped and listed as expired.`,
 }
 
 // writeFileAtomic writes data to path through a temporary file in the same
-// directory, so readers never see a partial file. When path exists and is
-// not a regular file (a device such as /dev/stdout, a FIFO or a symlink),
-// it is written in place instead of being replaced; on Unix that never
+// directory, so readers never see a partial file, and syncs it before the
+// rename. When path exists and is not a regular file (a device such as
+// /dev/stdout, a FIFO or a symlink), it is written in place instead of
+// being replaced; on Unix that never
 // waits for a FIFO reader and is refused unless the file is a device, the
 // process's own stdout or stderr, or a FIFO or file of the current user
 // (see openInPlace), so a FIFO another user planted in a shared directory
@@ -211,18 +213,45 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 
 // writeFileAtomicAs is writeFileAtomic for the user with uid euid.
 func writeFileAtomicAs(path string, data []byte, perm os.FileMode, euid int) error {
+	// data is all in memory, so it is not staged: a write that fails once
+	// a linked file is open leaves it partial, as for a FIFO.
+	return writeAtomic(path, perm, euid, false, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// writeFileAtomicFrom is writeFileAtomic for content that write streams:
+// the file is replaced only when write returns nil. A FIFO or device
+// written in place keeps what was written before write failed.
+func writeFileAtomicFrom(path string, perm os.FileMode, write func(io.Writer) error) error {
+	return writeFileAtomicFromAs(path, perm, os.Geteuid(), write)
+}
+
+// writeFileAtomicFromAs is writeFileAtomicFrom for the user with uid euid.
+// A regular file behind a symbolic link is written only once the whole
+// content is staged, see writeLinkedFile.
+func writeFileAtomicFromAs(path string, perm os.FileMode, euid int, write func(io.Writer) error) error {
+	return writeAtomic(path, perm, euid, true, write)
+}
+
+// writeAtomic is writeFileAtomicFromAs; stage says whether a regular file
+// behind a symbolic link is staged first.
+func writeAtomic(path string, perm os.FileMode, euid int, stage bool, write func(io.Writer) error) error {
 	fi, err := os.Lstat(path)
 	exists := err == nil
 	if exists && !fi.Mode().IsRegular() {
 		if fi.IsDir() {
 			return fmt.Errorf("%s is a directory", path)
 		}
+		if t, err := os.Stat(path); stage && err == nil && t.Mode().IsRegular() {
+			return writeLinkedFile(path, euid, write)
+		}
 		f, err := openInPlace(path, euid)
 		if err != nil {
 			return err
 		}
-		_, werr := f.Write(data)
-		return errors.Join(werr, f.Close())
+		return errors.Join(write(f), f.Close())
 	}
 	// Keep the mode only of the user's own file.
 	keepMode := exists
@@ -255,7 +284,12 @@ func writeFileAtomicAs(path string, data []byte, perm os.FileMode, euid int) err
 			return err
 		}
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
+		return err
+	}
+	// Durable before the rename: a caller may drop its own copy next
+	// (capture download --clear).
+	if err := syncFile(tmp); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -265,7 +299,55 @@ func writeFileAtomicAs(path string, data []byte, perm os.FileMode, euid int) err
 		return err
 	}
 	ok = true
+	syncDir(dir)
 	return nil
+}
+
+// syncFile flushes f to stable storage; tests replace it.
+var syncFile = (*os.File).Sync
+
+// syncDir flushes dir so that a rename into it survives a crash. Best
+// effort, as SQLite does: some systems cannot sync a directory.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// writeLinkedFile writes the regular file a symbolic link at path points
+// to (a link of the user's, or /dev/stdout redirected to a file) in place,
+// keeping the link and the file, but only once write succeeded: the
+// content is staged in a private temporary file first, so a failed or cut
+// download leaves the file as it was.
+func writeLinkedFile(path string, euid int, write func(io.Writer) error) error {
+	tmp, err := os.CreateTemp("", ".snag-stage-*") // 0600
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
+	if err := write(tmp); err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	f, err := openInPlace(path, euid)
+	if err != nil {
+		return err
+	}
+	// shortcut: the stage is in the system temp dir (it must exist, and a
+	// download of up to --max-bytes lands there, RAM on a tmpfs), and a
+	// copy that fails part way (disk full) leaves the file partial; stage
+	// beside the file if links to regular files become a common target.
+	_, err = io.Copy(f, tmp)
+	if err == nil {
+		err = syncFile(f)
+	}
+	return errors.Join(err, f.Close())
 }
 
 // createTemp creates a new file in dir whose name starts with prefix,

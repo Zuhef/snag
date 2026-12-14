@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -40,6 +41,9 @@ const (
 	DefaultMaxResponseBytes = 64 << 20
 	// MaxTokenBytes is the longest token New accepts.
 	MaxTokenBytes = MaxTokenFileBytes
+	// DefaultMaxHARBytes bounds a HAR document DownloadHAR reads unless
+	// WithMaxHARBytes says otherwise.
+	DefaultMaxHARBytes = 1 << 30
 )
 
 // Transport timeouts of the default HTTP client.
@@ -59,6 +63,7 @@ type Client struct {
 	wsc        *http.Client  // WebSocket dials (no Timeout; contexts bound them)
 	ownsTr     bool
 	maxRespLen int64
+	maxHAR     int64
 	timeout    time.Duration
 	host       string // Host header override; "" sends the base URL's host
 }
@@ -69,6 +74,7 @@ type options struct {
 	hc          *http.Client
 	timeout     time.Duration
 	maxResp     int64
+	maxHAR      int64
 	host        string
 	hostSet     bool
 }
@@ -121,6 +127,12 @@ func WithMaxResponseBytes(n int64) Option {
 	return func(o *options) { o.maxResp = n }
 }
 
+// WithMaxHARBytes bounds the HAR documents DownloadHAR reads; a larger
+// document is an error. Zero or negative means DefaultMaxHARBytes.
+func WithMaxHARBytes(n int64) Option {
+	return func(o *options) { o.maxHAR = n }
+}
+
 // New returns a Client for the control API at baseURL authenticating with
 // token. baseURL is "http://host:port" (a bare "host:port" is accepted and
 // means http). Unless WithAllowRemote is given, the scheme must be http and
@@ -162,7 +174,11 @@ func New(baseURL string, token string, opts ...Option) (*Client, error) {
 	if o.maxResp <= 0 {
 		o.maxResp = DefaultMaxResponseBytes
 	}
-	c := &Client{base: base, token: func() string { return token }, maxRespLen: o.maxResp, timeout: o.timeout, host: o.host}
+	if o.maxHAR <= 0 {
+		o.maxHAR = DefaultMaxHARBytes
+	}
+	o.maxHAR = min(o.maxHAR, math.MaxInt64-1) // DownloadHAR reads maxHAR+1
+	c := &Client{base: base, token: func() string { return token }, maxRespLen: o.maxResp, maxHAR: o.maxHAR, timeout: o.timeout, host: o.host}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if o.hc != nil {
 		hc := *o.hc
@@ -388,6 +404,8 @@ type request struct {
 	body        []byte
 	contentType string
 	accept      string
+	// stream sends the call without the REST timeout; ctx bounds it.
+	stream bool
 }
 
 // send performs req and returns the response when its status is 2xx; any
@@ -422,7 +440,11 @@ func (c *Client) send(ctx context.Context, req request) (*http.Response, error) 
 		accept = "application/json"
 	}
 	hr.Header.Set("Accept", accept)
-	resp, err := c.hc.Do(hr)
+	hc := c.hc
+	if req.stream {
+		hc = c.wsc
+	}
+	resp, err := hc.Do(hr)
 	if err != nil {
 		return nil, fmt.Errorf("snag client: %s %s: %w", req.method, req.path, redactURLError(err))
 	}

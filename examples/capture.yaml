@@ -1,0 +1,28 @@
+# Record the traffic of a proxy as redacted HAR, then download it.
+# Authorization, cookies, token-like headers and parameters are always
+# hidden; x-tenant and the tenant parameter are hidden on top. Bodies are
+# not recorded (bodies: true would record them, not redacted except the
+# parameters of an uncompressed form body).
+#
+#   python3 -m http.server 8000 --bind 127.0.0.1 &
+#   snag up -c examples/capture.yaml --no-ui
+#   curl -s -o /dev/null -H 'Authorization: Bearer abc' 'http://127.0.0.1:18093/?tenant=42'
+#   snag capture ls
+#   snag capture download api-har -o api.har --clear
+version: 1
+seed: 7
+
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18093
+    upstream: 127.0.0.1:8000
+
+captures:
+  - name: api-har
+    proxy: api                 # "*" records every http proxy
+    max_entries: 1000          # the oldest entries are evicted beyond these
+    max_bytes: 16777216
+    redact:
+      headers: [x-tenant]
+      params: [tenant]

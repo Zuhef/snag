@@ -16,6 +16,7 @@ import (
 	"github.com/zuhef/snag/internal/adapters/httpx"
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/engine"
+	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/webui"
 )
@@ -53,6 +54,10 @@ type bootOptions struct {
 	// filesRoot is the directory body_file paths are read from (nil:
 	// none). The caller opens it and closes it after the instance.
 	filesRoot *os.Root
+
+	// runRecorder, when set, records every http proxy for snag run --har
+	// (engine.Options.RunRecorder).
+	runRecorder *har.CaptureConfig
 }
 
 // instance is a running engine and control API.
@@ -70,7 +75,7 @@ func boot(ctx context.Context, o bootOptions) (*instance, error) {
 		rootPath = o.filesRoot.Name()
 	}
 	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit, OnEffective: o.onEffective,
-		FilesRoot: o.filesRoot, FilesRootPath: rootPath})
+		FilesRoot: o.filesRoot, FilesRootPath: rootPath, RunRecorder: o.runRecorder})
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +90,7 @@ func boot(ctx context.Context, o bootOptions) (*instance, error) {
 		ServeUI:     o.serveUI,
 		UI:          ui,
 		Logger:      o.logger,
+		Version:     version,
 	})
 	if err != nil {
 		return nil, errors.Join(err, eng.Close())

@@ -131,7 +131,7 @@ never restarts it. Changing a connection-level rule
 so pooled connections see it too.
 
 - CLI: `snag rule add|set|on|off|rm`, `snag preset apply`, `snag mock`,
-  `snag panic`, ...
+  `snag capture`, `snag panic`, ...
 - Terminal UI: `snag tui`
 - Web dashboard, embedded in the binary and served by `snag up`
 - REST API under `/v1` and a WebSocket event stream: [docs/API.md](docs/API.md)
@@ -178,6 +178,15 @@ that does not exist yet can be stubbed. Rules apply to mocked responses
 as to real ones, and `max_mock_misses` fails a `snag run` when requests
 found no route. See [docs/CONFIG.md](docs/CONFIG.md#mock) and
 `snag mock`.
+
+**Redacted HAR capture.** A capture records the requests and responses of
+an `http` proxy, or of every `http` proxy, as HAR 1.2 entries in a bounded
+in-memory store, with credentials always hidden (`Authorization`,
+cookies, token-like headers and query parameters, plus names you add).
+Bodies are recorded only when asked. `snag capture download NAME -o
+app.har` writes the HAR file on your machine, and `snag run --har FILE`
+records a whole CI run. See [docs/CONFIG.md](docs/CONFIG.md#captures) and
+[docs/CLI.md](docs/CLI.md#snag-capture).
 
 **Deterministic decisions.** Each rule has its own random generator seeded
 from the global `seed` and the rule name. Per-request jitter and corruption
@@ -827,7 +836,7 @@ Exit status of `snag run`:
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
 | 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
-| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, command not found, a report that could not be written |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, command not found, a report or `--har` file that could not be written |
 | 122 | the command exited 0, but at least one expectation FAILED |
 | 121 | the command exited 0, but the expectations were INCONCLUSIVE (too little traffic to decide) and the inconclusive policy (`expect.inconclusive` or `--inconclusive`) is `fail` (the default) |
 
@@ -904,6 +913,11 @@ test case per rule (skipped when the rule never fired, failed when an
 expectation required it to fire), one test case per scenario that ran
 (never failed or skipped) and one test case per other expectation.
 To replay a failing run, pass the reported seed with `--seed`.
+
+`--har FILE` records the HTTP traffic of every `http` proxy for the whole
+run as a redacted HAR file, written when the command has exited (also
+when it failed), with mode 0600 for a new file; the report then has a
+`har` field with its entry counts. See [CLI.md](docs/CLI.md#snag-run).
 
 [examples/ci.yaml](examples/ci.yaml) is a starting point. A GitHub Actions
 job that builds snag from source and runs the tests through it:
@@ -1450,6 +1464,12 @@ port is bound to `127.0.0.1`.
   directory in memory with a `tmpfs` entry
   `/var/lib/snag:uid=65532,gid=65532,mode=0700`. Both are in the example,
   commented out.
+- **HAR downloads.** Download a capture to the host with
+  `docker compose exec -T snag snag capture download NAME -o - > app.har`
+  (`-T`: no terminal, so the bytes are not changed). snag writes no HAR
+  file in the container, which suits a read-only root filesystem. The
+  shell's redirect creates `app.har` with your umask, not 0600: create it
+  private first (`umask 077`) when it may hold bodies.
 - **Upstreams.** snag in a container reaches other containers by service
   name. A service on the host's own loopback interface is not reachable as
   `127.0.0.1` from inside the container; use `host.docker.internal`
@@ -1625,6 +1645,21 @@ hosts, so its control API is locked to the local user by default.
   redacted. They can contain credentials or personal data, and they go to
   the event log, the WebSocket stream and `log.file`. The JSONL file is
   created with mode 0600.
+- **HAR capture.** Captures keep redacted HAR entries in memory only and
+  are off until you add one. Redaction cannot be turned off:
+  `Authorization`, cookies, token-like headers and query and form
+  parameters, client-address headers and URL user info are always hidden,
+  and a capture can only add names. It works by name: secrets in URL
+  paths, in bodies, or under other names are kept, and bodies (off by
+  default) are not redacted, except the parameters of an uncompressed form
+  body. A change that hides more clears the capture's entries and cuts
+  off a download in progress at the next entry: the entry being sent
+  when the change lands still goes out, and the client gets an
+  incomplete document it must discard. Downloads need the token (a
+  browser also needs the session key header, not just the cookie) and
+  are sent with `Cache-Control: no-store`. snag writes no HAR
+  file on the server; `snag capture download -o` and `snag run --har`
+  create a new file with mode 0600.
 - **Event log file.** `log.file` is created with mode 0600 and an existing
   file is narrowed to 0600. On Unix snag opens it without following a
   symbolic link and without waiting on a FIFO, and refuses to start when
@@ -1655,7 +1690,10 @@ hosts, so its control API is locked to the local user by default.
   another user, for example one planted in `/tmp` to read the secrets, is
   refused. They never wait for a FIFO reader: a FIFO nobody has opened
   for reading yet is an error, so start the reader first. The TUI export
-  refuses anything but a regular file.
+  refuses anything but a regular file. HAR files (`snag capture download
+  -o`, `snag run --har`) follow the `export -o` rules, but a file behind a
+  symbolic link is written only once the whole document is staged in the
+  system temporary directory.
 - **Mock files.** A mock response's `body_file` is read only under the
   files root: `--files-root DIR`, or else a `snag-files` directory next
   to the `-c` config. snag refuses a root that is a symbolic link, not a
@@ -1667,14 +1705,27 @@ hosts, so its control API is locked to the local user by default.
   other file under the root to whoever can reach the proxy, so keep only
   fixtures there. See [docs/CONFIG.md](docs/CONFIG.md#files-root).
 - **Mock templates.** Templated bodies and `X-*` headers can echo the
-  request's method, path, host, query parameters and headers. Sensitive
-  header and parameter names (the redaction list above, and parameters
-  named `code` or `sig` or containing `session`, `credential` or
-  `signature`) are refused when the route is added. Values are escaped
-  for JSON; in plain text, event streams and headers, `<`, `>`, `&` and
+  request's method, path, host, query parameters and headers. When a
+  route is added, a placeholder is refused for every header and
+  parameter whose name a HAR capture hides by default, and for the
+  headers whose URLs it redacts: the redaction list above, also
+  `Cookie2`, `Set-Cookie2`, `Sec-WebSocket-Protocol`, `From`,
+  `Forwarded`, the client-address headers (`X-Forwarded-For`,
+  `X-Real-Ip`, `X-Client-Ip`, `True-Client-Ip`, `CF-Connecting-IP`),
+  names containing `session`, `credential` or `signature`, the URL
+  headers (`Location`, `Content-Location`, `Referer`, `X-Original-Url`,
+  `X-Original-Uri`, `X-Rewrite-Url`, `X-Forwarded-Uri`,
+  `X-Envoy-Original-Path`, `X-Request-Uri`, `Destination`, `Link`,
+  `Refresh`), and parameters named `code` or `sig` or containing
+  `token`, `secret`, `key`, `auth`, `password`, `session`, `credential`
+  or `signature`. The check is by name, so it does not cover a credential
+  sent under another name, a capture's own `redact` names, values the
+  upstream echoes, or values hidden only because the whole URL is hidden
+  (see [captures](docs/CONFIG.md#captures)). Values are escaped for
+  JSON; in plain text, event streams and headers, `<`, `>`, `&` and
   quotes become U+FFFD and control characters are removed, and templates
   are refused for HTML and other content types, so a templated mock does
-  not reflect credentials or markup.
+  not inject markup.
 - **Signals.** Client commands such as `snag export` cancel their request
   on SIGINT or SIGTERM, and `snag run` forwards them to its command. When
   a client command, or `snag run` after its command has exited, is still
@@ -1684,10 +1735,10 @@ hosts, so its control API is locked to the local user by default.
 - **Terminal output.** Rule and proxy fields, preset text and captured
   traffic can contain terminal control characters. The CLI replaces
   control and format characters with `?` in tables and text lines, the
-  TUI strips them, YAML output (`rule get`, `mock get`, `export`,
-  `mock export`) escapes control characters, and `--json` output
-  (`rule ls`, `rule get`, `mock ls`, `mock get`, `proxy ls`,
-  `preset ls`, `log`) writes DEL, the C1 controls U+0080-U+009F (8-bit CSI
+  TUI strips them, YAML output (`rule get`, `mock get`, `capture get`,
+  `export`, `mock export`) escapes control characters, and `--json` output
+  (`rule ls`, `rule get`, `mock ls`, `mock get`, `capture ls`,
+  `capture get`, `proxy ls`, `preset ls`, `log`) writes DEL, the C1 controls U+0080-U+009F (8-bit CSI
   and OSC) and format characters such as bidi overrides as `\uXXXX`
   escapes, so printing it cannot send escape sequences to the terminal.
   Tools that decode the JSON, such as `jq -r`, print the decoded
@@ -2050,6 +2101,13 @@ loopback API instead.
   request body or query string; a mock never reads the request body.
   A fixture file is read again only when its route is added or its
   responses change, or on `snag mock reload`.
+- HAR capture records `http` proxies only. A mocked request's body is
+  never read, so its entry has none. Bodies are not decompressed:
+  compressed ones are written as base64 of the compressed bytes. Timings
+  are coarse (`send` is always 0) and a WebSocket is one entry, written
+  when it closes. Dropped connections are entries with status 0, which
+  replay tools may serve as an empty 200. See the limits in
+  [docs/CONFIG.md](docs/CONFIG.md#captures).
 - Requests that Go's HTTP server rejects before snag's handler runs
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
   the server and produce no event.
@@ -2431,8 +2489,9 @@ is not supported.
 HTTPS interception, no TLS from Redis clients, and TLS from MySQL clients
 only relayed untouched with `client_tls: passthrough`), has no ramps that move a
 fault parameter step by step within a scenario phase, no scenario views in
-the terminal UI or the dashboard (use `snag scenario`), no record and
-replay, no frame-level WebSocket faults, no per-message faults inside gRPC
+the terminal UI or the dashboard (use `snag scenario`), HAR capture but
+no HAR replay, spy or diff modes, no capture views in the terminal UI or
+the dashboard (use `snag capture`), no frame-level WebSocket faults, no per-message faults inside gRPC
 streams, no Redis Cluster or Sentinel support, no OpenTelemetry export and
 no kernel-level packet loss.
 
@@ -2457,6 +2516,7 @@ internal/sqllex/mysql/    MySQL statement lexer: normalized text, fingerprints, 
 internal/engine/          runtime: config, rule set swaps, proxies, events, Postgres, Redis and MySQL fault bridges
 internal/safefile/        reads mock fixture files confined to the files root (no symlinks out, no FIFOs, size cap)
 internal/redact/          names of headers and query parameters that carry credentials
+internal/har/             HAR capture: bounded entry stores, redaction policies, streaming HAR 1.2 encoder (harcheck/: strict checker for tests)
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
 internal/webui/           embedded dashboard build (dist/)

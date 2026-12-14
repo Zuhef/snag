@@ -13,6 +13,7 @@ import (
 	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/events"
+	"github.com/zuhef/snag/internal/redact"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -25,7 +26,7 @@ func TestExamplesValidate(t *testing.T) {
 		t.Fatalf("expected the example configs, found %v", files)
 	}
 	root := filepath.Join("..", "..", "examples", "snag-files")
-	for _, want := range []string{"mock-api.yaml", "partial-mock.yaml", "llm-stream-mock.yaml"} {
+	for _, want := range []string{"mock-api.yaml", "partial-mock.yaml", "llm-stream-mock.yaml", "capture.yaml"} {
 		if _, err := os.Stat(filepath.Join("..", "..", "examples", want)); err != nil {
 			t.Errorf("example %s: %v", want, err)
 		}
@@ -42,6 +43,19 @@ func TestExamplesValidate(t *testing.T) {
 			}
 			if _, err := rules.Compile(cfg, 1); err != nil {
 				t.Fatalf("compile: %v", err)
+			}
+			// A redact name an example adds must not be hidden already.
+			for _, c := range cfg.Captures {
+				for _, h := range c.Redact.Headers {
+					if redact.IsSensitiveHARHeader(h) {
+						t.Errorf("capture %s: header %s is always hidden", c.Name, h)
+					}
+				}
+				for _, p := range c.Redact.Params {
+					if redact.IsSensitiveParam(p) {
+						t.Errorf("capture %s: parameter %s is always hidden", c.Name, p)
+					}
+				}
 			}
 			r := runCLI(t, "validate", "-c", f, "--files-root", root)
 			if r.code != 0 || !strings.Contains(r.stdout, ": ok (") {

@@ -451,7 +451,7 @@ func TestAPIValidateKinds(t *testing.T) {
 			t.Fatalf("kind %q %s: %d %s; want %s", c.kind, c.doc, code, body, c.want)
 		}
 	}
-	if code, body := h.do("POST", "/v1/validate?kind=capture", js, `{}`); code != 400 || !strings.Contains(body, `"field":"kind"`) {
+	if code, body := h.do("POST", "/v1/validate?kind=bogus", js, `{}`); code != 400 || !strings.Contains(body, `"field":"kind"`) {
 		t.Fatalf("unknown kind: %d %s", code, body)
 	}
 }
