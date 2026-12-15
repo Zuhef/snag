@@ -50,7 +50,7 @@ upstream):
 |---|---|---|
 | `http` | HTTP/1.x, plaintext or HTTPS with the local CA (`tls.client: terminate`) | HTTP/1.1, plaintext or TLS |
 | `grpc` | HTTP/2 cleartext (h2c, prior knowledge), or HTTP/2 over TLS with the local CA | h2c, or HTTP/2 over TLS |
-| `pg` | Postgres wire protocol, plaintext (`client_tls: deny`), TLS terminated with the local CA after the client's SSL request (`client_tls: terminate`), or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
+| `pg` | Postgres wire protocol, plaintext (`client_tls: deny`), TLS terminated with the local CA after the client's SSL request or when the client starts with TLS (`client_tls: terminate`), or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `redis` | RESP2 and RESP3, plaintext or TLS with the local CA (`tls.client: terminate`) | plaintext or TLS |
 | `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `tcp` | any TCP stream | plaintext or TLS |
@@ -781,7 +781,10 @@ such a proxy are rejected. `passthrough` cannot be combined with
 `tls: { cert_names: [localhost, 127.0.0.1] }`, snag answers the client's
 SSL request with "yes", terminates its TLS with a certificate from the
 local CA (see [Local CA](#local-ca)) and still sees every statement, so
-rules work as on a plaintext session. Clients that do not ask for TLS
+rules work as on a plaintext session. A client that starts with TLS
+right away (direct TLS, PostgreSQL 17's `sslnegotiation=direct`) is
+terminated the same way; it must offer ALPN `postgresql`, as with
+PostgreSQL. Clients that do not ask for TLS
 keep working in plaintext on the same proxy (but see the SCRAM note
 below with `tls.upstream`). With psql, after
 `snag cert export -o snag-ca.pem`:
@@ -797,10 +800,13 @@ statement event (`pass` or `fault`), startup `fault` and `error` event
 of a TLS session carries `tls`; `conn_open` and `conn_close` do not.
 SCRAM-SHA-256 works with `channel_binding=disable` and with the default
 `prefer` while snag reaches the server in plaintext; with
-`tls: { upstream: true }` as well, channel binding fails, so set
-`channel_binding=disable` on the client (snag logs a warning at start),
-and a libpq client that reaches snag in plaintext cannot log in at all.
-Client TLS was tested with psql 16 (libpq) and pgx. See
+`tls: { upstream: true }` as well, channel binding fails
+(`SCRAM channel binding check failed`), so set
+`channel_binding=disable` on the client (snag logs a warning at start
+and explains each such failure in an `error` event), and a libpq client
+that reaches snag in plaintext cannot log in at all.
+Client TLS was tested with psql 16 (libpq) and pgx; direct TLS with pgx
+and Go's TLS client (psql 16 cannot ask for it). See
 [Postgres client TLS](docs/CONFIG.md#postgres-client-tls) for every
 `sslmode` and the channel binding cases.
 
@@ -884,7 +890,8 @@ session, so rules see the decrypted requests, and presents a
 certificate for the proxy's `cert_names` issued by a local certificate
 authority. A `pg` proxy does the same with
 `pg: { client_tls: terminate }` (and `tls: { cert_names: [...] }`) for
-clients that send Postgres's SSL request; see [Pointing an application
+clients that send Postgres's SSL request or start with TLS right away
+(PostgreSQL 17's `sslnegotiation=direct`); see [Pointing an application
 at snag](#pointing-an-application-at-snag). You create that CA once
 (see [Local CA](#local-ca)), or start snag with `--ephemeral-ca` for one
 that lives only in memory (see [Ephemeral CA](#ephemeral-ca)); snag
@@ -975,7 +982,7 @@ protocol (ALPN) per proxy:
 |---|---|---|
 | `http` | `http/1.1` | A client that offers `h2` and `http/1.1` (browsers, curl, Go) gets HTTP/1.1, and so does one that offers no ALPN. One that offers only `h2` fails the handshake. |
 | `grpc` | `h2` | gRPC clients with TLS credentials (grpc-go `credentials.NewClientTLSFromCert`). A client that does not speak HTTP/2 is refused. |
-| `pg` | `postgresql` | psql 16 sends no ALPN after the SSL request and is accepted; a client that offers ALPN (libpq 17 and later, for example) must offer `postgresql`. Direct TLS (PostgreSQL 17 `sslnegotiation=direct`) is not supported yet. |
+| `pg` | `postgresql` | After the SSL request, psql 16 sends no ALPN and is accepted, and a client that offers ALPN must offer `postgresql`. A client that starts with TLS right away (PostgreSQL 17 `sslnegotiation=direct`) must offer `postgresql`; one that offers no ALPN is closed after the handshake with one `error` event. |
 | `redis` | none | `rediss://` URLs and `redis-cli --tls --cacert <root.pem>`, connecting with a name listed in `cert_names`. The ALPN a client offers is ignored. |
 
 WebSockets (`wss://`) and event streams work over HTTPS as over plaintext.
@@ -2166,8 +2173,12 @@ hosts, so its control API is locked to the local user by default.
   `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` or any header
   whose name contains `token`, `secret`, `key`, `auth` or `password`. Paths
   are logged without their query string. For Postgres, only the `user` and
-  `database` startup parameters are recorded, password and SASL messages
-  are never inspected, and statement text is recorded only with
+  `database` startup parameters are recorded, passwords and SASL data are
+  never inspected (on a session whose client TLS snag terminated, it
+  reads the code of each authentication message from the server, the
+  mechanism names it offers in AuthenticationSASL and the SQLSTATE of an
+  error before login, to explain a channel binding failure), and
+  statement text is recorded only with
   `log.pg_statements: true` (normalized: literals replaced by `?`, at most
   200 characters). For Redis, events record the command name of a command
   snag's table knows and `unknown` for anything else, so a secret sent as
@@ -2324,13 +2335,18 @@ hosts, so its control API is locked to the local user by default.
   - Only TLS 1.2 and 1.3 are accepted, TLS 1.2 only with ECDHE-ECDSA
     suites with AES-GCM or ChaCha20-Poly1305. Each protocol offers only
     its own application protocol (ALPN), and a client that offers only
-    other ones fails the handshake; `redis` proxies offer none.
+    other ones fails the handshake; `redis` proxies offer none. A `pg`
+    client that offers no ALPN is accepted after the SSL request; with
+    direct TLS it is closed after the handshake, as PostgreSQL does.
   - A `pg` proxy that terminates TLS refuses bytes that arrive together
     with a client's SSL request (`FATAL 08P01 received unencrypted data
     after encryption request`, no handshake); bytes that arrive after it
     are taken as the start of the TLS handshake, which then fails. The
     session after the handshake is read only through TLS, so plaintext
     injected ahead of the handshake is never taken as encrypted data.
+    With direct TLS the bytes snag holds before the handshake are the
+    client's own ClientHello, which goes to the handshake; anything that
+    follows it is read only as TLS.
   - On `http` and `grpc` proxies, client certificates
     (`tls.client_auth: optional` or `require`) are checked by Go's TLS
     library alone: `require` uses `RequireAndVerifyClientCert` and
@@ -2600,7 +2616,13 @@ used the published password `snagtest` and `/var/tmp/snag-pg`, is refused:
 stop that server (`SNAG_PG_DIR=/var/tmp/snag-pg scripts/pg-test-server.sh
 stop`) and delete the directory. `scripts/integration.sh` takes the DSN
 from the script, not from whatever listens on the port, and stops a server
-it started when the tests end.
+it started when the tests end. With `SNAG_PG_TLS=1` the script starts the
+server with TLS, for tests of TLS between snag and the server, using a
+throwaway self-signed certificate it makes with openssl in the data
+directory (key mode 0600) and removes on `stop`. `scripts/integration.sh`
+starts its server that way when openssl is installed; those tests skip
+against a server without TLS (one already running without it is kept,
+and the script prints a line saying they are `SKIPPED`).
 
 `scripts/redis-test-server.sh` does the same for Redis: a random password
 per data directory (kept in owner-only files, passed to `redis-cli` in
@@ -2982,23 +3004,25 @@ loopback API instead.
 - With `client_tls: terminate` and `tls.upstream: true`, SCRAM channel
   binding cannot work: the client binds to snag's certificate and the
   server checks its own, so `channel_binding=prefer` (the default) and
-  `require` fail. Set `channel_binding=disable` on the client, or let
-  snag reach the server without TLS.
+  `require` fail with `SCRAM channel binding check failed`. Set
+  `channel_binding=disable` on the client, or let snag reach the server
+  without TLS. snag explains each such failure in one `error` event.
 - With `tls.upstream: true` and a server that uses SCRAM, a libpq client
   that reaches snag in plaintext fails whatever its `channel_binding`
   (`server offered SCRAM-SHA-256-PLUS authentication over a non-SSL
-  connection`), with `client_tls: deny` as with `terminate`; pgx logs
+  connection`; with `channel_binding=require`: `channel binding
+  required, but SSL not in use`), with `client_tls: deny` as with `terminate`; pgx logs
   in with `channel_binding=disable` or `prefer` (with `require` it
   fails: `channel binding required but channel binding data is not
   available`). Switch the proxy to `client_tls: terminate` and connect
   with TLS and `channel_binding=disable`, or let snag reach the server
   without TLS.
-- On `deny` and `terminate` proxies, direct TLS (PostgreSQL 17 clients
-  with `sslnegotiation=direct`) is not supported yet: snag answers the
-  ClientHello with `FATAL 08P01 invalid startup packet length` and
-  closes, so the client reports a failed TLS handshake. Clients must
-  send an SSLRequest first, as every client does by default. With
-  `passthrough` it is relayed to the server like any other bytes.
+- Direct TLS (PostgreSQL 17 clients with `sslnegotiation=direct`) needs
+  `client_tls: terminate` (or `passthrough`, which relays it to the
+  server). On a `deny` proxy snag answers the ClientHello with
+  `FATAL 08P01 invalid startup packet length` and closes, so the client
+  reports a failed TLS handshake. Direct TLS was tested with pgx and
+  Go's TLS client; libpq 17 was not tested.
 - Client certificates are not supported yet on `pg` proxies that
   terminate TLS (`tls.client_auth: optional` or `require`,
   `tls.client_ca_file` are refused).

@@ -44,7 +44,9 @@ const sqlstateAdminShutdown = "57P01"
 // snag terminated, the statement, startup fault and error events this
 // handler emits carry event.tls (the proxy's connection events do not); a
 // failed client handshake produces one error event with its class only,
-// or none for a probe.
+// or none for a probe. A login on such a connection that the server
+// refuses because SCRAM channel binding cannot pass the termination
+// produces one error event that says so (the relay's error text).
 type pgHandler struct {
 	env    *adapter.Env
 	relay  *pg.Relay

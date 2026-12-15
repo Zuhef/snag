@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -373,6 +374,70 @@ func TestPGTestServerScript(t *testing.T) {
 		}
 	})
 
+	t.Run("tls mode", func(t *testing.T) {
+		if _, err := exec.LookPath("openssl"); err != nil {
+			t.Skip("openssl not found")
+		}
+		r := newScriptRig(t)
+		pg := filepath.Join(r.dir, "pg")
+		crt, key := filepath.Join(pg, "server.crt"), filepath.Join(pg, "server.key")
+		starts := func() []string {
+			var l []string
+			for _, s := range strings.Split(r.stubLog(), "\n") {
+				if strings.HasPrefix(s, "pg_ctl ") && strings.HasSuffix(s, " start") {
+					l = append(l, s)
+				}
+			}
+			return l
+		}
+		// Without SNAG_PG_TLS nothing about TLS changes.
+		plain, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg), "start")
+		if code != 0 || strings.Contains(strings.Join(starts(), ""), "ssl") {
+			t.Fatalf("default start: exit %d\n%s\n%s", code, plain, r.stubLog())
+		}
+		if _, err := os.Stat(crt); err == nil {
+			t.Fatal("default start made a certificate")
+		}
+		// A TLS start does not take over a server running without TLS.
+		if out, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg, "SNAG_PG_TLS=1"), "start"); code == 0 || !strings.Contains(out, "runs without TLS") {
+			t.Fatalf("TLS start over a plaintext server: exit %d\n%s", code, out)
+		}
+		if _, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg), "stop"); code != 0 {
+			t.Fatal("stop")
+		}
+
+		out, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg, "SNAG_PG_TLS=1"), "start")
+		if code != 0 || out != plain {
+			t.Fatalf("TLS start: exit %d, %q; want the DSN %q", code, out, plain)
+		}
+		l := starts()
+		if len(l) != 2 || !strings.Contains(l[1], "-c ssl=on -c ssl_cert_file='"+crt+"' -c ssl_key_file='"+key+"' -c password_encryption=scram-sha-256") {
+			t.Fatalf("pg_ctl start lines:\n%s", strings.Join(l, "\n"))
+		}
+		if m, _ := modeOf(t, key); m.Perm() != 0o600 {
+			t.Fatalf("key mode %v, want 0600", m)
+		}
+		if b, err := os.ReadFile(key); err != nil || !strings.Contains(string(b), "PRIVATE KEY") || strings.Contains(r.stubLog(), "PRIVATE KEY") {
+			t.Fatalf("key: %v, or key material on a command line", err)
+		}
+		if b, err := exec.Command("openssl", "x509", "-in", crt, "-noout", "-ext", "subjectAltName").CombinedOutput(); err != nil ||
+			!strings.Contains(string(b), "DNS:localhost") || !strings.Contains(string(b), "IP Address:127.0.0.1") {
+			t.Fatalf("certificate names: %v\n%s", err, b)
+		}
+		// A second TLS start keeps the running server and its certificate.
+		if out2, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg, "SNAG_PG_TLS=1"), "start"); code != 0 || out2 != out || len(starts()) != 2 {
+			t.Fatalf("second TLS start: exit %d %q", code, out2)
+		}
+		if _, code := r.run("pg-test-server.sh", r.env("SNAG_PG_DIR="+pg), "stop"); code != 0 {
+			t.Fatal("stop")
+		}
+		for _, f := range []string{crt, key} {
+			if _, err := os.Lstat(f); !os.IsNotExist(err) {
+				t.Fatalf("%s left after stop: %v", f, err)
+			}
+		}
+	})
+
 	t.Run("symlink refused", func(t *testing.T) {
 		r := newScriptRig(t)
 		victim := filepath.Join(r.dir, "victim")
@@ -498,9 +563,11 @@ func TestPGTestServerScript(t *testing.T) {
 }
 
 // TestIntegrationScript checks that scripts/integration.sh takes the DSN
-// (with its random password) from pg-test-server.sh, stops a server it
-// started when the suite ends, leaves one it did not start running, and
-// passes on the exit status of go test.
+// (with its random password) from pg-test-server.sh, starts that server
+// with TLS, says the tests of TLS to the server are SKIPPED when the server
+// it reuses has none, stops a server it started when the suite
+// ends, leaves one it did not start running, and passes on the exit status
+// of go test.
 func TestIntegrationScript(t *testing.T) {
 	t.Run("starts and stops its own server", func(t *testing.T) {
 		r := newScriptRig(t)
@@ -524,6 +591,11 @@ func TestIntegrationScript(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(pg, "data", "stub-running")); err == nil {
 			t.Fatalf("server still running after the suite:\n%s", log)
 		}
+		// The server it starts has TLS, so the tests of TLS between snag
+		// and the server run.
+		if _, err := exec.LookPath("openssl"); err == nil && (!strings.Contains(log, "-c ssl=on") || strings.Contains(out, "SKIPPED")) {
+			t.Fatalf("no TLS server started:\n%s\n%s", log, out)
+		}
 	})
 
 	t.Run("leaves a running server alone", func(t *testing.T) {
@@ -534,7 +606,8 @@ func TestIntegrationScript(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("start: exit %d\n%s", code, out)
 		}
-		if out2, code := r.run("integration.sh", env); code != 0 {
+		out2, code := r.run("integration.sh", env)
+		if code != 0 {
 			t.Fatalf("integration.sh: exit %d\n%s", code, out2)
 		}
 		if dsn, _ := os.ReadFile(r.dsnFile); string(dsn) != strings.TrimSpace(out) {
@@ -542,6 +615,11 @@ func TestIntegrationScript(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(pg, "data", "stub-running")); err != nil {
 			t.Fatalf("integration.sh stopped a server it did not start:\n%s", r.stubLog())
+		}
+		// That server has no TLS: the script says the tests that need it skip.
+		if !strings.Contains(out2, "integration.sh: Postgres tests of TLS between snag and the server SKIPPED") ||
+			len(regexp.MustCompile(`(?m)^pg_ctl .* start$`).FindAllString(r.stubLog(), -1)) != 1 {
+			t.Fatalf("no SKIPPED line, or a second start:\n%s\n%s", out2, r.stubLog())
 		}
 	})
 

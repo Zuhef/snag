@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,6 +94,12 @@ func TestPGClientTLSUpstreamTLSWarning(t *testing.T) {
 // root of its CA.
 func pgTLSEngine(t *testing.T, ruleYAML string, grace time.Duration) (*Engine, *x509.CertPool) {
 	t.Helper()
+	return pgTLSEngineWith(t, "", ruleYAML, grace)
+}
+
+// pgTLSEngineWith is pgTLSEngine with extra fields for the proxy's tls block.
+func pgTLSEngineWith(t *testing.T, tlsExtra, ruleYAML string, grace time.Duration) (*Engine, *x509.CertPool) {
+	t.Helper()
 	dsn := os.Getenv("SNAG_TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("SNAG_TEST_PG_DSN not set (scripts/pg-test-server.sh start)")
@@ -103,8 +111,8 @@ func pgTLSEngine(t *testing.T, ruleYAML string, grace time.Duration) (*Engine, *
 	doc := fmt.Sprintf(`
 seed: 9
 proxies:
-  - {name: db, protocol: pg, listen: "127.0.0.1:0", upstream: %q, pg: {client_tls: terminate}, tls: {cert_names: [localhost, 127.0.0.1]}}
-`, net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))))
+  - {name: db, protocol: pg, listen: "127.0.0.1:0", upstream: %q, pg: {client_tls: terminate}, tls: {cert_names: [localhost, 127.0.0.1]%s}}
+`, net.JoinHostPort(cfg.Host, strconv.Itoa(int(cfg.Port))), tlsExtra)
 	if ruleYAML != "" {
 		doc += "rules:\n" + ruleYAML
 	}
@@ -360,5 +368,264 @@ proxies:
 				t.Fatalf("connection cut after %s, before the grace", d)
 			}
 		})
+	}
+}
+
+// clientHelloBytes returns the first record of a TLS client that offers
+// ALPN postgresql for localhost: its ClientHello.
+func clientHelloBytes(t *testing.T) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go func() {
+		_ = tls.Client(a, &tls.Config{ServerName: "localhost", NextProtos: []string{"postgresql"}}).Handshake()
+	}()
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(b, hdr); err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
+	if _, err := io.ReadFull(b, body); err != nil {
+		t.Fatal(err)
+	}
+	return append(hdr, body...)
+}
+
+// TestPGClientTLSDirectThroughEngine: a client that starts TLS without an
+// SSLRequest (direct TLS) gets a session when it offers ALPN postgresql:
+// pgx with sslnegotiation=direct runs statements, a statement fault and a
+// cancel through it, and so does a plain crypto/tls client; their events
+// carry event.tls with ALPN postgresql.
+// A client that offers no ALPN, or only h2, gets one classified error
+// event; a probe gets none.
+func TestPGClientTLSDirectThroughEngine(t *testing.T) {
+	checkGoroutines(t)
+	e, pool := pgTLSEngine(t, `
+  - {name: tls-fault, proxy: db, match: {statement: snag_direct_fault}, actions: [{pg_error: {preset: serialization_failure}}]}
+`, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	info, _ := e.CAInfo()
+	root := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(root, []byte(info.RootPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up, err := pgx.ParseConfig(os.Getenv("SNAG_TEST_PG_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(up.User, up.Password), Host: status(t, e, "db").Addr, Path: "/" + up.Database,
+		RawQuery: url.Values{"sslnegotiation": {"direct"}, "sslmode": {"verify-full"}, "sslrootcert": {root}}.Encode()}
+	cfg, err := pgx.ParseConfig(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// verify-full against 127.0.0.1 sends no SNI; name the server instead.
+	cfg.TLSConfig.ServerName = "localhost"
+	cfg.Fallbacks = nil
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	if cs := c.PgConn().Conn().(*tls.Conn).ConnectionState(); cs.NegotiatedProtocol != "postgresql" {
+		t.Fatalf("ALPN %q", cs.NegotiatedProtocol)
+	}
+	if _, err := c.Exec(ctx, "SELECT 1 AS snag_direct_pass"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Exec(ctx, "SELECT 1 AS snag_direct_fault")
+	wantSQLState(t, err, "40001")
+	// pgx sends its CancelRequest over direct TLS too; only a delivered
+	// one yields 57014.
+	time.AfterFunc(300*time.Millisecond, func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		_ = c.PgConn().CancelRequest(cctx)
+	})
+	_, err = c.Exec(ctx, "SELECT pg_sleep(10)")
+	wantSQLState(t, err, "57014")
+	// A plain crypto/tls client conn, handshaken by hand, under pgx.
+	rc, err := pgx.ParseConfig(os.Getenv("SNAG_TEST_PG_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Fallbacks, rc.TLSConfig = nil, nil
+	rc.DialFunc = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		c, err := d.DialContext(ctx, network, status(t, e, "db").Addr)
+		if err != nil {
+			return nil, err
+		}
+		tc := tls.Client(c, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{"postgresql"}})
+		if err := tc.HandshakeContext(ctx); err != nil {
+			c.Close()
+			return nil, err
+		}
+		return tc, nil
+	}
+	raw, err := pgx.ConnectConfig(ctx, rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close(context.Background())
+	if _, err := raw.Exec(ctx, "SELECT 2 AS snag_direct_raw"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(ctx, "SELECT 2 AS snag_direct_fault")
+	wantSQLState(t, err, "40001")
+	waitFor(t, "statement events", func() bool { return len(dbEvents(e, events.KindPass)) == 3 && len(dbEvents(e, events.KindFault)) == 2 })
+	for _, ev := range append(dbEvents(e, events.KindPass), dbEvents(e, events.KindFault)...) {
+		if ev.TLS == nil || ev.TLS.Version != "1.3" || ev.TLS.ALPN != "postgresql" || ev.TLS.SNI != "localhost" {
+			t.Fatalf("%s event: tls %+v", ev.Kind, ev.TLS)
+		}
+	}
+
+	const want = "client TLS handshake failed: no common application protocol (ALPN) (sni=localhost)"
+	for i, alpn := range [][]string{nil, {"h2"}} {
+		raw := dial(t, status(t, e, "db").Addr)
+		tc := tls.Client(raw, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: alpn})
+		err := tc.Handshake()
+		if alpn == nil {
+			if err != nil {
+				t.Fatalf("no ALPN: %v", err)
+			}
+			if b, err := io.ReadAll(tc); len(b) != 0 || err != nil {
+				t.Fatalf("no ALPN: read %q %v after the handshake", b, err)
+			}
+		} else if err == nil {
+			t.Fatal("h2 only: handshake succeeded")
+		}
+		waitFor(t, "ALPN error", func() bool { return len(dbEvents(e, events.KindError)) == i+1 })
+		if ev := dbEvents(e, events.KindError)[i]; ev.Detail != want || ev.ConnID == 0 || ev.TLS != nil {
+			t.Fatalf("ALPN %q: event %+v", alpn, ev)
+		}
+	}
+
+	// Every session handled, then a probe: its conn_close comes after any
+	// event of its handler.
+	c.Close(ctx)
+	raw.Close(ctx)
+	settled := func() bool { return len(dbEvents(e, events.KindConnOpen)) == len(dbEvents(e, events.KindConnClose)) }
+	waitFor(t, "sessions closed", settled)
+	opens := len(dbEvents(e, events.KindConnOpen))
+	dial(t, status(t, e, "db").Addr).Close()
+	waitFor(t, "probe closed", func() bool { return len(dbEvents(e, events.KindConnOpen)) > opens && settled() })
+	if errs := dbEvents(e, events.KindError); len(errs) != 2 {
+		t.Fatalf("error events %+v", errs)
+	}
+}
+
+// TestPGStalledDirectHandshakeShutdown: closing the engine does not wait
+// out the shutdown grace for a direct TLS client that stalls after its
+// ClientHello.
+func TestPGStalledDirectHandshakeShutdown(t *testing.T) {
+	checkGoroutines(t)
+	e, _ := pgTLSEngine(t, "", 5*time.Second)
+	c := dial(t, status(t, e, "db").Addr)
+	if _, err := c.Write(clientHelloBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	// The ServerHello shows the handshake is running.
+	if _, err := io.ReadFull(c, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	e.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Close took %s with a stalled direct handshake", d)
+	}
+	if errs := dbEvents(e, events.KindError); len(errs) != 0 {
+		t.Fatalf("error events %+v", errs)
+	}
+}
+
+// upstreamOffersTLS reports whether the server at addr answers an
+// SSLRequest with 'S' (scripts/pg-test-server.sh with SNAG_PG_TLS=1).
+func upstreamOffersTLS(t *testing.T, addr string) bool {
+	t.Helper()
+	c := dial(t, addr)
+	defer c.Close()
+	if _, err := c.Write([]byte{0, 0, 0, 8, 4, 210, 22, 47}); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil {
+		t.Fatal(err)
+	}
+	return b[0] == 'S'
+}
+
+// TestPGSCRAMBindingEvent: with tls.upstream, a TLS client that binds SCRAM
+// to snag's certificate is rejected by the server with 28000, and snag
+// explains it in one error event carrying event.tls. A wrong password
+// (28P01), channel_binding=disable and a plaintext client leg get none.
+func TestPGSCRAMBindingEvent(t *testing.T) {
+	checkGoroutines(t)
+	if os.Getenv("SNAG_TEST_PG_DSN") == "" {
+		t.Skip("SNAG_TEST_PG_DSN not set (scripts/pg-test-server.sh start)")
+	}
+	up, err := pgx.ParseConfig(os.Getenv("SNAG_TEST_PG_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !upstreamOffersTLS(t, net.JoinHostPort(up.Host, strconv.Itoa(int(up.Port)))) {
+		t.Skip("the test server does not offer TLS (SNAG_PG_TLS=1 scripts/pg-test-server.sh start)")
+	}
+	e, pool := pgTLSEngineWith(t, ", upstream: true, insecure_skip_verify: true", "", 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const hint = "authentication failed; the server offers SCRAM-SHA-256-PLUS, whose channel binding cannot pass TLS termination (client: channel_binding=disable)"
+	connect := func(tlsLeg bool, cb, password string) error {
+		cfg, err := pgx.ParseConfig(os.Getenv("SNAG_TEST_PG_DSN"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, port, _ := net.SplitHostPort(status(t, e, "db").Addr)
+		p, _ := strconv.Atoi(port)
+		cfg.Host, cfg.Port, cfg.Fallbacks, cfg.TLSConfig, cfg.ChannelBinding = host, uint16(p), nil, nil, cb
+		if tlsLeg {
+			cfg.TLSConfig = &tls.Config{RootCAs: pool, ServerName: "localhost"}
+		}
+		if password != "" {
+			cfg.Password = password
+		}
+		c, err := pgx.ConnectConfig(ctx, cfg)
+		if err == nil {
+			_, err = c.Exec(ctx, "SELECT 1")
+			_ = c.Close(ctx)
+		}
+		return err
+	}
+	for i, cb := range []string{"prefer", "require"} {
+		err := connect(true, cb, "")
+		wantSQLState(t, err, "28000")
+		if !strings.Contains(err.Error(), "SCRAM channel binding check failed") {
+			t.Fatalf("channel_binding=%s: %v", cb, err)
+		}
+		waitFor(t, "binding event", func() bool { return len(dbEvents(e, events.KindError)) == i+1 })
+		ev := dbEvents(e, events.KindError)[i]
+		if ev.Detail != hint || ev.ConnID == 0 || ev.TLS == nil || ev.TLS.Version != "1.3" || ev.TLS.SNI != "localhost" {
+			t.Fatalf("channel_binding=%s: event %+v tls %+v", cb, ev, ev.TLS)
+		}
+	}
+	if err := connect(true, "disable", ""); err != nil {
+		t.Fatalf("channel_binding=disable: %v", err)
+	}
+	wantSQLState(t, connect(true, "disable", "snag-wrong-password"), "28P01")
+	for _, cb := range []string{"disable", "prefer"} {
+		if err := connect(false, cb, ""); err != nil {
+			t.Fatalf("plaintext client, channel_binding=%s: %v", cb, err)
+		}
+	}
+	if err := connect(false, "require", ""); err == nil || !strings.Contains(err.Error(), "channel binding required but channel binding data is not available") {
+		t.Fatalf("plaintext client, channel_binding=require: %v", err)
+	}
+	waitFor(t, "sessions closed", func() bool {
+		return len(dbEvents(e, events.KindConnOpen)) == len(dbEvents(e, events.KindConnClose))
+	})
+	if errs := dbEvents(e, events.KindError); len(errs) != 2 {
+		t.Fatalf("error events %+v", errs)
 	}
 }

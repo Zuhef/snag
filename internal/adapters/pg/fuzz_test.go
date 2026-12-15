@@ -348,17 +348,20 @@ func mustEncode(msgs ...pgproto3.FrontendMessage) []byte {
 }
 
 // FuzzPGStartupTerminate drives the startup of a terminating relay with
-// arbitrary bytes: sent at once (mode 0), after SSLRequest and 'S' as raw
-// bytes in place of a ClientHello (mode 1), or inside a completed TLS
-// session (mode 2). The relay must not panic, must return, must never
-// start a handshake for an SSLRequest that came with more bytes, must keep the
-// TLS library's text out of its error and must leave no goroutine.
+// arbitrary bytes: sent at once (mode 0, where a leading 0x16 starts direct
+// TLS), after SSLRequest and 'S' as raw bytes in place of a ClientHello
+// (mode 1), or inside a TLS session completed after an SSLRequest (mode 2)
+// or directly with ALPN postgresql (mode 3). The relay must not panic,
+// must return, must never start a handshake for an SSLRequest that came
+// with more bytes, must keep the TLS library's text out of its error and
+// must leave no goroutine.
 func FuzzPGStartupTerminate(f *testing.F) {
 	ssl := startupPacket(codeSSLRequest, nil)
 	gss := startupPacket(codeGSSENCRequest, nil)
 	cancelReq := startupPacket(codeCancelRequest, []byte{0, 0, 0, 7, 1, 2, 3, 4})
 	sm := startupMessage("u", "d")
 	hello := []byte{0x16, 0x03, 0x01, 0x00, 0x80, 0x01, 0x00, 0x00, 0x7c, 0x03, 0x03}
+	fullHello := clientHello(f)
 	for _, s := range []struct {
 		mode byte
 		b    []byte
@@ -368,6 +371,9 @@ func FuzzPGStartupTerminate(f *testing.F) {
 		{0, []byte{0, 0, 0x27, 0x11, 0, 3, 0, 0}}, {0, hello},
 		{1, hello}, {1, sm}, {1, nil}, {1, []byte{0x16, 0x03, 0x03, 0xff, 0xff}},
 		{2, sm}, {2, ssl}, {2, gss}, {2, cancelReq}, {2, append(append([]byte{}, sm...), ssl...)}, {2, []byte{0, 0, 0, 0}}, {2, nil},
+		{0, fullHello}, {0, fullHello[:1]}, {0, fullHello[:5]}, {0, fullHello[:len(fullHello)-1]}, {0, append(append([]byte{}, fullHello...), sm...)},
+		{0, append(append([]byte{}, fullHello...), ssl...)},
+		{3, sm}, {3, ssl}, {3, gss}, {3, cancelReq}, {3, append(append([]byte{}, sm...), ssl...)}, {3, nil},
 	} {
 		f.Add(s.mode, s.b)
 	}
@@ -377,7 +383,7 @@ func FuzzPGStartupTerminate(f *testing.F) {
 			return
 		}
 		checkGoroutines(t)
-		var started atomic.Bool // set by the relay before it writes 'S'
+		var started atomic.Bool // set by the relay when a client handshake starts
 		r := New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, nil,
 			Options{ClientTLS: ClientTLSTerminate, ClientTLSConfig: cfg, StartupTimeout: time.Second,
 				OnClientHandshake: func(uint64) { started.Store(true) }})
@@ -386,18 +392,18 @@ func FuzzPGStartupTerminate(f *testing.F) {
 		go func() { done <- r.HandleConn(context.Background(), srv, 1) }()
 		var wg sync.WaitGroup
 		_ = cl.SetDeadline(time.Now().Add(5 * time.Second))
-		switch mode % 3 {
+		switch mode % 4 {
 		case 0:
 			wg.Go(func() { _, _ = cl.Write(data); cl.Close() })
-		case 1, 2:
-			if askTLSPipe(cl) != 'S' {
+		case 1, 2, 3:
+			if mode%4 != 3 && askTLSPipe(cl) != 'S' {
 				t.Fatal("no S")
 			}
-			if mode%3 == 1 {
+			if mode%4 == 1 {
 				wg.Go(func() { _, _ = cl.Write(data); cl.Close() })
 				break
 			}
-			tc := tls.Client(cl, &tls.Config{RootCAs: pool, ServerName: "localhost"})
+			tc := tls.Client(cl, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{"postgresql"}})
 			if err := tc.Handshake(); err != nil {
 				t.Fatal(err)
 			}
@@ -415,8 +421,14 @@ func FuzzPGStartupTerminate(f *testing.F) {
 			}
 			// net.Pipe hands the whole write to the relay's reader in one
 			// fill, so trailing bytes are always seen before 'S'.
-			if mode%3 == 0 && bytes.HasPrefix(data, ssl) && len(data) > len(ssl) && started.Load() {
+			if mode%4 == 0 && bytes.HasPrefix(data, ssl) && len(data) > len(ssl) && started.Load() {
 				t.Fatalf("'S' answered to an SSLRequest with %d more bytes", len(data)-len(ssl))
+			}
+			// A connection that starts like a TLS record goes to the TLS
+			// handshake, never to startup framing (the client end closes
+			// before any answer could be read, so only the hook shows it).
+			if mode%4 == 0 && len(data) > 0 && data[0] == 0x16 && !started.Load() {
+				t.Fatal("direct TLS did not start a handshake")
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("HandleConn did not return")

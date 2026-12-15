@@ -181,21 +181,30 @@ func TestClientTLSTerminateStartupFaultOverTLS(t *testing.T) {
 	}
 }
 
-// TestClientTLSTerminateEncryptionAfterTLS: a second encryption request inside TLS
-// is refused with FATAL 08P01, sent inside TLS.
+// startTLS starts client TLS on c, after an SSLRequest or, with direct,
+// with a ClientHello offering ALPN postgresql.
+func startTLS(t *testing.T, c net.Conn, pool *x509.CertPool, direct bool) *tls.Conn {
+	t.Helper()
+	if !direct && askTLS(t, c, codeSSLRequest) != 'S' {
+		t.Fatal("no S")
+	}
+	tc, err := clientHandshake(c, pool, "postgresql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tc
+}
+
+// TestClientTLSTerminateEncryptionAfterTLS: an encryption request inside TLS,
+// negotiated after an SSLRequest or directly, is refused with FATAL 08P01,
+// sent inside TLS.
 func TestClientTLSTerminateEncryptionAfterTLS(t *testing.T) {
 	checkGoroutines(t)
-	for _, code := range []uint32{codeSSLRequest, codeGSSENCRequest} {
+	for i, code := range []uint32{codeSSLRequest, codeGSSENCRequest, codeSSLRequest, codeGSSENCRequest} {
 		opts, pool, _ := terminateOpts(t)
 		addr, dials := startRelay(t, "127.0.0.1:1", nil, opts)
 		c := dialRelay(t, addr)
-		if askTLS(t, c, codeSSLRequest) != 'S' {
-			t.Fatal("no S")
-		}
-		tc, err := clientHandshake(c, pool)
-		if err != nil {
-			t.Fatal(err)
-		}
+		tc := startTLS(t, c, pool, i >= 2)
 		if _, err := tc.Write(startupPacket(code, nil)); err != nil {
 			t.Fatal(err)
 		}
@@ -236,10 +245,16 @@ func TestClientTLSTerminateBufferStuffing(t *testing.T) {
 	}
 }
 
-// TestClientTLSTerminateCancelInsideTLS: a CancelRequest sent inside TLS is
-// forwarded to the upstream.
+// TestClientTLSTerminateCancelInsideTLS: a CancelRequest sent inside TLS,
+// negotiated after an SSLRequest or directly, is forwarded to the upstream.
 func TestClientTLSTerminateCancelInsideTLS(t *testing.T) {
 	checkGoroutines(t)
+	for _, direct := range []bool{false, true} {
+		testCancelInsideTLS(t, direct)
+	}
+}
+
+func testCancelInsideTLS(t *testing.T, direct bool) {
 	got := make(chan []byte, 1)
 	up := fakeUpstream(t, func(c net.Conn) {
 		b, _ := io.ReadAll(io.LimitReader(c, 1<<10))
@@ -249,15 +264,8 @@ func TestClientTLSTerminateCancelInsideTLS(t *testing.T) {
 	// No session tickets, so every raw byte after the handshake is the close.
 	opts.ClientTLSConfig.SessionTicketsDisabled = true
 	addr, _ := startRelay(t, up, nil, opts)
-	c := dialRelay(t, addr)
-	if askTLS(t, c, codeSSLRequest) != 'S' {
-		t.Fatal("no S")
-	}
-	rc := &recordConn{Conn: c}
-	tc, err := clientHandshake(rc, pool)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rc := &recordConn{Conn: dialRelay(t, addr)}
+	tc := startTLS(t, rc, pool, direct)
 	n := len(rc.read)
 	rest := make([]byte, 8)
 	binary.BigEndian.PutUint32(rest, 77)
@@ -284,8 +292,13 @@ func TestClientTLSTerminateCancelInsideTLS(t *testing.T) {
 // client drives the other end, and returns HandleConn's error.
 func handleOne(t *testing.T, ctx context.Context, opts Options, client func(c net.Conn)) error {
 	t.Helper()
+	return handleWith(t, ctx, New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, nil, opts), client)
+}
+
+// handleWith is handleOne with a relay of the caller's.
+func handleWith(t *testing.T, ctx context.Context, r *Relay, client func(c net.Conn)) error {
+	t.Helper()
 	cl, srv := tcpPair(t)
-	r := New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, nil, opts)
 	done := make(chan error, 1)
 	go func() { done <- r.HandleConn(ctx, srv, 1) }()
 	_ = cl.SetDeadline(time.Now().Add(10 * time.Second))
@@ -499,29 +512,6 @@ func TestPGClientTLSTerminate(t *testing.T) {
 	}
 	if _, err := connect("require"); err == nil || !strings.Contains(err.Error(), "channel binding required but server does not support SCRAM-SHA-256-PLUS") {
 		t.Fatalf("channel_binding=require: %v", err)
-	}
-}
-
-// TestClientTLSTerminateDirectSSLRefused: a client that starts with a ClientHello
-// instead of an SSLRequest (direct TLS) gets FATAL 08P01 in plaintext and
-// no handshake.
-func TestClientTLSTerminateDirectSSLRefused(t *testing.T) {
-	checkGoroutines(t)
-	opts, pool, st := terminateOpts(t)
-	addr, _ := startRelay(t, "127.0.0.1:1", nil, opts)
-	c := dialRelay(t, addr)
-	rec := &recordConn{Conn: c}
-	tc := tls.Client(rec, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{"postgresql"}})
-	if err := tc.Handshake(); err == nil {
-		t.Fatal("direct TLS handshake succeeded")
-	}
-	fe := pgproto3.NewFrontend(bytes.NewReader(rec.read), io.Discard)
-	m, err := fe.Receive()
-	if er, ok := m.(*pgproto3.ErrorResponse); err != nil || !ok || er.Code != "08P01" || er.Message != "invalid startup packet length" {
-		t.Fatalf("got %#v %v", m, err)
-	}
-	if st.n() != 0 {
-		t.Fatal("handshake ran")
 	}
 }
 

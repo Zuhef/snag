@@ -609,7 +609,7 @@ request itself (404 until a route matches).
 | `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate` or `--pg-client-tls terminate`). |
 | `--tls-client-auth` | Client certificate check on `http` and `grpc` proxies with `--tls-client terminate`: `none` (default), `optional` (a client may send a certificate; one that is sent must be valid) or `require` (every client must send a valid one). `optional` and `require` need `--tls-client-ca-file`; proxies of other protocols refuse them. |
 | `--tls-client-ca-file` | PEM file of the CAs that sign client certificates (a regular file of at most 4 MiB with at least one certificate); needs `--tls-client-auth optional` or `require`. The snag server opens the path, so a relative path is relative to the directory `snag up` runs in, not to the CLI's; pass an absolute path. |
-| `--pg-client-tls` | pg only: `deny` (default), `passthrough` or `terminate` (snag terminates the clients' TLS after their SSLRequest; needs `--tls-cert-name` and a local CA). See [Postgres client TLS](CONFIG.md#postgres-client-tls). |
+| `--pg-client-tls` | pg only: `deny` (default), `passthrough` or `terminate` (snag terminates the clients' TLS after their SSLRequest, or at once when they start with TLS (direct TLS, ALPN `postgresql`); needs `--tls-cert-name` and a local CA). See [Postgres client TLS](CONFIG.md#postgres-client-tls). |
 | `--mysql-client-tls` | mysql only: `deny` (default) or `passthrough`. |
 
 ```

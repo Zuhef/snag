@@ -15,7 +15,12 @@
 // by 30 seconds and by Options.StartupTimeout) and reads the rest of the
 // session through TLS with a new reader and writer; GSSENCRequest still
 // gets 'N', a client that never asks for TLS stays plaintext, and an
-// encryption request inside TLS is refused with FATAL 08P01. With
+// encryption request inside TLS is refused with FATAL 08P01. A connection
+// whose first byte starts a TLS handshake record (direct TLS, without an
+// SSLRequest) gets the same handshake at once: the bytes already buffered
+// are the client's own ClientHello and are handed to the handshake ahead
+// of the raw connection, and the client must negotiate ALPN "postgresql"
+// (one that offers none is closed after the handshake). With
 // ClientTLSDeny and ClientTLSTerminate, bytes that arrive together with an
 // encryption request are refused with FATAL 08P01, as PostgreSQL does;
 // on a terminating relay, bytes that arrive after it are taken as the
@@ -35,8 +40,14 @@
 // (cleartext, MD5, SCRAM-SHA-256) is relayed untouched, so SCRAM without
 // channel binding works end to end. SCRAM channel binding cannot pass a
 // terminated connection when the upstream leg is TLS too: the client
-// binds to the relay's certificate and the server checks its own.
-// Password and SASL messages are never inspected or logged.
+// binds to the relay's certificate and the server checks its own. On a
+// TLS client leg the relay therefore reads the code of each server
+// authentication message, the mechanism names of AuthenticationSASL (up
+// to 1 KiB) and the SQLSTATE of an error before AuthenticationOk: when
+// the server offered SCRAM-SHA-256-PLUS and then refused the login with
+// 28000, HandleConn returns an error that explains the cause. The
+// ErrorResponse reaches the client unchanged. Passwords and SASL data are
+// never inspected or logged.
 //
 // # Framing
 //
@@ -46,7 +57,8 @@
 // bytes. Memory grows with the bytes that actually arrive, never with a
 // claimed length. Only Query, Parse, Bind, Execute and Close are inspected
 // on the way up and only ReadyForQuery, ErrorResponse and CommandComplete
-// on the way down; everything else, including the COPY sub-protocol,
+// (and, before login on a TLS client leg, authentication messages as
+// above) on the way down; everything else, including the COPY sub-protocol,
 // notifications, notices and parameter status, streams through unchanged.
 //
 // # Where faults are decided

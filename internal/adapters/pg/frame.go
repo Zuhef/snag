@@ -108,6 +108,12 @@ func (f *frameReader) copyBody(w io.Writer, n int) error {
 // when it is false so batching never adds latency.
 func (f *frameReader) buffered() bool { return f.br.Buffered() > 0 }
 
+// peek returns the next n bytes without consuming them.
+func (f *frameReader) peek(n int) ([]byte, error) { return f.br.Peek(n) }
+
+// pending returns the bytes already buffered, without consuming them.
+func (f *frameReader) pending() []byte { b, _ := f.br.Peek(f.br.Buffered()); return b }
+
 // unexpected turns a mid-message EOF into io.ErrUnexpectedEOF.
 func unexpected(err error) error {
 	if errors.Is(err, io.EOF) {

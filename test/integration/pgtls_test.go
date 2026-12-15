@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -316,22 +317,128 @@ func TestPGClientTLS(t *testing.T) {
 	})
 }
 
-// TestPGClientTLSStalledShutdown: snag stops without waiting out its 2 s
-// shutdown grace while a client that got 'S' never sends its ClientHello.
-func TestPGClientTLSStalledShutdown(t *testing.T) {
-	snag, _, _, _, _ := startPGTLS(t)
-	c := dialPG(t, snag)
-	if _, err := c.Write(sslRequest); err != nil {
+// TestPGClientTLSDirect: a client that starts TLS without an SSLRequest
+// (direct TLS, PostgreSQL 17's sslnegotiation=direct) through the snag
+// binary: pgx with sslnegotiation=direct and verify-full runs statements
+// and a statement fault, whose events carry event.tls with ALPN
+// postgresql; a client that offers no ALPN, or only h2, is refused with
+// one classified error event and no Postgres error.
+func TestPGClientTLSDirect(t *testing.T) {
+	snag, _, root, pool, up := startPGTLS(t)
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(up.User, up.Password), Host: snag.Addr("db"), Path: "/" + up.Database,
+		RawQuery: url.Values{"sslnegotiation": {"direct"}, "sslmode": {"verify-full"}, "sslrootcert": {root}, "connect_timeout": {"10"}}.Encode()}
+	cfg, err := pgx.ParseConfig(u.String())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if b, err := io.ReadAll(io.LimitReader(c, 1)); err != nil || string(b) != "S" {
-		t.Fatalf("got %q %v", b, err)
+	// verify-full against 127.0.0.1 sends no SNI; name the server instead.
+	cfg.TLSConfig.ServerName = "localhost"
+	cfg.Fallbacks = nil
+	c, err := pgx.ConnectConfig(ctxFor(t, 15*time.Second), cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	start := time.Now()
-	snag.Stop()
-	if d := time.Since(start); d > 1500*time.Millisecond {
-		t.Fatalf("stop took %s with a stalled handshake", d)
+	defer c.Close(ctxFor(t, 5*time.Second))
+	var one int
+	if err := c.QueryRow(ctxFor(t, 10*time.Second), "select 1 as snag_direct").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("select: %v", err)
 	}
+	_, err = c.Exec(ctxFor(t, 10*time.Second), "select 1 as snag_tls_40001_direct")
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || pe.Code != "40001" {
+		t.Fatalf("fault over direct TLS: %v", err)
+	}
+	for _, m := range []string{"snag_direct", "snag_tls_40001_direct"} {
+		if ti := pgConnTLS(t, snag, m); ti == nil || ti.Version != "1.3" || ti.ALPN != "postgresql" || ti.SNI != "localhost" {
+			t.Fatalf("%s: event.tls %+v", m, ti)
+		}
+	}
+
+	for i, alpn := range [][]string{nil, {"h2"}} {
+		raw := dialPG(t, snag)
+		rec := &readRecorder{Conn: raw}
+		tc := tls.Client(rec, &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: alpn})
+		err := tc.Handshake()
+		if (alpn == nil) != (err == nil) {
+			t.Fatalf("ALPN %q: handshake %v", alpn, err)
+		}
+		if err == nil {
+			if b, err := io.ReadAll(tc); len(b) != 0 || err != nil {
+				t.Fatalf("no ALPN: read %q %v after the handshake", b, err)
+			}
+		}
+		if strings.Contains(string(rec.read), "FATAL") {
+			t.Fatalf("ALPN %q: Postgres error in plaintext", alpn)
+		}
+		waitForCount(t, "ALPN error", i+1, func() int { return len(handshakeErrors(t, snag, "db")) })
+		if d := handshakeErrors(t, snag, "db")[i]; d != handshakeFailed+"no common application protocol (ALPN) (sni=localhost)" {
+			t.Fatalf("ALPN %q: %q", alpn, d)
+		}
+	}
+}
+
+// readRecorder keeps what it reads.
+type readRecorder struct {
+	net.Conn
+	read []byte
+}
+
+func (c *readRecorder) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.read = append(c.read, p[:n]...)
+	return n, err
+}
+
+// TestPGClientTLSStalledShutdown: snag stops without waiting out its 2 s
+// shutdown grace while a client that got 'S' never sends its ClientHello,
+// or a direct TLS client stalls after its ClientHello.
+func TestPGClientTLSStalledShutdown(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		snag, _, _, _, _ := startPGTLS(t)
+		c := dialPG(t, snag)
+		if direct {
+			if _, err := c.Write(clientHelloRecord(t)); err != nil {
+				t.Fatal(err)
+			}
+			// The ServerHello shows the handshake is running.
+			if _, err := io.ReadFull(c, make([]byte, 5)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := c.Write(sslRequest); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := io.ReadAll(io.LimitReader(c, 1)); err != nil || string(b) != "S" {
+				t.Fatalf("got %q %v", b, err)
+			}
+		}
+		start := time.Now()
+		snag.Stop()
+		if d := time.Since(start); d > 1500*time.Millisecond {
+			t.Fatalf("direct %v: stop took %s with a stalled handshake", direct, d)
+		}
+	}
+}
+
+// clientHelloRecord returns the ClientHello of a TLS client that offers
+// ALPN postgresql for localhost.
+func clientHelloRecord(t *testing.T) []byte {
+	t.Helper()
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go func() {
+		_ = tls.Client(a, &tls.Config{ServerName: "localhost", NextProtos: []string{"postgresql"}}).Handshake()
+	}()
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(b, hdr); err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
+	if _, err := io.ReadFull(b, body); err != nil {
+		t.Fatal(err)
+	}
+	return append(hdr, body...)
 }
 
 func dialPG(t *testing.T, snag *snagProc) net.Conn {

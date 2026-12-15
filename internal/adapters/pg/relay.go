@@ -2,6 +2,7 @@ package pg
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -75,8 +76,10 @@ const (
 	ClientTLSPassthrough
 	// ClientTLSTerminate answers SSLRequest with 'S' and terminates the
 	// client's TLS with Options.ClientTLSConfig, so statements can still be
-	// inspected. A client that does not ask for TLS continues in
-	// plaintext, as in ClientTLSDeny.
+	// inspected. A client that starts the connection with a ClientHello
+	// (direct TLS) gets the same, and must negotiate ALPN "postgresql". A
+	// client that does not ask for TLS continues in plaintext, as in
+	// ClientTLSDeny.
 	ClientTLSTerminate
 )
 
@@ -90,14 +93,17 @@ type Options struct {
 	// ClientTLS selects how client encryption requests are handled.
 	ClientTLS ClientTLSMode
 	// ClientTLSConfig is the server TLS config presented to clients in
-	// ClientTLSTerminate mode; it is not modified. Without one, SSLRequest
-	// is answered with 'N' as in ClientTLSDeny.
+	// ClientTLSTerminate mode; it is not modified. Its NextProtos must
+	// include "postgresql": a direct TLS client must negotiate it. Without
+	// a config, SSLRequest is answered with 'N' and a direct ClientHello
+	// gets FATAL 08P01, as in ClientTLSDeny.
 	ClientTLSConfig *tls.Config
 	// OnClientTLS, when set, is called with the connection ID once a
 	// client's TLS handshake completed, before its StartupMessage is read.
 	OnClientTLS func(connID uint64, cs tls.ConnectionState)
 	// OnClientHandshake, when set, is called with the connection ID just
-	// before the relay answers 'S' and starts a client TLS handshake.
+	// before a client TLS handshake starts: before the 'S' that answers an
+	// SSLRequest, or once the first byte of a direct TLS connection is in.
 	OnClientHandshake func(connID uint64)
 	// UpstreamTLS, when non-nil, makes the relay negotiate TLS with the
 	// upstream (SSLRequest, then a TLS handshake) before forwarding the
@@ -260,7 +266,9 @@ const (
 
 // Handle relays one client connection and closes it before returning. It
 // returns nil when the session ended normally (either side closed) and an
-// error describing why it was cut short otherwise.
+// error describing why it was cut short otherwise. A login the server
+// refused because SCRAM channel binding cannot pass the client TLS
+// termination also returns an error, one that explains this.
 func (r *Relay) Handle(ctx context.Context, client net.Conn) error {
 	var id uint64
 	if r.opts.NextConnID != nil {
@@ -329,7 +337,7 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 	}
 	_ = client.SetReadDeadline(time.Time{})
 
-	s := newSession(ctx, r, id, cl.conn, cl.cr, cl.cw, upstream)
+	s := newSession(ctx, r, id, cl, upstream)
 	return s.run()
 }
 
@@ -353,6 +361,21 @@ func newClientLeg(c net.Conn, isTLS bool) *clientLeg {
 // conn from then on.
 func (r *Relay) readStartup(ctx context.Context, id uint64, raw net.Conn, cl *clientLeg) (startup []byte, user, database string, err error) {
 	var sawSSL, sawGSS bool
+	terminate := r.opts.ClientTLS == ClientTLSTerminate && r.opts.ClientTLSConfig != nil
+	if terminate {
+		// A TLS handshake record (0x16) can never start a startup packet,
+		// whose length would exceed the limit: it is direct TLS, which
+		// PostgreSQL accepts only as the first bytes of a connection.
+		b, err := cl.cr.peek(1)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if b[0] == 0x16 {
+			if err := r.terminateTLS(ctx, id, raw, cl, true); err != nil {
+				return nil, "", "", err
+			}
+		}
+	}
 	for {
 		cr, cw, client := cl.cr, cl.cw, cl.conn
 		body, err := cr.readStartup()
@@ -381,8 +404,8 @@ func (r *Relay) readStartup(ctx context.Context, id uint64, raw net.Conn, cl *cl
 				sendFatal(cw, client, ErrorSpec{SQLState: sqlstateProtocolViolation, Message: "received unencrypted data after encryption request"})
 				return nil, "", "", errors.New("pg: data after encryption request")
 			}
-			if code == codeSSLRequest && r.opts.ClientTLS == ClientTLSTerminate && r.opts.ClientTLSConfig != nil {
-				if err := r.terminateTLS(ctx, id, raw, cl); err != nil {
+			if code == codeSSLRequest && terminate {
+				if err := r.terminateTLS(ctx, id, raw, cl, false); err != nil {
 					return nil, "", "", err
 				}
 				continue
@@ -403,26 +426,59 @@ func (r *Relay) readStartup(ctx context.Context, id uint64, raw net.Conn, cl *cl
 	}
 }
 
-// terminateTLS answers 'S' and runs the server handshake on raw, never on
-// the old buffered reader, which held nothing past the SSLRequest. A
-// failure is returned as an *adapter.ClientHandshakeError and the client
-// gets no FATAL: after 'S' only TLS may follow.
-func (r *Relay) terminateTLS(ctx context.Context, id uint64, raw net.Conn, cl *clientLeg) error {
+// classALPN is the class the adapter's classifier gives an ALPN failure.
+const classALPN = "no common application protocol (ALPN)"
+
+// terminateTLS runs the server handshake on raw, never on the old
+// buffered reader. After an SSLRequest it first answers 'S' (the reader
+// held nothing past the request). For direct TLS the bytes the reader
+// already holds are the client's own ClientHello: they are replayed to
+// the handshake ahead of raw, and ALPN "postgresql" is required, as
+// PostgreSQL requires it. A failure is returned as an
+// *adapter.ClientHandshakeError and the client gets no FATAL: only TLS
+// may follow.
+func (r *Relay) terminateTLS(ctx context.Context, id uint64, raw net.Conn, cl *clientLeg, direct bool) error {
 	if r.opts.OnClientHandshake != nil {
 		r.opts.OnClientHandshake(id)
 	}
-	if _, err := raw.Write([]byte{'S'}); err != nil {
+	conn := raw
+	if direct {
+		conn = &replayConn{Conn: raw, buf: bytes.Clone(cl.cr.pending())}
+	} else if _, err := raw.Write([]byte{'S'}); err != nil {
 		return err
 	}
-	tc, hc, err := adapter.ServerHandshake(ctx, raw, r.opts.ClientTLSConfig)
+	tc, hc, err := adapter.ServerHandshake(ctx, conn, r.opts.ClientTLSConfig)
 	if err != nil {
+		// raw, not conn: the classifier reads the L4 state of raw.
 		return &adapter.ClientHandshakeError{Class: adapter.ClassifyClientHandshake(err, raw, hc), SNI: hc.SNI()}
+	}
+	if direct && tc.ConnectionState().NegotiatedProtocol != "postgresql" {
+		// Go accepts a ClientHello without ALPN; PostgreSQL does not.
+		_ = tc.Close()
+		return &adapter.ClientHandshakeError{Class: classALPN, SNI: hc.SNI()}
 	}
 	if r.opts.OnClientTLS != nil {
 		r.opts.OnClientTLS(id, tc.ConnectionState())
 	}
 	*cl = *newClientLeg(tlsClientConn{tc}, true)
 	return nil
+}
+
+// replayConn reads buf, then the conn.
+type replayConn struct {
+	net.Conn
+	buf []byte
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	if c.buf == nil {
+		return c.Conn.Read(p)
+	}
+	n := copy(p, c.buf)
+	if c.buf = c.buf[n:]; len(c.buf) == 0 {
+		c.buf = nil // let the copy go for the rest of the session
+	}
+	return n, nil
 }
 
 // errClientTLS stands for a TLS failure on the client leg after the

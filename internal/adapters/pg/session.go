@@ -2,9 +2,11 @@ package pg
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -38,6 +40,7 @@ const (
 	msgNotice       = 'N'
 	msgNotify       = 'A'
 	msgParamStatus  = 'S'
+	msgAuth         = 'R'
 )
 
 const (
@@ -114,9 +117,17 @@ type session struct {
 	// ReadyForQuery messages received.
 	held    []byte
 	rfqSeen uint64
+
+	// Backend goroutine state for explaining a SCRAM channel binding
+	// failure: authTLS is set on a TLS client leg until AuthenticationOk,
+	// saslPlus once the server offered SCRAM-SHA-256-PLUS, bindingFailed
+	// once an ErrorResponse 28000 followed.
+	authTLS       bool
+	saslPlus      bool
+	bindingFailed bool
 }
 
-func newSession(ctx context.Context, r *Relay, id uint64, client net.Conn, cr *frameReader, cw *bufio.Writer, upstream net.Conn) *session {
+func newSession(ctx context.Context, r *Relay, id uint64, cl *clientLeg, upstream net.Conn) *session {
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	ctx, cancel := context.WithCancel(ctx)
@@ -127,10 +138,11 @@ func newSession(ctx context.Context, r *Relay, id uint64, client net.Conn, cr *f
 		opts:        &r.opts,
 		log:         r.opts.Logger.With("conn_id", id),
 		id:          id,
-		client:      client,
+		client:      cl.conn,
 		upstream:    upstream,
-		cr:          cr,
-		cw:          cw,
+		cr:          cl.cr,
+		cw:          cl.cw,
+		authTLS:     cl.tls,
 		uw:          bufio.NewWriterSize(upstream, 32<<10),
 		ur:          newFrameReader(bufio.NewReaderSize(upstream, 32<<10)),
 		stmts:       newSQLCache(r.opts.MaxStatements, r.opts.MaxStatementBytes),
@@ -144,6 +156,10 @@ func newSession(ctx context.Context, r *Relay, id uint64, client net.Conn, cr *f
 
 // errFaultClosed reports that an injected fault closed the session.
 var errFaultClosed = errors.New("pg: session closed by injected fault")
+
+// errChannelBinding explains a login that failed because the client bound
+// SCRAM to the relay's certificate (see session.onAuth).
+var errChannelBinding = errors.New("authentication failed; the server offers SCRAM-SHA-256-PLUS, whose channel binding cannot pass TLS termination (client: channel_binding=disable)")
 
 // run relays until either side ends, then tears both connections down.
 func (s *session) run() error {
@@ -168,6 +184,9 @@ func (s *session) run() error {
 	_ = s.client.SetWriteDeadline(deadlineSoon())
 	berr := <-bdone
 	lingerClose(s.client)
+	if s.bindingFailed {
+		return errChannelBinding
+	}
 	if !benign(ferr) {
 		return ferr
 	}
@@ -609,6 +628,10 @@ func (s *session) backend() error {
 			return err
 		}
 		switch {
+		case s.authTLS && !s.ready.Load() && (typ == msgAuth || typ == msgError && s.saslPlus && n <= maxBackendInspect):
+			if err := s.onAuth(typ, n); err != nil {
+				return err
+			}
 		case typ == msgReady && n == 1:
 			body, err := s.ur.readBody(n)
 			if err != nil {
@@ -670,6 +693,61 @@ func (s *session) backend() error {
 				return err
 			}
 		}
+	}
+}
+
+// maxSASLList is the largest AuthenticationSASL mechanism list read.
+const maxSASLList = 1 << 10
+
+// onAuth relays an authentication message of a TLS client leg. It reads
+// only the authentication code, the mechanism list of AuthenticationSASL
+// and the SQLSTATE of an ErrorResponse: a 28000 after the server offered
+// SCRAM-SHA-256-PLUS is the server rejecting a channel binding made to the
+// relay's certificate. SASL data in either direction is never read.
+func (s *session) onAuth(typ byte, n int) error {
+	if typ == msgError {
+		body, err := s.ur.readBody(n)
+		if err != nil {
+			return err
+		}
+		var er pgproto3.ErrorResponse
+		s.bindingFailed = s.bindingFailed || er.Decode(body) == nil && er.Code == "28000"
+		return s.toClient(func(w *bufio.Writer) error { return writeMessage(w, typ, body) })
+	}
+	if b, err := s.ur.peek(min(n, 4)); err == nil && len(b) == 4 {
+		switch binary.BigEndian.Uint32(b) {
+		case 0: // AuthenticationOk: later errors are not about the binding
+			s.authTLS = false
+		case 10: // AuthenticationSASL
+			if n <= 4+maxSASLList {
+				if b, err := s.ur.peek(n); err == nil {
+					s.saslPlus = saslOffersPlus(b[4:])
+				}
+			}
+		}
+	}
+	return s.toClient(func(w *bufio.Writer) error { return s.streamTo(w, typ, n) })
+}
+
+// saslOffersPlus reports whether list, an AuthenticationSASL mechanism
+// list (NUL-terminated names, then an empty one), names
+// SCRAM-SHA-256-PLUS. A list over maxSASLList bytes or malformed counts
+// as no.
+func saslOffersPlus(list []byte) bool {
+	if len(list) > maxSASLList {
+		return false
+	}
+	plus := false
+	for {
+		i := bytes.IndexByte(list, 0)
+		switch {
+		case i < 0:
+			return false
+		case i == 0:
+			return plus && len(list) == 1
+		}
+		plus = plus || string(list[:i]) == "SCRAM-SHA-256-PLUS"
+		list = list[i+1:]
 	}
 }
 

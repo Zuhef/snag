@@ -10,8 +10,12 @@
 #   to the modules/mysqldrivers and modules/snagtc tests.
 #   SNAG_TEST_PG_DSN  Postgres for the pg tests (default: the server of
 #                     scripts/pg-test-server.sh, with its random password;
-#                     started if it is not running, and then stopped again
-#                     when the tests end)
+#                     started if it is not running, with TLS (SNAG_PG_TLS=1)
+#                     when openssl is installed, and then stopped again
+#                     when the tests end). The tests of TLS between snag and
+#                     the server need that TLS; against a server without it
+#                     they skip, and when this script starts or reuses the
+#                     server of scripts/pg-test-server.sh it says so
 #   SNAG_TEST_REDIS_URL  Redis for the redis tests (default: the server of
 #                     scripts/redis-test-server.sh, started and stopped the
 #                     same way when redis-server, or SNAG_REDIS_BIN, is
@@ -66,8 +70,16 @@ if [ -z "${SNAG_TEST_PG_DSN:-}" ]; then
   if ! bash scripts/pg-test-server.sh status >/dev/null 2>&1; then
     started=1
   fi
-  SNAG_TEST_PG_DSN="$(bash scripts/pg-test-server.sh start)" ||
-    { echo "integration.sh: no test Postgres; set SNAG_TEST_PG_DSN (or SNAG_PG_PORT)" >&2; exit 1; }
+  tls_err="$(mktemp)"
+  # With TLS (SNAG_PG_TLS=1) when it can, so the tests of TLS between snag
+  # and the server run too; a server already running without TLS is kept.
+  if ! SNAG_TEST_PG_DSN="$(SNAG_PG_TLS=1 bash scripts/pg-test-server.sh start 2>"$tls_err")"; then
+    echo "integration.sh: Postgres tests of TLS between snag and the server SKIPPED: $(cat "$tls_err")" >&2
+    rm -f "$tls_err"
+    SNAG_TEST_PG_DSN="$(bash scripts/pg-test-server.sh start)" ||
+      { echo "integration.sh: no test Postgres; set SNAG_TEST_PG_DSN (or SNAG_PG_PORT)" >&2; exit 1; }
+  fi
+  rm -f "$tls_err"
   export SNAG_TEST_PG_DSN
 fi
 # Redis is optional: without a server binary, or when it does not start, the
