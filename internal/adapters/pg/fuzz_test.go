@@ -4,11 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
 )
@@ -339,4 +345,93 @@ func mustEncode(msgs ...pgproto3.FrontendMessage) []byte {
 		}
 	}
 	return b
+}
+
+// FuzzPGStartupTerminate drives the startup of a terminating relay with
+// arbitrary bytes: sent at once (mode 0), after SSLRequest and 'S' as raw
+// bytes in place of a ClientHello (mode 1), or inside a completed TLS
+// session (mode 2). The relay must not panic, must return, must never
+// start a handshake for an SSLRequest that came with more bytes, must keep the
+// TLS library's text out of its error and must leave no goroutine.
+func FuzzPGStartupTerminate(f *testing.F) {
+	ssl := startupPacket(codeSSLRequest, nil)
+	gss := startupPacket(codeGSSENCRequest, nil)
+	cancelReq := startupPacket(codeCancelRequest, []byte{0, 0, 0, 7, 1, 2, 3, 4})
+	sm := startupMessage("u", "d")
+	hello := []byte{0x16, 0x03, 0x01, 0x00, 0x80, 0x01, 0x00, 0x00, 0x7c, 0x03, 0x03}
+	for _, s := range []struct {
+		mode byte
+		b    []byte
+	}{
+		{0, sm}, {0, ssl}, {0, append(append([]byte{}, ssl...), sm...)}, {0, append(append([]byte{}, ssl...), hello...)},
+		{0, append(append([]byte{}, gss...), ssl...)}, {0, cancelReq}, {0, []byte{0, 0, 0, 3}}, {0, []byte{0x7f, 0xff, 0xff, 0xff}},
+		{0, []byte{0, 0, 0x27, 0x11, 0, 3, 0, 0}}, {0, hello},
+		{1, hello}, {1, sm}, {1, nil}, {1, []byte{0x16, 0x03, 0x03, 0xff, 0xff}},
+		{2, sm}, {2, ssl}, {2, gss}, {2, cancelReq}, {2, append(append([]byte{}, sm...), ssl...)}, {2, []byte{0, 0, 0, 0}}, {2, nil},
+	} {
+		f.Add(s.mode, s.b)
+	}
+	cfg, pool := serverTLS(f)
+	f.Fuzz(func(t *testing.T, mode byte, data []byte) {
+		if len(data) > 64<<10 {
+			return
+		}
+		checkGoroutines(t)
+		var started atomic.Bool // set by the relay before it writes 'S'
+		r := New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, nil,
+			Options{ClientTLS: ClientTLSTerminate, ClientTLSConfig: cfg, StartupTimeout: time.Second,
+				OnClientHandshake: func(uint64) { started.Store(true) }})
+		cl, srv := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- r.HandleConn(context.Background(), srv, 1) }()
+		var wg sync.WaitGroup
+		_ = cl.SetDeadline(time.Now().Add(5 * time.Second))
+		switch mode % 3 {
+		case 0:
+			wg.Go(func() { _, _ = cl.Write(data); cl.Close() })
+		case 1, 2:
+			if askTLSPipe(cl) != 'S' {
+				t.Fatal("no S")
+			}
+			if mode%3 == 1 {
+				wg.Go(func() { _, _ = cl.Write(data); cl.Close() })
+				break
+			}
+			tc := tls.Client(cl, &tls.Config{RootCAs: pool, ServerName: "localhost"})
+			if err := tc.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+			wg.Go(func() { _, _ = tc.Write(data); _ = tc.CloseWrite() })
+			_, _ = io.Copy(io.Discard, tc)
+			cl.Close()
+		}
+		_, _ = io.Copy(io.Discard, cl)
+		cl.Close()
+		wg.Wait()
+		select {
+		case err := <-done:
+			if err != nil && strings.Contains(err.Error(), "tls:") {
+				t.Fatalf("TLS text in %q", err)
+			}
+			// net.Pipe hands the whole write to the relay's reader in one
+			// fill, so trailing bytes are always seen before 'S'.
+			if mode%3 == 0 && bytes.HasPrefix(data, ssl) && len(data) > len(ssl) && started.Load() {
+				t.Fatalf("'S' answered to an SSLRequest with %d more bytes", len(data)-len(ssl))
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("HandleConn did not return")
+		}
+	})
+}
+
+// askTLSPipe sends SSLRequest on c and returns the answer byte, 0 on error.
+func askTLSPipe(c net.Conn) byte {
+	if _, err := c.Write(startupPacket(codeSSLRequest, nil)); err != nil {
+		return 0
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil {
+		return 0
+	}
+	return b[0]
 }

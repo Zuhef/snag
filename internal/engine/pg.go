@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -39,7 +40,11 @@ const sqlstateAdminShutdown = "57P01"
 // Statements the relay does not inspect (SQL PREPARE, oversized messages,
 // client_tls passthrough) produce no event. A startup fault produces one
 // fault event without ReqID (it is connection-level, like L4 faults); a
-// startup that passes produces none.
+// startup that passes produces none. On a connection whose client TLS
+// snag terminated, the statement, startup fault and error events this
+// handler emits carry event.tls (the proxy's connection events do not); a
+// failed client handshake produces one error event with its class only,
+// or none for a probe.
 type pgHandler struct {
 	env    *adapter.Env
 	relay  *pg.Relay
@@ -64,6 +69,11 @@ type pgConn struct {
 	// startup is set once the relay consulted Startup, i.e. the client
 	// sent a complete StartupMessage.
 	startup bool
+	// tls describes the client's terminated TLS, nil on a plaintext
+	// session. Set before the startup, never written again.
+	tls *events.TLSInfo
+	// handshake is set while the client's TLS handshake runs.
+	handshake bool
 }
 
 var _ adapter.Factory = newPGHandler
@@ -74,7 +84,11 @@ func newPGHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("pg adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
-	if env.ClientTLS != nil {
+	terminate := env.Spec.TerminatesClientTLS()
+	switch {
+	case terminate && env.ClientTLS == nil:
+		return nil, errors.New("pg adapter: pg.client_tls: terminate needs a server TLS config")
+	case !terminate && env.ClientTLS != nil:
 		return nil, errors.New("pg adapter: this proxy relays plaintext and cannot terminate client TLS")
 	}
 	h := &pgHandler{env: env, logger: env.Logger, conns: map[uint64]*pgConn{}}
@@ -89,8 +103,17 @@ func newPGHandler(env *adapter.Env) (adapter.Handler, error) {
 		UpstreamTLS: env.UpstreamTLS,
 		Logger:      h.logger,
 	}
-	if env.Spec.PG != nil && env.Spec.PG.ClientTLS == rules.ClientTLSPassthrough {
+	switch {
+	case env.Spec.PG != nil && env.Spec.PG.ClientTLS == rules.ClientTLSPassthrough:
 		opts.ClientTLS = pg.ClientTLSPassthrough
+	case terminate:
+		opts.ClientTLS, opts.ClientTLSConfig, opts.OnClientTLS = pg.ClientTLSTerminate, env.ClientTLS, h.clientTLS
+		opts.OnClientHandshake = h.clientHandshake
+		if env.UpstreamTLS != nil {
+			// The client binds SCRAM to snag's certificate, the server
+			// checks it against its own.
+			h.logger.Warn("proxy " + env.Spec.Name + ": clients that connect with TLS cannot use SCRAM channel binding through snag; set channel_binding=disable on the client, or connect snag to the server without TLS")
+		}
 	}
 	h.relay = pg.New(pg.DialFunc(env.Dial), h, opts)
 	return h, nil
@@ -123,8 +146,17 @@ func (h *pgHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	pc.mu.Lock()
 	ended := pc.ended
 	startup := pc.startup
+	ti := pc.tls
 	pc.mu.Unlock()
 	if err == nil || ended || cctx.Err() != nil || adapter.L4FaultEnded(c) {
+		return
+	}
+	var he *adapter.ClientHandshakeError
+	if errors.As(err, &he) {
+		// Only the class is published; an empty one is a probe.
+		if he.Class != "" {
+			h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: he.Error()})
+		}
 		return
 	}
 	if !startup && adapter.ClientHangup(err) {
@@ -133,14 +165,58 @@ func (h *pgHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 		return
 	}
 	h.logger.Debug("pg connection ended", "conn_id", connID, "err", err)
-	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: err.Error()})
+	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: err.Error(), TLS: ti})
+}
+
+// clientHandshake marks a connection whose client TLS handshake starts
+// (pg.Options.OnClientHandshake); after Shutdown it is ended at once.
+func (h *pgHandler) clientHandshake(connID uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if pc := h.conns[connID]; pc != nil {
+		pc.mu.Lock()
+		pc.handshake = true
+		pc.mu.Unlock()
+		if h.closed {
+			pc.cancel()
+		}
+	}
+}
+
+// clientTLS records the terminated TLS of a connection (pg.Options.OnClientTLS).
+func (h *pgHandler) clientTLS(connID uint64, cs tls.ConnectionState) {
+	if pc := h.conn(connID); pc != nil {
+		pc.mu.Lock()
+		pc.tls, pc.handshake = adapter.TLSInfoFrom(cs), false
+		pc.mu.Unlock()
+	}
+}
+
+// tlsInfo is the event.tls of connection pc, nil on a plaintext session.
+func (pc *pgConn) tlsInfo() *events.TLSInfo {
+	if pc == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.tls
 }
 
 // Shutdown implements adapter.Handler: no new connections are served,
-// running sessions get until ctx is done, then they are closed.
+// connections in their client TLS handshake are closed, running sessions
+// get until ctx is done, then they are closed.
 func (h *pgHandler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closed = true
+	// A connection still in its TLS handshake holds no session: end it now
+	// instead of waiting for a stalled client.
+	for _, pc := range h.conns {
+		pc.mu.Lock()
+		if pc.handshake {
+			pc.cancel()
+		}
+		pc.mu.Unlock()
+	}
 	h.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
@@ -241,6 +317,7 @@ func (h *pgHandler) Startup(connID uint64, user, database string) *pg.Fault {
 	h.env.Emit(events.Event{
 		Kind:          events.KindFault,
 		ConnID:        connID,
+		TLS:           pc.tlsInfo(),
 		Rule:          applied[0].Rule,
 		Action:        applied[0].Action,
 		Scenario:      applied[0].Scenario,
@@ -256,7 +333,8 @@ func (h *pgHandler) Startup(connID uint64, user, database string) *pg.Fault {
 // Statement implements pg.Injector.
 func (h *pgHandler) Statement(connID uint64, sql string, _ bool) *pg.Fault {
 	spec := &h.env.Spec
-	ev := events.Event{Kind: events.KindPass, ConnID: connID, ReqID: h.env.NextReqID()}
+	pc := h.conn(connID)
+	ev := events.Event{Kind: events.KindPass, ConnID: connID, ReqID: h.env.NextReqID(), TLS: pc.tlsInfo()}
 	if h.env.Log().PGStatements {
 		ev.Detail = events.NormalizeSQL(sql, pgStatementDetailLen)
 	}
@@ -272,10 +350,10 @@ func (h *pgHandler) Statement(connID uint64, sql string, _ bool) *pg.Fault {
 			ConnID: connID, Statement: sql,
 		})
 		var applied []events.Applied
-		f, applied, ev.SQLState = h.decide(h.conn(connID), fired, rules.PhaseStatement)
+		f, applied, ev.SQLState = h.decide(pc, fired, rules.PhaseStatement)
 		if f != nil {
 			if f.Terminate || (f.Error != nil && isFatal(f.Error.Severity)) {
-				h.conn(connID).markEnded()
+				pc.markEnded()
 			}
 			ev.Kind = events.KindFault
 			ev.Applied = applied

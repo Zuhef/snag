@@ -37,6 +37,8 @@ func TestClientTLSValid(t *testing.T) {
 		"none on tcp":    tlsProxy("tcp", ", tls: {client_auth: none}"),
 		"empty names":    tlsProxy("tcp", ", tls: {cert_names: []}"),
 		"pg deny":        tlsProxy("pg", ", pg: {client_tls: deny}, tls: {client_auth: none}"),
+		"pg terminate":   tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost, 127.0.0.1]}"),
+		"pg term up":     tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [db.localhost], client_auth: none}"),
 		"mysql passthru": tlsProxy("mysql", ", mysql: {client_tls: passthrough}, tls: {client_auth: none}"),
 	} {
 		if _, err := Load([]byte(doc)); err != nil {
@@ -75,9 +77,11 @@ func TestClientTLSInvalid(t *testing.T) {
 		{"tcp no names", tlsProxy("tcp", ", tls: {client: terminate}"), "proxies[0].tls.client", "tcp proxies cannot terminate TLS"},
 		{"pg tls.client", tlsProxy("pg", term("localhost")), "proxies[0].tls.client", "use pg.client_tls: terminate on pg proxies"},
 		{"mysql tls.client", tlsProxy("mysql", term("localhost")), "proxies[0].tls.client", "use mysql.client_tls: terminate on mysql proxies"},
-		{"pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost]}"), "proxies[0].pg.client_tls", "terminate is not supported yet (use deny or passthrough)"},
-		{"pg terminate no names", tlsProxy("pg", ", pg: {client_tls: terminate}"), "proxies[0].pg.client_tls", "terminate is not supported yet"},
-		{"pg bad value", tlsProxy("pg", ", pg: {client_tls: on}"), "proxies[0].pg.client_tls", `must be deny or passthrough (got "on")`},
+		{"pg terminate no tls", tlsProxy("pg", ", pg: {client_tls: terminate}"), cn, "required when snag terminates client TLS"},
+		{"pg terminate no names", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {upstream: true}"), cn, "required when snag terminates client TLS"},
+		{"pg terminate wildcard", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: ['*.localhost']}"), cn0, "wildcard names are not supported"},
+		{"pg terminate and tls.client", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {client: terminate, cert_names: [localhost]}"), "proxies[0].tls.client", "use pg.client_tls: terminate on pg proxies"},
+		{"pg bad value", tlsProxy("pg", ", pg: {client_tls: on}"), "proxies[0].pg.client_tls", `must be deny, passthrough or terminate (got "on")`},
 		{"mysql terminate", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {cert_names: [localhost]}"), "proxies[0].mysql.client_tls", "terminate is not supported yet (use deny or passthrough)"},
 		{"names required", tlsProxy("http", ", tls: {client: terminate}"), cn, "required when snag terminates client TLS"},
 		{"names empty list", tlsProxy("grpc", ", tls: {client: terminate, cert_names: []}"), cn, "required when snag terminates client TLS"},
@@ -165,7 +169,9 @@ func TestClientTLSIndependentErrors(t *testing.T) {
 		"tcp": {tlsProxy("tcp", ", tls: {client: terminate, client_ca_file: ca.pem}"),
 			[]string{"proxies[0].tls.client", "proxies[0].tls.client_ca_file"}},
 		"pg terminate": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {client_auth: require}"),
-			[]string{"proxies[0].pg.client_tls", "proxies[0].tls.client_auth"}},
+			[]string{"proxies[0].tls.cert_names", "proxies[0].tls.client_auth"}},
+		"pg terminate ca file": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem, client_auth: optional}"),
+			[]string{"proxies[0].tls.client_ca_file", "proxies[0].tls.client_auth"}},
 	} {
 		_, err := Load([]byte(c.doc))
 		if err == nil {
@@ -245,6 +251,7 @@ proxies:
   - {name: orders, protocol: grpc, listen: '127.0.0.1:19443', upstream: '127.0.0.1:9090', tls: {client: terminate, cert_names: [localhost], client_auth: none}}
   - {name: mocked, protocol: http, listen: '127.0.0.1:18444', tls: {client: terminate, cert_names: [mock.test]}, mock: {}}
   - {name: plain, protocol: tcp, listen: '127.0.0.1:18445', upstream: 'a:1', tls: {client_auth: none, cert_names: []}}
+  - {name: db, protocol: pg, listen: '127.0.0.1:18446', upstream: 'a:5432', pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [DB.localhost]}}
 `
 
 func TestClientTLSRoundTrip(t *testing.T) {
@@ -273,6 +280,7 @@ func TestClientTLSRoundTrip(t *testing.T) {
 	for _, s := range []string{
 		`"tls":{"upstream":true,"server_name":"api.internal","client":"terminate","cert_names":["api.localhost","localhost","127.0.0.1","::1"],"client_auth":"none"}`,
 		`"tls":{"client":"terminate","cert_names":["mock.test"],"client_auth":"none"}`,
+		`"tls":{"upstream":true,"cert_names":["db.localhost"],"client_auth":"none"},"pg":{"client_tls":"terminate"}`,
 	} {
 		if !strings.Contains(string(j), s) {
 			t.Errorf("JSON lacks %s:\n%s", s, j)

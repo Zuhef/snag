@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgproto3"
+
+	"github.com/zuhef/snag/internal/adapter"
 )
 
 // Injector decides which faults apply to a connection. The rules engine
@@ -71,6 +73,11 @@ const (
 	// interpreting it, so the client can negotiate TLS end to end with the
 	// upstream. Only L4 faults are possible in this mode.
 	ClientTLSPassthrough
+	// ClientTLSTerminate answers SSLRequest with 'S' and terminates the
+	// client's TLS with Options.ClientTLSConfig, so statements can still be
+	// inspected. A client that does not ask for TLS continues in
+	// plaintext, as in ClientTLSDeny.
+	ClientTLSTerminate
 )
 
 // DialFunc opens a new connection to the upstream server. ctx bounds the
@@ -82,6 +89,16 @@ type DialFunc func(ctx context.Context) (net.Conn, error)
 type Options struct {
 	// ClientTLS selects how client encryption requests are handled.
 	ClientTLS ClientTLSMode
+	// ClientTLSConfig is the server TLS config presented to clients in
+	// ClientTLSTerminate mode; it is not modified. Without one, SSLRequest
+	// is answered with 'N' as in ClientTLSDeny.
+	ClientTLSConfig *tls.Config
+	// OnClientTLS, when set, is called with the connection ID once a
+	// client's TLS handshake completed, before its StartupMessage is read.
+	OnClientTLS func(connID uint64, cs tls.ConnectionState)
+	// OnClientHandshake, when set, is called with the connection ID just
+	// before the relay answers 'S' and starts a client TLS handshake.
+	OnClientHandshake func(connID uint64)
 	// UpstreamTLS, when non-nil, makes the relay negotiate TLS with the
 	// upstream (SSLRequest, then a TLS handshake) before forwarding the
 	// StartupMessage or a CancelRequest. The upstream must accept TLS. The
@@ -266,13 +283,13 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 	stop := context.AfterFunc(ctx, func() { client.Close() })
 	defer stop()
 
-	br := bufio.NewReaderSize(client, 32<<10)
-	cr := newFrameReader(br)
-	cw := bufio.NewWriterSize(client, 32<<10)
-
+	cl := newClientLeg(client, false)
 	_ = client.SetReadDeadline(time.Now().Add(r.opts.StartupTimeout))
-	startup, user, database, err := r.readStartup(ctx, cr, cw, client)
+	startup, user, database, err := r.readStartup(ctx, id, client, cl)
 	if err != nil || startup == nil {
+		if err == nil && cl.tls {
+			_ = cl.conn.Close() // close_notify after a cancel sent inside TLS
+		}
 		client.Close()
 		return err
 	}
@@ -288,7 +305,7 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 				spec = *f.Error
 			}
 			spec.Severity = "FATAL"
-			sendFatal(cw, client, spec)
+			sendFatal(cl.cw, cl.conn, spec)
 			return fmt.Errorf("pg: startup fault %s", spec.SQLState)
 		}
 	}
@@ -299,7 +316,7 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 		if errors.Is(err, errUpstreamNoTLS) {
 			code = sqlstateUnableToConnect
 		}
-		sendFatal(cw, client, ErrorSpec{SQLState: code, Message: "snag: " + err.Error()})
+		sendFatal(cl.cw, cl.conn, ErrorSpec{SQLState: code, Message: "snag: " + err.Error()})
 		return err
 	}
 	stopU := context.AfterFunc(ctx, func() { upstream.Close() })
@@ -312,16 +329,32 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 	}
 	_ = client.SetReadDeadline(time.Time{})
 
-	s := newSession(ctx, r, id, client, cr, cw, upstream)
+	s := newSession(ctx, r, id, cl.conn, cl.cr, cl.cw, upstream)
 	return s.run()
+}
+
+// clientLeg is how the relay reads and writes the client: the raw conn,
+// or the TLS conn once the client's TLS was terminated.
+type clientLeg struct {
+	conn net.Conn
+	cr   *frameReader
+	cw   *bufio.Writer
+	tls  bool
+}
+
+func newClientLeg(c net.Conn, isTLS bool) *clientLeg {
+	return &clientLeg{conn: c, cr: newFrameReader(bufio.NewReaderSize(c, 32<<10)), cw: bufio.NewWriterSize(c, 32<<10), tls: isTLS}
 }
 
 // readStartup reads startup-phase packets until a StartupMessage arrives.
 // It answers encryption requests and forwards CancelRequests itself; in
 // that case it returns a nil startup body and the caller just closes.
-func (r *Relay) readStartup(ctx context.Context, cr *frameReader, cw *bufio.Writer, client net.Conn) (startup []byte, user, database string, err error) {
+// When it terminates the client's TLS on raw, cl reads and writes the TLS
+// conn from then on.
+func (r *Relay) readStartup(ctx context.Context, id uint64, raw net.Conn, cl *clientLeg) (startup []byte, user, database string, err error) {
 	var sawSSL, sawGSS bool
 	for {
+		cr, cw, client := cl.cr, cl.cw, cl.conn
 		body, err := cr.readStartup()
 		if err != nil {
 			if errors.Is(err, errFrameLength) {
@@ -331,6 +364,9 @@ func (r *Relay) readStartup(ctx context.Context, cr *frameReader, cw *bufio.Writ
 		}
 		code := binary.BigEndian.Uint32(body[:4])
 		switch {
+		case (code == codeSSLRequest || code == codeGSSENCRequest) && cl.tls:
+			sendFatal(cw, client, ErrorSpec{SQLState: sqlstateProtocolViolation, Message: "encryption already negotiated"})
+			return nil, "", "", errors.New("pg: encryption request inside TLS")
 		case code == codeSSLRequest || code == codeGSSENCRequest:
 			dup := (code == codeSSLRequest && sawSSL) || (code == codeGSSENCRequest && sawGSS)
 			if len(body) != 4 || dup {
@@ -344,6 +380,12 @@ func (r *Relay) readStartup(ctx context.Context, cr *frameReader, cw *bufio.Writ
 				// a buffer-stuffing attempt; PostgreSQL rejects it too.
 				sendFatal(cw, client, ErrorSpec{SQLState: sqlstateProtocolViolation, Message: "received unencrypted data after encryption request"})
 				return nil, "", "", errors.New("pg: data after encryption request")
+			}
+			if code == codeSSLRequest && r.opts.ClientTLS == ClientTLSTerminate && r.opts.ClientTLSConfig != nil {
+				if err := r.terminateTLS(ctx, id, raw, cl); err != nil {
+					return nil, "", "", err
+				}
+				continue
 			}
 			if _, err := client.Write([]byte{'N'}); err != nil {
 				return nil, "", "", err
@@ -359,6 +401,53 @@ func (r *Relay) readStartup(ctx context.Context, cr *frameReader, cw *bufio.Writ
 			return nil, "", "", fmt.Errorf("pg: unsupported protocol %#x", code)
 		}
 	}
+}
+
+// terminateTLS answers 'S' and runs the server handshake on raw, never on
+// the old buffered reader, which held nothing past the SSLRequest. A
+// failure is returned as an *adapter.ClientHandshakeError and the client
+// gets no FATAL: after 'S' only TLS may follow.
+func (r *Relay) terminateTLS(ctx context.Context, id uint64, raw net.Conn, cl *clientLeg) error {
+	if r.opts.OnClientHandshake != nil {
+		r.opts.OnClientHandshake(id)
+	}
+	if _, err := raw.Write([]byte{'S'}); err != nil {
+		return err
+	}
+	tc, hc, err := adapter.ServerHandshake(ctx, raw, r.opts.ClientTLSConfig)
+	if err != nil {
+		return &adapter.ClientHandshakeError{Class: adapter.ClassifyClientHandshake(err, raw, hc), SNI: hc.SNI()}
+	}
+	if r.opts.OnClientTLS != nil {
+		r.opts.OnClientTLS(id, tc.ConnectionState())
+	}
+	*cl = *newClientLeg(tlsClientConn{tc}, true)
+	return nil
+}
+
+// errClientTLS stands for a TLS failure on the client leg after the
+// handshake; the TLS library's text must not reach events or logs.
+var errClientTLS = errors.New("pg: client TLS error")
+
+// tlsClientConn is a terminated client connection whose read and write
+// errors, other than the ordinary ends of a connection, are errClientTLS.
+type tlsClientConn struct{ *tls.Conn }
+
+func (c tlsClientConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, cleanTLSErr(err)
+}
+
+func (c tlsClientConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, cleanTLSErr(err)
+}
+
+func cleanTLSErr(err error) error {
+	if benign(err) {
+		return err
+	}
+	return errClientTLS
 }
 
 // startupParams extracts user and database from StartupMessage parameters.

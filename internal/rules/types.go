@@ -311,7 +311,8 @@ type TLSSpec struct {
 
 // PGOptions holds Postgres-specific proxy options.
 type PGOptions struct {
-	// ClientTLS is ClientTLSDeny (default) or ClientTLSPassthrough.
+	// ClientTLS is ClientTLSDeny (default), ClientTLSPassthrough or
+	// ClientTLSTerminate.
 	ClientTLS string `yaml:"client_tls,omitempty" json:"client_tls,omitempty"`
 }
 

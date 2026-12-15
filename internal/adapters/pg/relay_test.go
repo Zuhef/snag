@@ -311,7 +311,7 @@ func TestPassthroughIsRaw(t *testing.T) {
 
 // selfSigned returns a server certificate for localhost and a pool that
 // trusts it.
-func selfSigned(t *testing.T) (tls.Certificate, *x509.CertPool) {
+func selfSigned(t testing.TB) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

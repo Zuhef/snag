@@ -214,3 +214,17 @@ func TestBuildRefusesClientTLSOnTCP(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 }
+
+// TestStatusTLSWithoutTLSBlock: the status of a proxy that terminates
+// through pg.client_tls without a tls block has status.tls and no
+// client_auth.
+func TestStatusTLSWithoutTLSBlock(t *testing.T) {
+	_, leaf, err := ClientTLSConfig(terminating(rules.ProtocolHTTP, "localhost"), ephemeralCA(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{spec: rules.ProxySpec{Name: "db", Protocol: rules.ProtocolPG, PG: &rules.PGOptions{ClientTLS: rules.ClientTLSTerminate}}, leaf: leaf}
+	if st := p.status(); st.TLS == nil || st.TLS.Mode != rules.ClientTLSTerminate || st.TLS.ClientAuth != "" || st.TLS.LeafSHA256 == "" {
+		t.Fatalf("status.tls %+v", st.TLS)
+	}
+}

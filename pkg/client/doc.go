@@ -64,14 +64,15 @@
 //
 // # HTTPS proxies
 //
-// An http, grpc or redis proxy whose TLS.Client is ClientTLSTerminate
-// presents its clients a certificate for TLS.CertNames, issued by snag's
-// local CA: a persistent one the user creates once with snag cert init
-// (snag never creates one by itself), or an in-memory one for a single
-// process when snag up or snag run is started with --ephemeral-ca.
-// Without a CA, or with a name the CA does not permit, AddProxy fails
-// with a conflict that says so. ProxyStatus.TLS describes the certificate
-// and Event.TLS the client's session.
+// An http, grpc or redis proxy whose TLS.Client is ClientTLSTerminate, or
+// a pg proxy whose PG.ClientTLS is ClientTLSTerminate, presents its
+// clients a certificate for TLS.CertNames, issued by snag's local CA: a
+// persistent one the user creates once with snag cert init (snag never
+// creates one by itself), or an in-memory one for a single process when
+// snag up or snag run is started with --ephemeral-ca. Without a CA, or
+// with a name the CA does not permit, AddProxy fails with a conflict that
+// says so. ProxyStatus.TLS describes the certificate and Event.TLS the
+// client's session.
 //
 // CA returns the root certificate (GET /v1/ca) and CertPool turns it into
 // the pool a client trusts. A test against "snag run --ephemeral-ca --
@@ -104,10 +105,11 @@
 //
 // Under snag run, SNAG_CA_CERT also names a file holding the root: with
 // --ephemeral-ca always (a temporary file removed when the run ends),
-// otherwise when the run's config file has a proxy with tls.client:
-// terminate (a disabled one is enough), and it is empty when neither
-// applies. Without --ephemeral-ca the root is snag/ca/root.pem under
-// $XDG_STATE_HOME (or ~/.local/state):
+// otherwise when the run's config file has a proxy that terminates client
+// TLS (tls.client: terminate, or pg.client_tls: terminate; a disabled one
+// is enough), and it is empty when neither applies. Without
+// --ephemeral-ca the root is snag/ca/root.pem under $XDG_STATE_HOME (or
+// ~/.local/state):
 //
 //	pem, err := os.ReadFile(os.Getenv("SNAG_CA_CERT"))
 //	if err != nil {

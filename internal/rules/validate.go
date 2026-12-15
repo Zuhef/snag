@@ -237,11 +237,9 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 			errs.add(path+".pg", "only valid for protocol pg")
 		}
 		switch p.PG.ClientTLS {
-		case "", ClientTLSDeny, ClientTLSPassthrough:
-		case ClientTLSTerminate:
-			errs.add(path+".pg.client_tls", "terminate is not supported yet (use deny or passthrough)")
+		case "", ClientTLSDeny, ClientTLSPassthrough, ClientTLSTerminate:
 		default:
-			errs.addf(path+".pg.client_tls", "must be deny or passthrough (got %q)", p.PG.ClientTLS)
+			errs.addf(path+".pg.client_tls", "must be deny, passthrough or terminate (got %q)", p.PG.ClientTLS)
 		}
 		if p.PG.ClientTLS == ClientTLSPassthrough && p.TLS != nil && p.TLS.Upstream {
 			errs.add(path+".tls.upstream", "cannot be combined with pg.client_tls: passthrough")

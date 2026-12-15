@@ -45,6 +45,14 @@ func TestProxyAddTLSClient(t *testing.T) {
 		"--tls-client", "terminate", "--tls-cert-name", "localhost"); !strings.Contains(out, "added proxy kv (redis)") || !strings.Contains(out, "listening") {
 		t.Fatalf("proxy add kv: %q", out)
 	}
+	if out := mustCLI(t, "proxy", "add", "--name", "db", "--protocol", "pg", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
+		"--pg-client-tls", "terminate", "--tls-cert-name", "localhost"); !strings.Contains(out, "added proxy db (pg)") || !strings.Contains(out, "listening") {
+		t.Fatalf("proxy add db: %q", out)
+	}
+	if p := proxyByName(t, in, "db"); p.PG == nil || p.PG.ClientTLS != rules.ClientTLSTerminate || p.TLS == nil ||
+		!reflect.DeepEqual(*p.TLS, rules.TLSSpec{CertNames: []string{"localhost"}, ClientAuth: rules.ClientAuthNone}) {
+		t.Fatalf("proxy db: pg %+v tls %+v", p.PG, p.TLS)
+	}
 	want := rules.TLSSpec{Upstream: true, Client: rules.ClientTLSTerminate, CertNames: []string{"api.localhost", "127.0.0.1"}, ClientAuth: rules.ClientAuthNone}
 	if p := proxyByName(t, in, "both"); p.TLS == nil || !reflect.DeepEqual(*p.TLS, want) {
 		t.Fatalf("proxy both tls %+v", p.TLS)
@@ -54,7 +62,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 	if !strings.Contains(out, "TLS") {
 		t.Fatalf("proxy ls has no TLS column:\n%s", out)
 	}
-	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "kv": "client", "up": "upstream", "plain": "-"} {
+	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "kv": "client", "up": "upstream", "plain": "-", "db": "client"} {
 		if !hasRowField(out, name, col) {
 			t.Fatalf("proxy ls: %s should show %s:\n%s", name, col, out)
 		}
@@ -64,7 +72,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range views {
-		terminates := v.Name == "both" || v.Name == "cl" || v.Name == "kv"
+		terminates := v.Name == "both" || v.Name == "cl" || v.Name == "kv" || v.Name == "db"
 		if st := v.Status.TLS; terminates != (st != nil) || terminates && (st.Mode != "terminate" || st.LeafSHA256 == "" || !reflect.DeepEqual(st.CertNames, v.TLS.CertNames)) {
 			t.Fatalf("proxy ls --json %s: status.tls %+v", v.Name, st)
 		}
@@ -78,6 +86,11 @@ func TestProxyAddTLSClient(t *testing.T) {
 	mustCLI(t, "proxy", "enable", "both")
 	if p := proxyByName(t, in, "both"); !p.Enabled || p.TLS == nil || !reflect.DeepEqual(*p.TLS, want) {
 		t.Fatalf("proxy both after disable/enable: %+v %+v", p, p.TLS)
+	}
+	mustCLI(t, "proxy", "disable", "db")
+	mustCLI(t, "proxy", "enable", "db")
+	if p := proxyByName(t, in, "db"); !p.Enabled || p.PG == nil || p.PG.ClientTLS != rules.ClientTLSTerminate || p.TLS == nil || len(p.TLS.CertNames) != 1 {
+		t.Fatalf("proxy db after disable/enable: pg %+v tls %+v", p.PG, p.TLS)
 	}
 }
 
@@ -114,7 +127,8 @@ func TestProxyAddTLSRefused(t *testing.T) {
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "*.localhost"}, "  tls.cert_names[0]: wildcard names are not supported; list each name"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require"}, "  tls.client_auth: optional and require are not supported yet"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: client certificates are not supported yet"},
-		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate", "--tls-cert-name", "localhost"}, "  pg.client_tls: terminate is not supported yet"},
+		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate"}, "  tls.cert_names: required when snag terminates client TLS"},
+		{[]string{"--protocol", "pg", "--pg-client-tls", "on"}, "  pg.client_tls: must be deny, passthrough or terminate (got \"on\")"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost"}, noCAHint[:len("proxy ")] + `x: client TLS needs a local CA; run "snag cert init"`},
 	} {
 		r := runCLI(t, append(append([]string(nil), base...), c.args...)...)
@@ -126,7 +140,7 @@ func TestProxyAddTLSRefused(t *testing.T) {
 		t.Fatalf("%d proxies after refused adds", n)
 	}
 	help := strings.Join(strings.Fields(mustCLI(t, "proxy", "add", "--help")), " ")
-	for _, flag := range []string{"--tls-client string", "--tls-cert-name stringArray", "--tls-client-auth string", "--tls-client-ca-file string", "pg only: deny (default) or passthrough"} {
+	for _, flag := range []string{"--tls-client string", "--tls-cert-name stringArray", "--tls-client-auth string", "--tls-client-ca-file string", "pg only: deny (default), passthrough or terminate"} {
 		if !strings.Contains(help, flag) {
 			t.Errorf("proxy add --help lacks %q:\n%s", flag, help)
 		}

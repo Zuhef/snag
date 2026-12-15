@@ -182,9 +182,10 @@ Tracing: OTLP -> 127.0.0.1:4318/v1/traces
 ```
 
 When an enabled proxy of the config terminates client TLS (`tls.client:
-terminate`), snag reads the local CA from `$XDG_STATE_HOME/snag/ca` (the
-one `snag cert init` creates) to issue that proxy's certificate, and a
-line with the fingerprint of its root comes before the seed:
+terminate`, or `pg.client_tls: terminate`), snag reads the local CA from
+`$XDG_STATE_HOME/snag/ca` (the one `snag cert init` creates) to issue that
+proxy's certificate, and a line with the fingerprint of its root comes
+before the seed:
 
 ```
 Local CA: sha256 0a11f69985bb8be3af1effc26a15e7b42ac3df4391b75e498784fc0c1957d32d
@@ -603,10 +604,10 @@ request itself (404 until a route matches).
 | `--tls-ca-file` | PEM file of CA certificates for the upstream. |
 | `--tls-insecure-skip-verify` | Do not verify the upstream certificate (dangerous). |
 | `--tls-client` | `terminate`: snag terminates the clients' TLS with a certificate from the local CA (`http`, `grpc` and `redis`). |
-| `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate`). |
+| `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate` or `--pg-client-tls terminate`). |
 | `--tls-client-auth` | Client certificate check: `none`. `optional` and `require` are not supported yet and are refused. |
 | `--tls-client-ca-file` | PEM file of the CAs that sign client certificates; not supported yet and refused. |
-| `--pg-client-tls` | pg only: `deny` (default) or `passthrough`. `terminate` is not supported yet and is refused. |
+| `--pg-client-tls` | pg only: `deny` (default), `passthrough` or `terminate` (snag terminates the clients' TLS after their SSLRequest; needs `--tls-cert-name` and a local CA). See [Postgres client TLS](CONFIG.md#postgres-client-tls). |
 | `--mysql-client-tls` | mysql only: `deny` (default) or `passthrough`. |
 
 ```
@@ -626,8 +627,10 @@ added proxy secure (http) 127.0.0.1:18443 -> 127.0.0.1:8000 [listening]
 The values are passed to the server unchanged, so a refused value fails
 with the server's validation message, and a proxy that terminates TLS
 without a usable local CA fails with the `snag up` hint (above). The
-client TLS mode of a pg or mysql proxy shows only in `snag proxy ls
---json`, as `client_tls` in its `pg` or `mysql` object. `--mysql-client-tls` on another
+client TLS modes `deny` and `passthrough` of a pg or mysql proxy show
+only in `snag proxy ls --json`, as `client_tls` in its `pg` or `mysql`
+object; a pg proxy with `--pg-client-tls terminate` also shows `client`
+in the TLS column. `--mysql-client-tls` on another
 protocol fails with `mysql: only valid for protocol mysql`.
 
 ### snag proxy ls

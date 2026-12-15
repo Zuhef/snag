@@ -9,17 +9,34 @@
 // The relay reads the startup packets itself. With ClientTLSDeny it answers
 // SSLRequest and GSSENCRequest with 'N' so the session continues in
 // plaintext and every message is visible; with ClientTLSPassthrough the
-// connection is relayed byte for byte (L4 faults only). A CancelRequest is
+// connection is relayed byte for byte (L4 faults only). With
+// ClientTLSTerminate it answers SSLRequest with 'S', runs the server TLS
+// handshake with Options.ClientTLSConfig on the raw connection (bounded
+// by 30 seconds and by Options.StartupTimeout) and reads the rest of the
+// session through TLS with a new reader and writer; GSSENCRequest still
+// gets 'N', a client that never asks for TLS stays plaintext, and an
+// encryption request inside TLS is refused with FATAL 08P01. With
+// ClientTLSDeny and ClientTLSTerminate, bytes that arrive together with an
+// encryption request are refused with FATAL 08P01, as PostgreSQL does;
+// on a terminating relay, bytes that arrive after it are taken as the
+// start of the TLS handshake, which then fails. Either way, plaintext a
+// client (or an attacker in the path) sent early is never read as if it
+// had arrived inside TLS. A failed handshake is returned as an
+// *adapter.ClientHandshakeError and the client gets no FATAL; after the
+// handshake, errors of the client's TLS layer are reported without the
+// TLS library's text. A CancelRequest, plaintext or inside TLS, is
 // forwarded verbatim on a fresh upstream connection, which works because
-// the client holds the server's own BackendKeyData. The Injector's Startup
-// hook can reject the connection with a FATAL error before the upstream is
-// dialed. With Options.UpstreamTLS the relay sends SSLRequest upstream,
-// requires 'S' and runs a verified TLS handshake; it never falls back to
-// plaintext. Opening the upstream connection, TLS included, is bounded by
-// Options.ConnectTimeout. Authentication (cleartext, MD5, SCRAM-SHA-256) is relayed
-// untouched: the client-to-relay leg is plaintext, so SCRAM without channel
-// binding works end to end. Password and SASL messages are never inspected
-// or logged.
+// the client holds the server's own BackendKeyData. The Injector's
+// Startup hook can reject the connection with a FATAL error before the
+// upstream is dialed. With Options.UpstreamTLS the relay sends
+// SSLRequest upstream, requires 'S' and runs a verified TLS handshake;
+// it never falls back to plaintext. Opening the upstream connection, TLS
+// included, is bounded by Options.ConnectTimeout. Authentication
+// (cleartext, MD5, SCRAM-SHA-256) is relayed untouched, so SCRAM without
+// channel binding works end to end. SCRAM channel binding cannot pass a
+// terminated connection when the upstream leg is TLS too: the client
+// binds to the relay's certificate and the server checks its own.
+// Password and SASL messages are never inspected or logged.
 //
 // # Framing
 //

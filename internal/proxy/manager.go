@@ -514,7 +514,11 @@ func (p *proxy) status() Status {
 	if p.leaf != nil {
 		li := p.leaf.Info()
 		st.TLS = &TLSStatus{Mode: rules.ClientTLSTerminate, CertNames: li.Names, LeafNotAfter: li.NotAfter,
-			LeafSHA256: li.SHA256, CASHA256: li.CASHA256, ClientAuth: p.spec.TLS.ClientAuth, Problem: li.Problem}
+			LeafSHA256: li.SHA256, CASHA256: li.CASHA256, Problem: li.Problem}
+		// pg and mysql terminate through client_tls, so the tls block may be absent.
+		if p.spec.TLS != nil {
+			st.TLS.ClientAuth = p.spec.TLS.ClientAuth
+		}
 	}
 	return st
 }
