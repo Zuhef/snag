@@ -157,7 +157,7 @@ used.
 | 403 | Foreign `Origin`, missing `X-Snag-CSRF`, `/auth` subresource request. |
 | 404 | Unknown proxy, rule or mock route name, a proxy without a mock block (`no mock block`), unknown `/v1` path, service worker script fetch. |
 | 405 | Method not allowed on that path. |
-| 409 | Name already in use, or a listener could not be bound (the reason is in `error`), or the config kept changing while mock fixtures were read (`config changed while reading mock files; retry`). |
+| 409 | Name already in use, or a listener could not be bound (the reason is in `error`), or a proxy that terminates client TLS could not be built (no local CA, a CA that cannot be loaded, or a `cert_names` entry the CA does not permit: `apply failed: proxy api: client TLS needs a local CA; run "snag cert init" ...`), or the config kept changing while mock fixtures were read (`config changed while reading mock files; retry`). |
 | 413 | Body over 1 MiB (on mock endpoints the message adds `use body_file for large bodies`). |
 | 415 | Unsupported Content-Type (for example YAML on PATCH). |
 | 421 | `Host` not allowed. |
@@ -239,11 +239,24 @@ its container this way: its client connects to the mapped port and sends
 `ProxyView` is a ProxySpec without its `mock` block, plus its runtime
 status. For a proxy with a mock block, `status.mock` summarizes it:
 `routes`, `enabled_routes`, `block_unmatched` (the effective value: `true`
-also when the proxy has no upstream) and `upstream_less`:
+also when the proxy has no upstream) and `upstream_less`.
+
+For a running proxy with `tls.client: terminate`, `status.tls` describes
+the certificate it presents: `mode` (`terminate`), `cert_names`,
+`leaf_not_after` and `leaf_sha256` (the current certificate, renewed
+every 3 days), `ca_sha256` (the root of the local CA that issued it),
+`client_auth` and, when the certificate can no longer be renewed (the CA
+was removed, cannot be loaded or no longer permits the names), `problem`.
+It is absent on other proxies and on a disabled one. For example:
 
 ```json
 {"name":"web","protocol":"http","listen":"127.0.0.1:18000","upstream":"127.0.0.1:8000","enabled":true,
  "status":{"listening":true,"addr":"127.0.0.1:18000","active_conns":0,"error":""}}
+{"name":"secure","protocol":"http","listen":"127.0.0.1:18443","upstream":"127.0.0.1:8000","enabled":true,
+ "tls":{"client":"terminate","cert_names":["localhost","127.0.0.1"],"client_auth":"none"},
+ "status":{"listening":true,"addr":"127.0.0.1:18443","active_conns":0,"error":"",
+           "tls":{"mode":"terminate","cert_names":["localhost","127.0.0.1"],"leaf_not_after":"2026-12-22T03:32:54Z",
+                  "leaf_sha256":"5f1c...","ca_sha256":"0a11...","client_auth":"none"}}}
 {"name":"api","protocol":"http","listen":"127.0.0.1:18130","upstream":"","enabled":true,
  "status":{"listening":true,"addr":"127.0.0.1:18130","active_conns":0,"error":"",
            "mock":{"routes":1,"enabled_routes":0,"block_unmatched":true,"upstream_less":true}}}
@@ -326,7 +339,10 @@ proxy's block or of its route with the same name, so the config-wide
 limits count as they would for the write (`proxy` with another kind
 answers 400, an unknown proxy 404). Because a same-named route is
 replaced, validate says ok for a route that `POST .../mock/routes` would
-refuse with 409. Validation never reads `body_file` fixtures. Deadlines are
+refuse with 409. Validation never reads `body_file` fixtures, nor the
+local CA: a proxy with `tls.client: terminate` that validates can still
+fail the write with 409 `apply failed` when there is no usable CA or the
+CA does not permit one of its `cert_names`. Deadlines are
 checked as the matching write would check them: a rule's `expires_at`
 (without `ttl`) must lie ahead and at most 168h ahead, as for POST; in a
 config, an `expires_at` that differs from the running rule's must be at
@@ -807,6 +823,7 @@ same event object:
 | `redis` | On the terminal event of every Redis command (`{}` when nothing is set) and on a Redis startup fault: `keys` (number of keys examined, at most 64), `key` (the first examined key, only with [`log.redis_keys`](CONFIG.md#log); bytes outside printable ASCII and the backslash written as `\xNN`, at most 200 bytes), `error` (code of the injected error, such as `READONLY`), `reply` (what became of the server's reply when the client did not get it as sent: `miss`, `watch_abort`, `dropped`, or `lost` when the connection ended first) and `passthrough` (why the connection is relayed uninspected from this command on: `subscribe`, `monitor`, `client_reply`, `replication`, `inline`, or `framing` and `unsolicited` when the server's reply could not be matched to a command). No other argument and no reply content is ever recorded. A `redis_terminate` event has no `reply`. A `redis_watch_abort` on an EXEC without MULTI is not carried out: the event is a `pass`. |
 | `mysql` | On the terminal event of every inspected MySQL statement and on a MySQL startup fault: `command` (`query` for a COM_QUERY, `execute` for an execute of a prepared statement, `startup`), `errno` (the error number the client got in place of a faulted statement: the injected one, or the server's own when the server answered snag's substitute with an error; absent when snag did not replace the statement, so a server error on an untouched statement leaves it out), `rollback` (`true` when snag decided to roll the transaction back before the error: `rollback: true`, a rollback preset, or a faulted COMMIT) and `skipped` (why a `mysql_error` was not applied: `long_data`, `bind_budget` or `unclassified`). The statement text is in `detail`, normalized, only with [`log.mysql_statements`](CONFIG.md#log); `detail` is `startup` on a startup fault. Nothing from the login and no parameter value is ever recorded. A startup that passes produces no event. |
 | `mock`, `mock_miss` | On the terminal event of an HTTP request a [mock](CONFIG.md#mock) answered: `mock` names the route (the detail notes `mock <route> #<k>`, k the 1-based response), or `mock_miss` is `true` when no route matched and the block's `unmatched` response answered (detail `mock: no route matched`). Neither makes the event a `fault` or sets `upstream_error`, and a miss produces no `error` event. Absent otherwise. |
+| `tls` | On the terminal event (`pass` or `fault`) and the `error` events of an HTTP request or gRPC call over a client TLS session snag terminated: `version` (`1.2` or `1.3`), `alpn` (the negotiated protocol, absent when the client offered none), `sni` (the client's server name, control and format characters replaced by `?`, at most 253 bytes; absent when it sent none) and `resumed` (`true` for a resumed session). A failed handshake produces one `error` event without `req_id` whose `detail` is `client TLS handshake failed: <class>`, plus ` (sni=<name>)` when the client sent one; the classes are `timeout` (with ` (an L4 fault was active on this connection)` when a connection action acted on it), `not TLS`, `client rejected the certificate (does it trust the snag CA?)`, `no common application protocol (ALPN)`, `no common TLS version or cipher suite`, `local CA expired`, `local CA unavailable`, `connection closed` and `other`. A connection that sends nothing and closes produces none. |
 | `trace_id`, `span_id`, `parent_span_id` | With an [`otel`](CONFIG.md#otel) block, on the terminal event of a sampled HTTP request, gRPC call, Postgres or MySQL statement: the trace, snag's span and, when the request named a valid parent, the caller's span (32, 16 and 16 lowercase hex characters). The `error` event of the same request (upstream failure, 421) carries the same IDs. Absent otherwise: on unsampled requests, connection-level faults, startup faults, `conn_open`, `conn_close` and `config` events. `span_id`, and the `trace_id` of a trace snag starts, are random, so they differ between runs with the same seed; a continued trace keeps the caller's `trace_id` and `parent_span_id`. |
 | `body` | `{encoding, before, after, truncated}` when `log.capture_bodies` is on and a body action changed the body. When retained bodies exceed snag's memory budget (only with a raised `log.max_body_bytes`), older events carry `{"truncated": true}` without `before` and `after`. |
 

@@ -54,7 +54,7 @@ func validateMocks(c *Config, errs *ValidationErrors) {
 			errs.add(path, "only http proxies support mock")
 			continue
 		}
-		if t := p.TLS; p.Upstream == "" && t != nil && *t != (TLSSpec{}) {
+		if t := p.TLS; p.Upstream == "" && t != nil && (t.Upstream || t.ServerName != "" || t.CAFile != "" || t.InsecureSkipVerify) {
 			errs.add(joinIndex("proxies", i)+".tls", "needs an upstream")
 		}
 		if u := m.Unmatched; u != nil {

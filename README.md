@@ -48,8 +48,8 @@ upstream):
 
 | Protocol | Client side | Upstream side |
 |---|---|---|
-| `http` | HTTP/1.x, plaintext | HTTP/1.1, plaintext or TLS |
-| `grpc` | HTTP/2 cleartext (h2c, prior knowledge) | h2c, or HTTP/2 over TLS |
+| `http` | HTTP/1.x, plaintext or HTTPS with the local CA (`tls.client: terminate`) | HTTP/1.1, plaintext or TLS |
+| `grpc` | HTTP/2 cleartext (h2c, prior knowledge), or HTTP/2 over TLS with the local CA | h2c, or HTTP/2 over TLS |
 | `pg` | Postgres wire protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `redis` | RESP2 and RESP3, plaintext (TLS from the client is refused) | plaintext or TLS |
 | `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
@@ -728,16 +728,19 @@ cut. Every action is described in
 
 snag is a reverse proxy: you change the address your application uses for a
 dependency to snag's `listen` address. Use `127.0.0.1` or `localhost`.
-An `http` proxy answers `421` to requests whose `Host` is another name
-(see [Security model](#security-model)). To reach it by another name,
+An `http` proxy answers `421` to requests whose `Host` is another name,
+except, over TLS, one of the proxy's DNS `tls.cert_names` (see
+[Security model](#security-model)). To reach it by another name,
 such as an `/etc/hosts` entry or `host.docker.internal`, set
 `allow_remote: true` on that proxy. Clients that connect over a Unix socket
 bypass snag.
 
 | Protocol | What the application connects to |
 |---|---|
-| `http` | Base URL `http://127.0.0.1:18080`. The client always speaks plain HTTP to snag. If the real upstream is HTTPS, set `tls: { upstream: true }` and snag makes the TLS connection. The `Host` header sent upstream is the upstream address from the config. |
+| `http` | Base URL `http://127.0.0.1:18080`. If the real upstream is HTTPS, set `tls: { upstream: true }` and snag makes the TLS connection. The `Host` header sent upstream is the upstream address from the config. |
+| `https` | Base URL `https://127.0.0.1:18443` (or `https://localhost:18443`) on an `http` proxy with `tls: { client: terminate, cert_names: [localhost, 127.0.0.1] }`; the client trusts snag's root certificate (see [HTTPS and TLS from clients](#https-and-tls-from-clients)). |
 | `grpc` | Target `127.0.0.1:19090` with plaintext (insecure) transport credentials. snag speaks h2c with prior knowledge to the client. Upstream TLS is set with `tls: { upstream: true }`. |
+| `grpcs` | Target `127.0.0.1:19443` with TLS transport credentials that trust snag's root certificate, on a `grpc` proxy with `tls: { client: terminate, cert_names: [127.0.0.1] }`. |
 | `pg` | DSN `postgres://user:password@127.0.0.1:15432/dbname?sslmode=disable`. See below for TLS. |
 | `redis` | `redis://127.0.0.1:16379` (RESP2 or RESP3, plaintext from the client to snag). Upstream TLS is set with `tls: { upstream: true }`. |
 | `mysql` | `mysql -h 127.0.0.1 -P 13306 -u app -p shop` (not `-h localhost`, which the mysql client takes as its Unix socket); Go (go-sql-driver/mysql) `app:password@tcp(127.0.0.1:13306)/shop`; JDBC `jdbc:mysql://127.0.0.1:13306/shop` or `jdbc:mariadb://127.0.0.1:13306/shop?sslMode=disable`; PHP `new mysqli('127.0.0.1', 'app', $password, 'shop', 13306)`. See below for TLS and authentication. |
@@ -829,6 +832,128 @@ mysqlnd lack it. PHP's compression options (`MYSQLI_CLIENT_COMPRESS`,
 `PDO::MYSQL_ATTR_COMPRESS`) make mysqlnd compress although snag does not
 offer compression, so snag refuses such a client with `ERROR 1043`.
 
+## HTTPS and TLS from clients
+
+By default clients speak plaintext to snag. An `http` or `grpc` proxy
+with `tls: { client: terminate }` accepts TLS instead: snag ends the
+client's TLS session, so rules see the decrypted requests, and presents a
+certificate for the proxy's `cert_names` issued by a local certificate
+authority. You create that CA once (see [Local CA](#local-ca)); snag
+never creates one by itself and never installs it anywhere. Upstream TLS
+(`tls.upstream`) is independent: either leg, both or neither can use TLS.
+
+Quick start:
+
+```sh
+snag cert init
+```
+
+```yaml
+version: 1
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18443
+    upstream: 127.0.0.1:8000
+    tls: { client: terminate, cert_names: [localhost, 127.0.0.1] }
+```
+
+```sh
+snag up -c snag.yaml
+curl --cacert ~/.local/state/snag/ca/root.pem https://localhost:18443/
+```
+
+The root certificate is `$XDG_STATE_HOME/snag/ca/root.pem`
+(`~/.local/state/snag/ca/root.pem` without `XDG_STATE_HOME`). Give it to
+the client the way the client takes extra roots (`--cacert`,
+`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `RootCAs` in Go), or see
+[Trusting the local CA](#trusting-the-local-ca). Under `snag run` the
+command gets its path in `SNAG_CA_CERT` when the config has a proxy that
+terminates TLS.
+
+What snag does with the CA:
+
+- It reads the CA when a proxy that terminates TLS is built: at start,
+  or when such a proxy is added or changed through the API or the CLI.
+  Proxies that do not terminate TLS, and disabled ones, never read it.
+  Without a CA, `snag up` and `snag run` do not start when an enabled
+  proxy terminates TLS, and an API change is refused with 409:
+
+  ```
+  snag: start proxies: proxy api: client TLS needs a local CA; run "snag cert init" (snag never creates one by itself) or start with --ephemeral-ca
+  ```
+
+- When an enabled proxy of the startup config terminates TLS, `snag up` prints
+  `Local CA: sha256 <fingerprint of the root>` before the seed, and logs
+  a warning when the CA expires in less than 30 days.
+- Each terminating proxy gets its own certificate for exactly its
+  `cert_names`, an ECDSA P-256 leaf valid for 7 days and renewed every 3
+  days, kept in memory only. snag checks the CA files at most once a
+  minute while handshakes arrive: a CA created anew with `snag cert init
+  --force` is used from the next check on, and a removed CA stops
+  renewals while the current certificate serves until it expires.
+- `snag proxy ls` shows `client` (or `client+upstream`) in its TLS
+  column, and the proxy's `status.tls` in the API holds the names, the
+  certificate's expiry and fingerprint, the root's fingerprint and any
+  problem renewing it.
+
+**Names.** `cert_names` lists DNS names and IP addresses, at most 16, no
+wildcards. Each must lie inside the names the CA permits: by default
+`localhost` and names under it, `127.0.0.0/8` and `::1`. A name outside
+them stops the proxy from starting:
+
+```
+snag: start proxies: proxy api: tls.cert_names[1]: "api.example.com" is not permitted by the local CA (permitted: localhost, 127.0.0.0/8, ::1/128); re-create the CA with snag cert init --force --permit ... (names outside localhost, test, example and invalid also need --allow-real-names)
+```
+
+The `Host` check of `http` proxies (see [Security model](#security-model))
+also accepts, over TLS only, a `Host` that equals one of the proxy's DNS
+names. Name proxies under `localhost` (`api.localhost`) or under a
+domain you map to 127.0.0.1 yourself (`api.snag.test`, with `--permit
+test` at `snag cert init`), not with real host names.
+
+**Protocols.** TLS 1.2 and 1.3; for TLS 1.2 only the ECDHE-ECDSA suites
+with AES-GCM or ChaCha20-Poly1305. snag offers one application protocol
+(ALPN) per proxy:
+
+| Proxy | ALPN | Clients |
+|---|---|---|
+| `http` | `http/1.1` | A client that offers `h2` and `http/1.1` (browsers, curl, Go) gets HTTP/1.1, and so does one that offers no ALPN. One that offers only `h2` fails the handshake. |
+| `grpc` | `h2` | gRPC clients with TLS credentials (grpc-go `credentials.NewClientTLSFromCert`). A client that does not speak HTTP/2 is refused. |
+
+WebSockets (`wss://`) and event streams work over HTTPS as over plaintext.
+On `http` proxies, `Strict-Transport-Security` and `Alt-Svc` are removed
+from upstream responses, so a browser does not pin the name to HTTPS or
+move to another protocol; a `set_headers` rule can still add them. snag
+adds no `X-Forwarded-Proto`: an upstream that needs to know the client
+used HTTPS gets it from a rule:
+
+```yaml
+rules:
+  - name: forwarded-proto
+    proxy: api
+    actions:
+      - set_headers: { request: { X-Forwarded-Proto: https } }
+```
+
+**Events.** Every `pass` and `fault` event of a request over TLS carries
+`tls` (`version`, `alpn`, `sni`). A failed handshake is one `error` event
+with a fixed class instead of the TLS library's text, for example
+`client TLS handshake failed: client rejected the certificate (does it
+trust the snag CA?) (sni=localhost)` for a client that does not trust the
+root; a connection that sends nothing and closes (a port probe, a health
+check) produces none. Handshake failures count in the proxy's `errors`,
+never as requests. A plain `http://` request to the TLS port gets `400
+Bad Request` (see [CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
+
+**Connection actions see ciphertext.** `latency`, `bandwidth`, `stall`
+and the other connection actions act below TLS, and the handshake runs
+through them within its 30 s limit: `latency: {ms: 6000}` still lets
+requests through (about 24 s for the first one), a `stall` fails the
+handshake after 30 s, and `corrupt_bytes` breaks the TLS session instead
+of corrupting the payload. [CONFIG.md](docs/CONFIG.md#l4-actions-on-tls-proxies)
+has the timings, including those of `bandwidth`.
+
 ## CI: snag run
 
 `snag run` starts the proxies of a config and a private control API
@@ -849,7 +974,7 @@ Exit status of `snag run`:
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
 | 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
-| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, command not found, a report or `--har` file that could not be written |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, a report or `--har` file that could not be written |
 | 122 | the command exited 0, but at least one expectation FAILED |
 | 121 | the command exited 0, but the expectations were INCONCLUSIVE (too little traffic to decide) and the inconclusive policy (`expect.inconclusive` or `--inconclusive`) is `fail` (the default) |
 
@@ -905,6 +1030,12 @@ expect:
 Routes are told apart by method and path. When several clients of the
 test share a route, add a header that tells them apart to `key_headers`
 (see [CONFIG.md](docs/CONFIG.md#retry_after)).
+
+If every TLS handshake fails (for example the client does not trust
+snag's CA), no requests are recorded: a `min_requests` check fails (122)
+and rate checks are inconclusive (121 unless the inconclusive policy is
+`pass`). Handshake failures appear only in the proxy's `errors` and the
+event log.
 
 `--fail-unfired` adds a check for every rule that was enabled at some time
 during the run, `--no-expect` skips the block. See
@@ -1991,7 +2122,36 @@ hosts, so its control API is locked to the local user by default.
   such as Vite's or webpack-dev-server's, and would expose upstreams that
   only your machine can reach (VPN, TLS-only), and mock fixture files. `allow_remote: true` on a
   proxy turns the check off for that proxy. Refused requests produce an
-  `error` event.
+  `error` event. On a proxy that terminates client TLS, a `Host` equal to
+  one of its `tls.cert_names` is also accepted, over TLS only: the
+  browser has then checked the certificate for that name, and a
+  rebinding page under another name gets a certificate that does not
+  match it.
+- **Client TLS on http and grpc proxies.** Terminating TLS adds a few
+  points to the ones above:
+  - A rebinding page that reaches an HTTPS proxy fails the handshake in
+    the browser, because the proxy's certificate has no name of the
+    page's; the Host check above still applies.
+  - An upstream behind an HTTPS proxy on `localhost` or `127.0.0.1`
+    could set browser state for the whole host, because browsers apply
+    `Strict-Transport-Security` and cookies per host, not per port. snag
+    removes `Strict-Transport-Security` and `Alt-Svc` from upstream
+    responses (a `set_headers` rule can still add them), so the
+    dashboard, which is plain HTTP, is not forced to HTTPS. Cookies are
+    not removed: as with plaintext proxies, an upstream can set or clear
+    cookies that the dashboard's host also receives. Open the dashboard
+    under a different host name from your HTTPS proxies, for example the
+    dashboard at `127.0.0.1` and the proxies at `api.localhost`.
+  - The handshake runs on the connection's own goroutine and must finish
+    within 30 s, connection actions included; a pending handshake holds
+    at most about 64 KiB. Nothing limits the number of pending
+    handshakes except `max_conns`, when it is set.
+  - Only TLS 1.2 and 1.3 are accepted, TLS 1.2 only with ECDHE-ECDSA
+    suites with AES-GCM or ChaCha20-Poly1305. Each protocol offers only
+    its own application protocol (ALPN), and a client that offers only
+    other ones fails the handshake.
+  - Proxy certificates and their keys live in memory only and are valid
+    for 7 days.
 - **Upstream TLS** verifies certificates by default (system roots, or
   `ca_file`). `insecure_skip_verify: true` must be set explicitly and logs a
   warning. `ca_file` must be a regular file (a symbolic link to one is
@@ -2391,8 +2551,10 @@ loopback API instead.
 
 **HTTP**
 
-- Clients must speak plain HTTP/1.x to snag (no TLS, no HTTP/2). snag makes
-  the TLS connection to the upstream, which it speaks HTTP/1.1 to.
+- Clients speak HTTP/1.x to snag, in plaintext or over TLS that snag
+  terminates (`tls.client: terminate`), never HTTP/2: a client that offers
+  only `h2` fails the TLS handshake. snag makes the TLS connection to the
+  upstream, which it speaks HTTP/1.1 to.
 - `json_mutate` re-encodes the document: object keys come out sorted and
   whitespace is lost. Bodies with a `Content-Encoding` other than identity,
   and bodies that are not valid JSON, are passed through unmodified with an
@@ -2443,9 +2605,44 @@ loopback API instead.
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
   the server and produce no event.
 
+**HTTPS and TLS from clients** (`http` and `grpc` proxies with
+`tls.client: terminate`)
+
+- Certificates cover exactly the names listed in `cert_names`, and only
+  names the local CA permits: no wildcard certificates, and no
+  certificate made up for whatever host a client asks for (snag is a
+  reverse proxy, not an intercepting forward proxy).
+- There are no TLS faults: no injected alerts, handshake failures or
+  certificate problems. Connection actions act on the encrypted bytes
+  only (see [CONFIG.md](docs/CONFIG.md#l4-actions-on-tls-proxies)).
+- `drop` ends a TLS connection with a TCP reset, and `truncate` without
+  `fix_length` and an SSE `end: abort` close it after the cut, all
+  without a TLS `close_notify`. Clients that require one (the `openssl
+  s_client` tool, for example) report a truncation.
+- The certificates are ECDSA only. A client that supports only RSA
+  certificates fails the handshake, and so does an HTTP/2 client limited
+  to TLS 1.2 that offers only `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`,
+  the suite HTTP/2 makes mandatory for TLS 1.2.
+- snag adds no `X-Forwarded-Proto` or other `X-Forwarded-*` header, so
+  the upstream does not know the client used HTTPS. An upstream that
+  builds absolute URLs or redirects emits `http://host:PORT/...`, which
+  then reaches the TLS port in plaintext and gets `400`. Add the header
+  with a `set_headers.request` rule (see
+  [HTTPS and TLS from clients](#https-and-tls-from-clients)).
+- The handshake must finish within 30 s, and injected connection delays
+  (`latency`, `bandwidth`, `stall`) count towards that limit. A client
+  stalled in its handshake holds a `max_conns` slot for up to 30 s.
+- Which names a CA permits beyond the defaults is checked only by the
+  `--allow-real-names` gate of `snag cert init`; there is no public
+  suffix check.
+- Handshake bytes, ciphertext and certificate serials are random, so a
+  fixed `seed` reproduces which bytes a connection action hits but not
+  which TLS record they belong to.
+
 **gRPC**
 
-- Clients connect with h2c only (no TLS, no HTTP/1.1 upgrade).
+- Clients connect with h2c or, with `tls.client: terminate`, HTTP/2 over
+  TLS that snag terminates; there is no HTTP/1.1 upgrade.
 - Faults apply when a call starts, before anything is forwarded. There are
   no faults between messages of a streaming call. Connection-level actions
   still shape the stream throughout.
@@ -2840,9 +3037,9 @@ is not supported.
 **Terminal UI.** Tested in tmux and in a pseudo-terminal with
 `TERM=xterm-256color` only.
 
-**Not implemented.** snag does not terminate client TLS (no local CA or
-HTTPS interception, no TLS from Redis clients, and TLS from MySQL clients
-only relayed untouched with `client_tls: passthrough`), has no ramps that move a
+**Not implemented.** snag terminates client TLS only on `http` and `grpc`
+proxies (no HTTPS interception of arbitrary hosts, no TLS from Redis
+clients, and TLS from MySQL clients only relayed untouched with `client_tls: passthrough`), has no ramps that move a
 fault parameter step by step within a scenario phase, no scenario views in
 the terminal UI or the dashboard (use `snag scenario`), HAR capture but
 no HAR replay, spy or diff modes, no capture views in the terminal UI or
@@ -2858,11 +3055,11 @@ internal/rules/           config schema, strict decoding, validation, compiled R
 internal/presets/         network profiles, HTTP presets, Postgres SQLSTATE, Redis and MySQL error presets (data only)
 internal/events/          events, ring buffer, pub/sub, JSONL sink, statistics, Prometheus output, redaction
 internal/l4/              connection shaping: latency, bandwidth, slicer, stall, reset, limit, corrupt
-internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS
-internal/adapter/         interface between the proxy manager and the protocol adapters
-internal/adapters/httpx/  HTTP/1.1 reverse proxy and HTTP faults, including event-stream (SSE) faults
+internal/proxy/           listeners, connection accounting, connection-phase rules, upstream dial and TLS, client TLS config
+internal/adapter/         interface between the proxy manager and the protocol adapters, client TLS handshake and its error classes
+internal/adapters/httpx/  HTTP/1.1 reverse proxy (plaintext or HTTPS in) and HTTP faults, including event-stream (SSE) faults
 internal/sse/             server-sent event splitter (incremental, bounded buffer, process-wide budget)
-internal/adapters/grpcx/  gRPC proxy (h2c in; h2c or TLS out) and gRPC faults
+internal/adapters/grpcx/  gRPC proxy (h2c or TLS in; h2c or TLS out) and gRPC faults
 internal/adapters/pg/     Postgres wire-protocol relay and error injection
 internal/adapters/redis/  Redis (RESP2/RESP3) relay and fault injection
 internal/resp/            RESP request and reply framing (bounded, streaming), Redis command table, key extraction

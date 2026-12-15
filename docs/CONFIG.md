@@ -78,9 +78,12 @@ snag: bad.yaml: 5 problem(s)
   1048576 bytes)`.
 - `snag export` and `GET /v1/config` write the config back with defaults
   filled in (`version`, `seed`, `api.listen`, `log.max_body_bytes`, `scope`,
-  `enabled`, `pg.client_tls`, `mysql.client_tls`, and `retry_after.statuses`, `source` and
+  `enabled`, `pg.client_tls`, `mysql.client_tls`, `tls.client_auth` (`none` on
+  a proxy that terminates client TLS), and `retry_after.statuses`, `source` and
   `max_keys` when the `retry_after` block is present, and every field of a
-  present `otel` block). The output loads again unchanged.
+  present `otel` block), with `tls.cert_names` normalized (DNS names
+  lower-cased, IP addresses in canonical form). The output loads again
+  unchanged.
 
 ## Top level
 
@@ -153,6 +156,8 @@ proxies:
       server_name: ""
       ca_file: ""
       insecure_skip_verify: false
+      client: ""        # http and grpc: terminate
+      cert_names: []
     pg: { client_tls: deny }
     mock: {}        # http only; see mock below
 ```
@@ -163,13 +168,15 @@ proxies:
 | `protocol` | string | required | `tcp`, `http`, `grpc`, `pg`, `redis` or `mysql`. |
 | `listen` | host:port | required | Port `0..65535` (`0` = any free port; the bound address is shown by `snag proxy ls`). A bare `:port` means `127.0.0.1:port`. `localhost` binds `127.0.0.1` without a name lookup. A host that is not `localhost` or a loopback IP needs `allow_remote: true`; without it, a listener that ends up on a non-loopback address is refused. |
 | `upstream` | host:port | required | Port `1..65535`. Host names are resolved when connecting. May be empty (or left out) only on an `http` proxy with a `mock` block: such a proxy answers every request itself and never dials. |
-| `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost` or a name under `.localhost` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
+| `allow_remote` | bool | `false` | Permit a non-loopback `listen` address. For `http` proxies it also turns off the DNS-rebinding guard: without it, requests whose `Host` is not an IP address, `localhost`, a name under `.localhost` or, over TLS, one of the proxy's DNS `tls.cert_names` get `421` and are not forwarded. Set it to reach a proxy by another host name (an `/etc/hosts` entry, `host.docker.internal`). |
 | `max_conns` | int | `0` | Maximum concurrent client connections, `0..1000000`. `0` means unlimited. A connection over the limit is closed at once and produces an `error` event. |
 | `enabled` | bool | `true` | `false` means no listener: connections are refused by the OS ("down"). |
-| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). snag never terminates TLS from the client (except for `pg` and `mysql` passthrough, where it relays it); a `redis` proxy closes a connection whose first byte starts a TLS handshake, with an `error` event. |
+| `tls.upstream` | bool | `false` | Connect to the upstream with TLS (minimum TLS 1.2). TLS from the client is terminated only with `tls.client: terminate` (`http` and `grpc`); `pg` and `mysql` passthrough relay it untouched; a `redis` proxy closes a connection whose first byte starts a TLS handshake, with an `error` event. |
 | `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
 | `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
+| `tls.client` | string | `""` | `terminate`: snag terminates the client's TLS on an `http` or `grpc` proxy and presents a certificate for `tls.cert_names` issued by its local CA, so rules see the decrypted requests. The CA is the one `snag cert init` creates in `$XDG_STATE_HOME/snag/ca`, read when the proxy is built (at start, or when an API change adds or changes the proxy; proxies that do not terminate never read it). snag never creates a CA: without one, with one it cannot load, or with a name outside the CA's permitted names, the proxy does not start (`proxy api: client TLS needs a local CA; run "snag cert init" ...`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. Each proxy's certificate is minted in memory, valid 7 days and renewed every 3; its state is the proxy's `status.tls` in the API. TLS 1.2 or later; ALPN `http/1.1` on `http` proxies (a client that offers only `h2` fails the handshake; one that offers no ALPN gets HTTP/1.1) and `h2` on `grpc` proxies. Independent of `tls.upstream`, and allowed on a mock-only `http` proxy without an upstream. On an `http` proxy, `Strict-Transport-Security` and `Alt-Svc` are removed from upstream responses before rule actions run, so a browser does not pin the name to HTTPS or move to another protocol; a `set_headers` rule can still add them. A `drop` ends a TLS connection with a TCP reset and no TLS `close_notify`. A `truncate` without `fix_length` and an SSE `end: abort` deliver every byte up to the cut and then close the connection without a `close_notify`. A client that requires a `close_notify` (the `openssl s_client` tool, for example) reports a truncation; HTTP clients such as curl, Python and Go see the cut only through HTTP framing (`Content-Length`, or the missing final chunk), as on plaintext, so a close-delimited response (HTTP/1.0) reads as a clean end. A plaintext request on the TLS port whose first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO` gets `400 Bad Request` and one `error` event, as `net/http` decides; any other plaintext (for example `GET http://...`, `PUT http://...`, `DELETE` or `PATCH`) gets only the `error` event and a close. A connection that sends nothing and closes (a port probe, a health check), or sends nothing for 30 s while no L4 fault is active on it, produces no event. A client that sent part of a handshake and then closes gets one `error` event (`connection closed`); a handshake that does not finish within 30 s gets one (`timeout`). `max_conns`, `accept_delay` and `refuse` act at accept, before the handshake, so a client stalled in its handshake holds a `max_conns` slot for up to 30 s. `tls.client_auth` is written back as `none`; client certificates (`client_auth: optional` or `require`, `client_ca_file`) are not supported yet and are refused. See [L4 actions on TLS proxies](#l4-actions-on-tls-proxies). |
+| `tls.cert_names` | list of strings | required with `tls.client: terminate` | The DNS names and IP addresses the certificate is issued for, at most 16. DNS names are lower-cased; IP addresses are written in canonical form (`0:0::1` becomes `::1`, an IPv4-mapped IPv6 address becomes IPv4). No wildcards (list each name), no trailing dot, no IP zone (`%`), no brackets, no unspecified address (`0.0.0.0`, `::`), no numeric last label (`127.1`); each name at most 253 bytes, labels of 1 to 63 letters, digits and hyphens that do not start or end with a hyphen. A name repeated after normalization is an error, never dropped. On an `http` proxy a request over TLS whose `Host` (port stripped, case ignored) equals one of the DNS names passes the DNS-rebinding guard (see `allow_remote`); the other rules of that guard are unchanged, so name such proxies with `*.localhost` or `*.test` names that you map to 127.0.0.1 yourself. |
 | `mock` | object | absent | `http` proxies only: routes the proxy answers itself instead of forwarding. See [mock](#mock). |
 | `pg.client_tls` | string | `deny` | `pg` proxies only. `deny`: answer the client's SSLRequest and GSSENCRequest with "no", so the session is plaintext between client and snag and statements can be inspected. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
 | `mysql.client_tls` | string | `deny` | `mysql` proxies only. `deny`: the server's greeting is passed on without the TLS capability, so the session is plaintext between client and snag and statements can be inspected; a client that asks for TLS anyway is refused. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
@@ -177,11 +184,23 @@ proxies:
 Validation:
 
 - `tls.server_name`, `tls.ca_file` and `tls.insecure_skip_verify` need
-  `tls.upstream: true`.
+  `tls.upstream: true`. The client fields (`tls.client`, `tls.cert_names`)
+  do not.
 - An empty `upstream` is `upstream: required` unless the proxy is `http`
-  and has a `mock` block; such a proxy may not set `tls`
-  (`tls: needs an upstream`). `mock` on another protocol is
-  `mock: only http proxies support mock`.
+  and has a `mock` block; such a proxy may not set `tls.upstream`,
+  `tls.server_name`, `tls.ca_file` or `tls.insecure_skip_verify`
+  (`tls: needs an upstream`), but it may terminate client TLS. `mock` on
+  another protocol is `mock: only http proxies support mock`.
+- `tls.client` must be `terminate` when set. A `tcp` proxy cannot terminate
+  TLS (`tls.client: tcp proxies cannot terminate TLS (use protocol http,
+  grpc, pg, redis or mysql)`); on `pg` and `mysql` proxies client TLS is
+  set by `pg.client_tls` and `mysql.client_tls`. Terminating client TLS on
+  `pg`, `redis` and `mysql` proxies is not supported yet and is refused
+  (`pg.client_tls: terminate is not supported yet (use deny or
+  passthrough)`).
+- `tls.cert_names` is required with `tls.client: terminate` and only valid
+  with it (`cannot be combined with pg.client_tls: passthrough` on a `pg`
+  passthrough proxy, likewise for `mysql`).
 - `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
   be combined with `tls.upstream: true`.
 - `mysql` is only valid on `protocol: mysql`. `mysql.client_tls:
@@ -583,7 +602,7 @@ All fields are optional. All set fields must match (AND).
 |---|---|---|
 | `method` | http | HTTP method, compared case-insensitively. |
 | `path` | http | Glob on the URL path (no query string). |
-| `host` | http | Case-insensitive glob on the `Host` header, port removed. Unless the proxy sets `allow_remote: true`, only IP addresses, `localhost` and names under `.localhost` reach the rules (others get `421`). |
+| `host` | http | Case-insensitive glob on the `Host` header, port removed. Unless the proxy sets `allow_remote: true`, only IP addresses, `localhost`, names under `.localhost` and, over TLS, the proxy's DNS `tls.cert_names` reach the rules (others get `421`). |
 | `headers` | http, grpc | Map of header name to glob on its value. Names are case-insensitive; every listed header must be present and match. For gRPC these are the request metadata (repeated keys joined with `", "`). At most 64 entries per rule. |
 | `grpc_service` | grpc | Glob on `pkg.Service` of `/pkg.Service/Method`. |
 | `grpc_method` | grpc | Glob on `Method` of `/pkg.Service/Method`. |
@@ -764,6 +783,46 @@ passthrough` these are the only actions allowed.
 `match.direction` applies, else `both`. `refuse` and `accept_delay` only act
 at accept time. A rule that starts applying to a connection later
 contributes only its shaping actions.
+
+### L4 actions on TLS proxies
+
+On a proxy with `tls.client: terminate` the connection actions act on the
+encrypted bytes, below TLS:
+
+- `latency`, `bandwidth`, `slicer`, `stall`, `limit_data`, `corrupt_bytes`,
+  `reset_peer` and `slow_close` see ciphertext. `corrupt_bytes` therefore
+  makes the TLS layer fail (a `bad_record_mac` alert) instead of delivering
+  corrupted payloads; `limit_data` and the byte counts of `conn_close`
+  count TLS bytes.
+- The handshake runs through them too, and must finish within 30 s
+  including the injected time. A TLS 1.3 handshake crosses the connection
+  three times (the ClientHello in, the server's flight out, the client's
+  Finished in):
+  - `latency: {ms: 6000}` delays each crossing by 6 s, so the handshake
+    takes about 12 to 18 s and the request still succeeds.
+  - `bandwidth` is applied in whole kbps, at least 1 (125 bytes/s). The
+    server's flight is the certificate chain (leaf and intermediate, about
+    1 KB) plus handshake overhead, about 1.4 KB in all; a client that
+    offers a post-quantum hybrid key share (Go 1.24 and later, current
+    browsers) adds about 1.2 KB to its ClientHello and the server about
+    1.1 KB to its answer, so the flight is about 2.5 KB. At 1 kbps in
+    direction `down` that takes about 20 s (about 12 s without the hybrid
+    key share), so the handshake finishes. With direction `both` (the
+    default) the ClientHello (about 1.5 KB with the hybrid key share)
+    takes about 12 s more, so such a client's handshake exceeds 30 s and
+    fails.
+  - A `stall`, or shaping that keeps the handshake past 30 s, fails it with
+    one `error` event of class `timeout`, with the suffix ` (an L4 fault
+    was active on this connection)` when any L4 fault acted on the
+    connection. The suffix, and the event, also appear for a client that
+    sent nothing when any L4 fault was counted on its connection, a stall
+    in direction `down` included. When the L4 layer ends the connection
+    first (a stall's `close_after_ms`, `reset_peer`, `limit_data`), its
+    own report is the only event.
+- Handshake bytes, ciphertext and certificate serials are random, so with
+  a fixed `seed` which bytes an action hits is reproducible but which TLS
+  record they belong to, and so the effect, is not. Rule decisions on the
+  decrypted requests are unaffected.
 
 ### HTTP and gRPC actions
 
@@ -2201,7 +2260,7 @@ Attributes of every span:
 
 | Protocol | Attributes |
 |---|---|
-| http | `http.request.method` (`_OTHER` for an unknown method, with `http.request.method_original`), `url.path`, `url.scheme` (`http`), `http.response.status_code` (when there is one), `error.type`: the status for 5xx, `_OTHER` for a `drop` |
+| http | `http.request.method` (`_OTHER` for an unknown method, with `http.request.method_original`), `url.path`, `url.scheme` (`https` on a proxy that terminates client TLS, else `http`), `http.response.status_code` (when there is one), `error.type`: the status for 5xx, `_OTHER` for a `drop` |
 | grpc | `rpc.system.name` (`grpc`), `rpc.method`, `rpc.status_code` (`OK` ... `UNAUTHENTICATED`, or the number), `error.type`: the code name for UNKNOWN, DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE and DATA_LOSS |
 | pg | `db.system.name` (`postgresql`), `db.response.status_code` (the SQLSTATE), `error.type` (the SQLSTATE, for classes `02` and up), `db.query.text` |
 | mysql | `db.system.name` (`mysql`), `db.response.status_code` and `error.type` (the error number, for any error), `db.query.text` |
@@ -2291,6 +2350,7 @@ snag does not read `OTEL_*` environment variables, and the command of
 | `bandwidth.kbps` | > 0, at most 100,000,000 |
 | `slicer.avg_bytes` | 1..1,048,576 |
 | `max_conns` | 0..1,000,000 |
+| `tls.cert_names` | 16 names per proxy, 253 bytes per name |
 | `abort.body` | 1 MiB |
 | `abort.message`, `pg_error.message` | 4096 bytes |
 | `ttl` | 10ms..168h |

@@ -101,7 +101,7 @@ func TestValidateMySQLBad(t *testing.T) {
 		{"bad protocol lists mysql", px("{name: a, protocol: mariadb, listen: '127.0.0.1:1', upstream: 'a:1'}"), "proxies[0].protocol", `must be one of tcp, http, grpc, pg, redis, mysql (got "mariadb")`},
 		{"mysql opts on pg", px("{name: a, protocol: pg, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: deny}}"), "proxies[0].mysql", "only valid for protocol mysql"},
 		{"pg opts on mysql", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: deny}}"), "proxies[0].pg", "only valid for protocol pg"},
-		{"client tls terminate", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: terminate}}"), "proxies[0].mysql.client_tls", `must be deny or passthrough (got "terminate")`},
+		{"client tls terminate", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: terminate}}"), "proxies[0].mysql.client_tls", "terminate is not supported yet (use deny or passthrough)"},
 		{"client tls case", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: Deny}}"), "proxies[0].mysql.client_tls", `must be deny or passthrough (got "Deny")`},
 		{"passthrough with upstream tls", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', tls: {upstream: true}, mysql: {client_tls: passthrough}}"), "proxies[0].tls.upstream", "cannot be combined with mysql.client_tls: passthrough"},
 		{"passthrough statement rule", r("  - {name: r, proxy: sqltls, actions: [mysql_terminate]}"), "rules[0].actions", `proxy "sqltls" uses mysql.client_tls: passthrough; only connection-phase actions are allowed`},

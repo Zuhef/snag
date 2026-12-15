@@ -33,6 +33,7 @@ import (
 	"github.com/zuhef/snag/internal/clock"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/har"
+	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/proxy"
 	"github.com/zuhef/snag/internal/rules"
@@ -100,10 +101,18 @@ type Options struct {
 	OTelRemote []rules.HostPort
 	// Version is the build version exported spans carry. Empty: "dev".
 	Version string
+	// CA is the local CA that proxies terminating client TLS mint their
+	// certificates from. Nil: there is none, and such proxies fail to
+	// start.
+	CA localca.Source
 }
 
 // ProxyStatus is the runtime status of one configured proxy.
 type ProxyStatus = proxy.Status
+
+// TLSStatus describes the client TLS termination of a running proxy
+// (ProxyStatus.TLS).
+type TLSStatus = proxy.TLSStatus
 
 // Engine is snag's runtime. Create it with New, start the listeners with
 // Start and release everything with Close.
@@ -193,6 +202,7 @@ type Engine struct {
 	exp        *otel.Exporter
 	tapErr     error
 	otelRemote []rules.HostPort
+	ca         localca.Source
 	// otelFault, set by tests only, makes CheckOTel fail with its error.
 	otelFault error
 }
@@ -244,6 +254,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
 	e.otelRemote = opts.OTelRemote
+	e.ca = opts.CA
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -314,6 +325,7 @@ func New(cfg *rules.Config, opts Options) (*Engine, error) {
 		Factories:     factories,
 		ShutdownGrace: opts.ShutdownGrace,
 		PollInterval:  opts.PollInterval,
+		CA:            opts.CA,
 	})
 	if err != nil {
 		if e.ownBus {
@@ -421,6 +433,16 @@ func (e *Engine) Close() error {
 		}
 	})
 	return e.closeErr
+}
+
+// CAInfo describes the local CA of Options.CA without any key material;
+// ok is false when there is none. A persistent CA is read from its files
+// on each call.
+func (e *Engine) CAInfo() (info localca.Info, ok bool) {
+	if e.ca == nil {
+		return localca.Info{Source: "none"}, false
+	}
+	return e.ca.Info()
 }
 
 // RuleSet returns the current rule set. Never nil.
@@ -776,7 +798,7 @@ func canonicalSpec(s rules.ProxySpec) rules.ProxySpec {
 	// The mock table is served from the rule set: a mock-only edit must
 	// not restart the listener.
 	s.Mock = nil
-	if s.TLS != nil && *s.TLS == (rules.TLSSpec{}) {
+	if s.TLS != nil && reflect.ValueOf(*s.TLS).IsZero() { // cert_names: [] is nil after defaults
 		s.TLS = nil
 	}
 	if s.PG != nil && *s.PG == (rules.PGOptions{}) {

@@ -41,6 +41,12 @@ func (h *handler) modifyResponse(resp *http.Response) error {
 // shapeResponse applies the response actions of st to resp.
 func (h *handler) shapeResponse(st *reqState, resp *http.Response) error {
 	st.status = resp.StatusCode
+	if h.env.ClientTLS != nil && st.mockReply == nil {
+		// Over snag's TLS these would pin browsers to HTTPS or to another
+		// endpoint for the whole host, every port of it included.
+		resp.Header.Del("Strict-Transport-Security")
+		resp.Header.Del("Alt-Svc")
+	}
 	applyRespHeaderOps(st, resp.Header)
 	if rep := st.mockReply; rep != nil && rep.Templated() {
 		// Reflected values are escaped for the reply's own media type: no

@@ -3,6 +3,7 @@ package grpcx
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log/slog"
@@ -280,6 +281,9 @@ type harness struct {
 	rec    *recorder
 	rs     atomic.Pointer[rules.RuleSet]
 	reqIDs atomic.Uint64
+	served atomic.Int64 // ServeConn calls that returned
+	// pool trusts the proxy's certificate when clientTLS is set.
+	pool   *x509.CertPool
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	once   sync.Once
@@ -289,6 +293,14 @@ type harness struct {
 type harnessOpts struct {
 	wrapL4 bool
 	tls    *tls.Config
+	// clientTLS makes the proxy terminate client TLS with a throwaway
+	// certificate for testCertNames; hs.pool trusts it. It implies
+	// wrapL4, as the proxy manager always wraps client conns.
+	clientTLS bool
+	// emit, when set, also receives every event.
+	emit func(events.Event)
+	// l4 shapes client connections (implies wrapL4).
+	l4 l4.Params
 }
 
 // compileRules compiles a rules YAML fragment (list items) for the gRPC
@@ -333,6 +345,17 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		Logger:      slog.New(slog.DiscardHandler),
 		UpstreamTLS: o.tls,
 	}
+	if !o.l4.IsZero() {
+		o.wrapL4 = true
+	}
+	if o.clientTLS {
+		o.wrapL4 = true
+		env.ClientTLS, hs.pool = serverTLS(t)
+		env.Spec.TLS = &rules.TLSSpec{Client: rules.ClientTLSTerminate, CertNames: testCertNames}
+	}
+	if o.emit != nil {
+		env.Emit = func(e events.Event) { o.emit(e); hs.rec.emit(e) }
+	}
 	h, err := New(env)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -358,12 +381,13 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 			id++
 			var conn net.Conn = c
 			if o.wrapL4 {
-				conn = l4.WrapConn(ctx, c, l4.Static{}, l4.Up, l4.Down, l4.Options{Seed: id})
+				conn = l4.WrapConn(ctx, c, l4.Static(o.l4), l4.Up, l4.Down, l4.Options{Seed: id})
 			}
 			hs.wg.Add(1)
 			go func(conn net.Conn, id uint64) {
 				defer hs.wg.Done()
 				h.ServeConn(ctx, conn, id)
+				hs.served.Add(1)
 			}(conn, id)
 		}
 	}()

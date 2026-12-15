@@ -3,6 +3,7 @@ package httpx
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -111,9 +112,13 @@ type harness struct {
 	rs     atomic.Pointer[rules.RuleSet]
 	lc     atomic.Pointer[rules.LogConfig]
 	conns  atomic.Int64
+	served atomic.Int64 // ServeConn calls that returned
 	dials  atomic.Int64
 	reqIDs atomic.Uint64
 	client *http.Client
+	scheme string
+	// pool trusts the proxy's certificate when clientTLS is set.
+	pool   *x509.CertPool
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	once   sync.Once
@@ -132,6 +137,11 @@ type harnessOpts struct {
 	rs *rules.RuleSet
 	// captures, when set, records proxy "web" into its captures.
 	captures *har.Manager
+	// clientTLS makes the proxy terminate client TLS with a throwaway
+	// certificate for testCertNames; the harness client trusts it.
+	clientTLS bool
+	// l4 shapes client connections (implies wrapL4).
+	l4 l4.Params
 }
 
 // compileRules compiles a rules YAML fragment (list items) for proxy
@@ -161,7 +171,7 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 	if len(opts) > 0 {
 		o = opts[0]
 	}
-	if forceL4 {
+	if forceL4 || !o.l4.IsZero() {
 		o.wrapL4 = true
 	}
 	forced := forceHAR && o.captures == nil
@@ -172,7 +182,7 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 			{Name: "c1", Proxy: "*", Enabled: true, MaxEntries: 100_000, MaxBytes: 128 << 20, Policy: har.NewPolicy(false, 0, nil, nil)},
 		}, []string{"web"})
 	}
-	hs := &harness{t: t, rec: newRecorder()}
+	hs := &harness{t: t, rec: newRecorder(), scheme: "http"}
 	if o.rs != nil {
 		hs.rs.Store(o.rs)
 	} else {
@@ -196,6 +206,11 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 	}
 	if o.ruleSet != nil {
 		env.RuleSet = o.ruleSet
+	}
+	if o.clientTLS {
+		env.ClientTLS, hs.pool = serverTLS(t)
+		env.Spec.TLS = &rules.TLSSpec{Client: rules.ClientTLSTerminate, CertNames: testCertNames}
+		hs.scheme = "https"
 	}
 	if m := o.captures; m != nil {
 		env.Captures = func() []*har.Recorder { return m.Recorders("web") }
@@ -226,12 +241,13 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 			hs.conns.Add(1)
 			var conn net.Conn = c
 			if o.wrapL4 {
-				conn = l4.WrapConn(ctx, c, l4.Static{}, l4.Up, l4.Down, l4.Options{Seed: id})
+				conn = l4.WrapConn(ctx, c, l4.Static(o.l4), l4.Up, l4.Down, l4.Options{Seed: id})
 			}
 			hs.wg.Add(1)
 			go func(conn net.Conn, id uint64) {
 				defer hs.wg.Done()
 				h.ServeConn(ctx, conn, id)
+				hs.served.Add(1)
 			}(conn, id)
 		}
 	}()
@@ -239,6 +255,7 @@ func newHarness(t testing.TB, upstream, rulesYAML string, opts ...harnessOpts) *
 		Proxy:               nil,
 		DisableCompression:  true,
 		MaxIdleConnsPerHost: 4,
+		TLSClientConfig:     &tls.Config{RootCAs: hs.pool},
 	}}
 	t.Cleanup(hs.close)
 	if forced {
@@ -270,7 +287,7 @@ func (hs *harness) checkHAR(m *har.Manager) {
 	forcedHAR.Add(1)
 }
 
-func (hs *harness) url(path string) string { return "http://" + hs.addr + path }
+func (hs *harness) url(path string) string { return hs.scheme + "://" + hs.addr + path }
 
 // close shuts the handler down and waits for every ServeConn call.
 func (hs *harness) close() {

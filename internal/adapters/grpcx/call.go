@@ -44,6 +44,7 @@ type headerEdit struct {
 type call struct {
 	rs      *rules.RuleSet
 	connID  uint64
+	tls     *events.TLSInfo // the connection's TLS session; nil without TLS
 	reqID   uint64
 	start   time.Time
 	path    string
@@ -108,11 +109,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rs := h.ruleSet()
 	c := &call{
-		rs:     rs,
-		connID: connIDOf(r.Context()),
-		reqID:  h.env.NextReqID(),
-		start:  time.Now(),
-		path:   r.URL.Path,
+		rs:    rs,
+		reqID: h.env.NextReqID(),
+		start: time.Now(),
+		path:  r.URL.Path,
+	}
+	if tc := connOf(r.Context()); tc != nil {
+		c.connID, c.tls = tc.id, tc.info
+		if tc.info != nil {
+			// net/http sees snag's conn, not the TLS conn, so it leaves
+			// r.TLS nil.
+			cs := tc.state
+			r.TLS = &cs
+		}
 	}
 	c.timeout, c.hasTO = parseTimeout(r.Header.Get("Grpc-Timeout"))
 	// The terminal event is emitted on every exit path, including the
@@ -494,6 +503,7 @@ func (h *handler) emitError(c *call, detail string) {
 		Method: eventMethod,
 		Path:   events.StripQuery(c.path),
 		Detail: events.TruncateDetail(detail),
+		TLS:    c.tls,
 	}
 	c.span.SetIDs(&ev)
 	h.env.Emit(ev)
@@ -512,6 +522,7 @@ func (h *handler) emitTerminal(c *call) {
 		Bytes:  c.bytes,
 
 		UpstreamError: c.upstreamErr,
+		TLS:           c.tls,
 	}
 	var notes []string
 	for _, s := range c.steps {

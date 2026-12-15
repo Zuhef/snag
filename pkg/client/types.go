@@ -30,7 +30,8 @@ type (
 	// ProxySpec declares one proxy listener and its upstream. Enabled must
 	// be set explicitly in Go literals (the zero value means disabled).
 	ProxySpec = rules.ProxySpec
-	// TLSSpec configures TLS from snag to a proxy's upstream.
+	// TLSSpec configures TLS from snag to a proxy's upstream and, with
+	// client: terminate, TLS from its clients.
 	TLSSpec = rules.TLSSpec
 	// PGOptions holds Postgres-specific proxy options.
 	PGOptions = rules.PGOptions
@@ -198,6 +199,16 @@ const (
 	ProtocolMySQL = rules.ProtocolMySQL
 )
 
+// Client TLS of a proxy: the value of TLSSpec.Client (and of the pg and
+// mysql client_tls) with which snag terminates the client's TLS, and the
+// client certificate checks of TLSSpec.ClientAuth.
+const (
+	ClientTLSTerminate = rules.ClientTLSTerminate
+	ClientAuthNone     = rules.ClientAuthNone
+	ClientAuthOptional = rules.ClientAuthOptional
+	ClientAuthRequire  = rules.ClientAuthRequire
+)
+
 // Trigger counter scopes.
 const (
 	ScopeRule       = rules.ScopeRule
@@ -266,6 +277,9 @@ type (
 	// MySQLInfo describes a MySQL statement's terminal event or a MySQL
 	// startup fault (Event.MySQL).
 	MySQLInfo = events.MySQLInfo
+	// TLSInfo describes the client TLS session of a request or statement
+	// on a proxy that terminates client TLS (Event.TLS).
+	TLSInfo = events.TLSInfo
 )
 
 // Event kinds.
@@ -290,6 +304,29 @@ type ProxyStatus struct {
 	Error string `json:"error"`
 	// Mock summarizes the proxy's mock block; nil when it has none.
 	Mock *MockStatusSummary `json:"mock,omitempty"`
+	// TLS describes the client TLS termination of a running proxy; nil
+	// when it does not terminate or is not running.
+	TLS *TLSStatus `json:"tls,omitempty"`
+}
+
+// TLSStatus describes the client TLS termination of a running proxy
+// (ProxyStatus.TLS).
+type TLSStatus struct {
+	// Mode is "terminate".
+	Mode string `json:"mode"`
+	// CertNames are the names of the certificate served to clients.
+	CertNames []string `json:"cert_names"`
+	// LeafNotAfter is when the current certificate expires.
+	LeafNotAfter time.Time `json:"leaf_not_after,omitzero"`
+	// LeafSHA256 is the current certificate's SHA-256 fingerprint.
+	LeafSHA256 string `json:"leaf_sha256,omitempty"`
+	// CASHA256 is the fingerprint of the root of the CA that issued it.
+	CASHA256 string `json:"ca_sha256,omitempty"`
+	// ClientAuth is the proxy's tls.client_auth.
+	ClientAuth string `json:"client_auth,omitempty"`
+	// Problem says why the certificate can no longer be renewed: the CA
+	// changed and no longer permits the names, or it is unavailable.
+	Problem string `json:"problem,omitempty"`
 }
 
 // MockStatusSummary summarizes a proxy's mock block (ProxyStatus.Mock).

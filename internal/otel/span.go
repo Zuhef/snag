@@ -164,7 +164,11 @@ func toSpan(e *events.Event) Span {
 		} else {
 			a = append(a, String("http.request.method", e.Method))
 		}
-		a = append(a, String("url.path", e.Path), String("url.scheme", "http"))
+		scheme := "http"
+		if e.TLS != nil {
+			scheme = "https"
+		}
+		a = append(a, String("url.path", e.Path), String("url.scheme", scheme))
 		if e.Status != 0 {
 			a = append(a, Int("http.response.status_code", int64(e.Status)))
 		}
@@ -428,6 +432,9 @@ func mem(e *events.Event) int {
 	}
 	if r := e.Redis; r != nil {
 		n += int(unsafe.Sizeof(*r)) + len(r.Key) + len(r.Error) + len(r.Reply) + len(r.Passthrough)
+	}
+	if t := e.TLS; t != nil {
+		n += int(unsafe.Sizeof(*t)) + len(t.Version) + len(t.ALPN) + len(t.SNI) + len(t.ClientCert)
 	}
 	for _, a := range keptApplied(e) {
 		n += appliedOverhead + len(a.Rule) + len(a.Action) + len(a.Scenario) + len(a.ScenarioPhase)

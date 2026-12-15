@@ -336,7 +336,8 @@ func TestMockMatchAllowList(t *testing.T) {
 }
 
 // TestMockUpstreamless: only an http proxy with a mock block may leave out
-// its upstream, and then it may not ask for upstream TLS.
+// its upstream, and then it may not ask for upstream TLS (client TLS is
+// fine).
 func TestMockUpstreamless(t *testing.T) {
 	doc := func(proto, extra string) string {
 		return "proxies:\n  - {name: web, protocol: " + proto + ", listen: '127.0.0.1:1'" + extra + "}\n"
@@ -346,6 +347,7 @@ func TestMockUpstreamless(t *testing.T) {
 		"routes":       doc("http", ", mock: {routes: [{name: r, responses: [{}]}]}"),
 		"empty tls":    doc("http", ", tls: {}, mock: {}"),
 		"upstream tls": doc("http", ", upstream: 'a:443', tls: {upstream: true}, mock: {}"),
+		"client tls":   doc("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: none}, mock: {}"),
 	} {
 		if _, err := Load([]byte(d)); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -359,6 +361,7 @@ func TestMockUpstreamless(t *testing.T) {
 		{"tls server_name", doc("http", ", tls: {server_name: x}, mock: {}"), "proxies[0].tls", "needs an upstream"},
 		{"tls ca_file", doc("http", ", tls: {ca_file: ca.pem}, mock: {}"), "proxies[0].tls", "needs an upstream"},
 		{"tls insecure", doc("http", ", tls: {insecure_skip_verify: true}, mock: {}"), "proxies[0].tls", "needs an upstream"},
+		{"tls upstream and client", doc("http", ", tls: {upstream: true, client: terminate, cert_names: [localhost]}, mock: {}"), "proxies[0].tls", "needs an upstream"},
 	}
 	for _, c := range cases {
 		_, err := Load([]byte(c.doc))

@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { api, ApiError, errorMessage } from '../lib/api';
   import { app } from '../lib/app.svelte';
-  import type { FieldError, Protocol, ProxySpec, ProxyView } from '../lib/types';
+  import type { FieldError, Protocol, ProxySpec, ProxyView, TLSSpec } from '../lib/types';
   import { PROTOCOLS } from '../lib/types';
   import { fieldErrorFor, uid } from '../lib/util';
   import Modal from './Modal.svelte';
@@ -82,13 +82,18 @@
     const mc = Number(maxConns);
     if (Number.isFinite(mc) && mc !== 0) spec.max_conns = Math.trunc(mc);
     if (allowRemote) spec.allow_remote = true;
-    if (tlsUpstream || serverName || caFile || insecure) {
-      spec.tls = {};
-      if (tlsUpstream) spec.tls.upstream = true;
-      if (serverName.trim()) spec.tls.server_name = serverName.trim();
-      if (caFile.trim()) spec.tls.ca_file = caFile.trim();
-      if (insecure) spec.tls.insecure_skip_verify = true;
-    }
+    // Start from the proxy's tls block, so the client TLS fields this form
+    // does not show are written back unchanged.
+    const tls: TLSSpec = { ...(proxy?.tls ?? {}) };
+    delete tls.upstream;
+    delete tls.server_name;
+    delete tls.ca_file;
+    delete tls.insecure_skip_verify;
+    if (tlsUpstream) tls.upstream = true;
+    if (serverName.trim()) tls.server_name = serverName.trim();
+    if (caFile.trim()) tls.ca_file = caFile.trim();
+    if (insecure) tls.insecure_skip_verify = true;
+    if (Object.keys(tls).length > 0) spec.tls = tls;
     if ((protocol === 'pg' || protocol === 'mysql') && clientTLS && clientTLS !== 'deny') spec[protocol] = { client_tls: clientTLS };
     return spec;
   }

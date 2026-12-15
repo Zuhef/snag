@@ -18,6 +18,7 @@ import (
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/har"
 	"github.com/zuhef/snag/internal/l4"
+	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -61,6 +62,10 @@ type Options struct {
 	// PollInterval is l4.Options.PollInterval: how quickly an idle
 	// connection notices rule changes. Zero uses the l4 default.
 	PollInterval time.Duration
+	// CA mints the certificates of proxies that terminate client TLS
+	// (see ClientTLSConfig). Nil: there is no CA, and such proxies fail
+	// to build.
+	CA localca.Source
 }
 
 // Status describes one running proxy.
@@ -77,6 +82,28 @@ type Status struct {
 	ActiveConns int64 `json:"active_conns"`
 	// Error is the last listener error, if any.
 	Error string `json:"error,omitempty"`
+	// TLS describes the client TLS termination; nil when the proxy does
+	// not terminate.
+	TLS *TLSStatus `json:"tls,omitempty"`
+}
+
+// TLSStatus describes the client TLS termination of a running proxy.
+type TLSStatus struct {
+	// Mode is "terminate".
+	Mode string `json:"mode"`
+	// CertNames are the names of the certificate served to clients.
+	CertNames []string `json:"cert_names"`
+	// LeafNotAfter is when the current certificate expires.
+	LeafNotAfter time.Time `json:"leaf_not_after,omitzero"`
+	// LeafSHA256 is the current certificate's SHA-256 fingerprint.
+	LeafSHA256 string `json:"leaf_sha256,omitempty"`
+	// CASHA256 is the fingerprint of the root of the CA that issued it.
+	CASHA256 string `json:"ca_sha256,omitempty"`
+	// ClientAuth is the proxy's tls.client_auth.
+	ClientAuth string `json:"client_auth,omitempty"`
+	// Problem says why the certificate can no longer be renewed: the CA
+	// changed and no longer permits the names, or it is unavailable.
+	Problem string `json:"problem,omitempty"`
 }
 
 // Manager runs the listeners of a set of proxies. It is safe for
@@ -132,7 +159,8 @@ type proxy struct {
 	ln      net.Listener
 	addr    string
 	tls     *tls.Config
-	handler adapter.Handler // nil for tcp
+	leaf    *localca.LeafSource // nil unless the proxy terminates client TLS
+	handler adapter.Handler     // nil for tcp
 	logger  *slog.Logger
 
 	ctx    context.Context // parent of every connection context
@@ -166,8 +194,8 @@ func (pp *Prepared) Name() string { return pp.p.spec.Name }
 func (pp *Prepared) Addr() string { return pp.p.addr }
 
 // Prepare is Build followed by Listen: it validates spec, builds its
-// upstream TLS configuration and Handler and binds its listener, without
-// serving it. Nothing is left behind on failure.
+// upstream and client TLS configurations and Handler and binds its
+// listener, without serving it. Nothing is left behind on failure.
 func (m *Manager) Prepare(spec rules.ProxySpec) (*Prepared, error) {
 	pp, err := m.Build(spec)
 	if err != nil {
@@ -180,12 +208,14 @@ func (m *Manager) Prepare(spec rules.ProxySpec) (*Prepared, error) {
 	return pp, nil
 }
 
-// Build validates spec and builds its upstream TLS configuration and
-// Handler without binding anything. It fails when the name is invalid, the
-// protocol has no Factory, the TLS settings are unusable or the Factory
-// fails; nothing is left behind on failure. Bind the listener with Listen
-// before Commit. Splitting the two lets a caller check everything that
-// can fail before it stops a proxy whose port the new one reuses.
+// Build validates spec and builds its upstream and client TLS
+// configurations and Handler without binding anything. It fails when the
+// name is invalid, the protocol has no Factory, the TLS settings are
+// unusable (no local CA for a proxy that terminates client TLS), a tcp
+// proxy would have to terminate client TLS or the Factory fails; nothing is
+// left behind on failure. Bind the listener with Listen before Commit.
+// Splitting the two lets a caller check everything that can fail before it
+// stops a proxy whose port the new one reuses.
 func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 	spec = spec.DeepCopy()
 	if !rules.ValidName(spec.Name) {
@@ -208,12 +238,21 @@ func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 	if err != nil {
 		return nil, err
 	}
+	logger := m.logger.With("proxy", spec.Name)
+	clientTLS, leaf, err := ClientTLSConfig(spec, m.opts.CA, logger)
+	if err != nil {
+		return nil, err
+	}
+	if clientTLS != nil && factory == nil {
+		return nil, fmt.Errorf("proxy %s: protocol %q cannot terminate client TLS", spec.Name, spec.Protocol)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &proxy{
 		m:          m,
 		spec:       spec,
 		tls:        tlsCfg,
-		logger:     m.logger.With("proxy", spec.Name),
+		leaf:       leaf,
+		logger:     logger,
 		ctx:        ctx,
 		cancel:     cancel,
 		stopCh:     make(chan struct{}),
@@ -227,6 +266,7 @@ func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 			Emit:        p.emit,
 			Dial:        p.dial,
 			UpstreamTLS: tlsCfg,
+			ClientTLS:   clientTLS,
 			NextReqID:   NextReqID,
 			Logger:      p.logger,
 			// Live, like RuleSet: a capture change never rebuilds the Env.
@@ -471,6 +511,11 @@ func (p *proxy) status() Status {
 	p.errMu.Lock()
 	st.Error = p.lastErr
 	p.errMu.Unlock()
+	if p.leaf != nil {
+		li := p.leaf.Info()
+		st.TLS = &TLSStatus{Mode: rules.ClientTLSTerminate, CertNames: li.Names, LeafNotAfter: li.NotAfter,
+			LeafSHA256: li.SHA256, CASHA256: li.CASHA256, ClientAuth: p.spec.TLS.ClientAuth, Problem: li.Problem}
+	}
 	return st
 }
 

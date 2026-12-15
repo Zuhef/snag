@@ -6,11 +6,14 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/pkg/client"
@@ -129,6 +132,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		defer root.Close() // runs after in.close; opened once, never per reload
 	}
 
+	ca, _ := localCA(logger)
 	ctx := cmd.Context()
 	in, err := boot(ctx, bootOptions{
 		cfg:         cfg,
@@ -139,6 +143,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		logger:      logger,
 		filesRoot:   root,
 		otelRemote:  remote,
+		ca:          ca,
 	})
 	if err != nil {
 		return err
@@ -166,6 +171,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	if l := otelLine(in); l != "" {
 		fmt.Fprintln(out, l)
 	}
+	reportCA(out, in, logger, false)
 	fmt.Fprintf(out, "Seed: %d\n", in.eng.Seed())
 
 	var sig os.Signal
@@ -190,6 +196,27 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		forceExit(code)
 		// Only reached when forceExit is replaced (tests).
 		return withCode(code, nil)
+	}
+}
+
+// caExpiryWarning is how long before its end snag up warns about the CA.
+const caExpiryWarning = 30 * 24 * time.Hour
+
+// reportCA prints the banner line of the local CA and warns when it
+// expires soon, only when it is loaded: by a proxy of the startup config,
+// or already in memory (loaded) so that reading it costs nothing.
+func reportCA(w io.Writer, in *instance, logger *slog.Logger, loaded bool) {
+	if !loaded && !slices.ContainsFunc(in.eng.Status(), func(st engine.ProxyStatus) bool { return st.TLS != nil }) {
+		return
+	}
+	info, ok := in.eng.CAInfo()
+	if !ok || info.SHA256 == "" {
+		return
+	}
+	fmt.Fprintf(w, "Local CA: sha256 %s\n", info.SHA256)
+	if time.Until(info.NotAfter) < caExpiryWarning {
+		logger.Warn("local CA expires in less than 30 days; replace it with snag cert init --force and trust the new root",
+			"not_after", info.NotAfter.UTC().Format(time.RFC3339))
 	}
 }
 

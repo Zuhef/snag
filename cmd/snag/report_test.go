@@ -222,9 +222,9 @@ func TestShellJoin(t *testing.T) {
 }
 
 func TestChildEnv(t *testing.T) {
-	env := childEnv([]string{"A=1", "SNAG_API=old", "SNAG_TOKEN=old", "SNAG_APIX=keep", "SNAG_API_HOST=127.0.0.1:8475", "SNAG_API_HOSTX=keep"}, "http://x", "tok")
+	env := childEnv([]string{"A=1", "SNAG_API=old", "SNAG_TOKEN=old", "SNAG_APIX=keep", "SNAG_API_HOST=127.0.0.1:8475", "SNAG_API_HOSTX=keep", "SNAG_CA_CERT=/stale/root.pem"}, "http://x", "tok")
 	got := strings.Join(env, ",")
-	if got != "A=1,SNAG_APIX=keep,SNAG_API_HOSTX=keep,SNAG_API=http://x,SNAG_TOKEN=tok,SNAG_API_HOST=" {
+	if got != "A=1,SNAG_APIX=keep,SNAG_API_HOSTX=keep,SNAG_API=http://x,SNAG_TOKEN=tok,SNAG_API_HOST=,SNAG_CA_CERT=" {
 		t.Fatalf("env %s", got)
 	}
 }

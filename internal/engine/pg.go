@@ -6,19 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/adapters/pg"
 	"github.com/zuhef/snag/internal/events"
-	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/otel"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -77,6 +74,9 @@ func newPGHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("pg adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
+	if env.ClientTLS != nil {
+		return nil, errors.New("pg adapter: this proxy relays plaintext and cannot terminate client TLS")
+	}
 	h := &pgHandler{env: env, logger: env.Logger, conns: map[uint64]*pgConn{}}
 	if h.logger == nil {
 		h.logger = slog.New(slog.DiscardHandler)
@@ -124,10 +124,10 @@ func (h *pgHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	ended := pc.ended
 	startup := pc.startup
 	pc.mu.Unlock()
-	if err == nil || ended || cctx.Err() != nil || l4FaultEnded(c) {
+	if err == nil || ended || cctx.Err() != nil || adapter.L4FaultEnded(c) {
 		return
 	}
-	if !startup && clientHangup(err) {
+	if !startup && adapter.ClientHangup(err) {
 		// The client left before sending a StartupMessage (a port probe,
 		// a pool closing a fresh connection): not a proxy error.
 		return
@@ -308,31 +308,8 @@ func (pc *pgConn) markStartup() {
 	pc.mu.Unlock()
 }
 
-// clientHangup reports whether err is the ordinary end of a client
-// connection: EOF, a reset, or a use of the closed connection.
-func clientHangup(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.EPIPE)
-}
-
 func isFatal(severity string) bool {
 	return strings.EqualFold(severity, rules.SeverityFatal) || strings.EqualFold(severity, "PANIC")
-}
-
-// l4FaultEnded reports whether c is a shaped connection that an L4 fault
-// (reset_peer, limit_data, a stall timeout) closed; the manager already
-// reported that fault.
-func l4FaultEnded(c net.Conn) bool {
-	sc, ok := c.(interface{ Stats() l4.Stats })
-	if !ok {
-		return false
-	}
-	switch sc.Stats().End {
-	case l4.EndReset, l4.EndLimit, l4.EndStallTimeout:
-		return true
-	}
-	return false
 }
 
 func durMS(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }

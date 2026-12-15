@@ -80,6 +80,10 @@ func FuzzLoad(f *testing.F) {
 		evalProxies + "otel: {endpoint: 'http://[::1]:4318/x', sampler: always_on, propagate: false, sql_commenter: false, service_name: s, batch_timeout: 100ms, max_queue_spans: 64}\n",
 		evalProxies + "  - {name: a, proxy: web, trigger: {header: Traceparent}, actions: [drop]}\notel: {endpoint: 'http://127.0.0.1:1'}\n",
 		`{"otel": {"endpoint": "https://[fe80::1%25x]:0/?#", "sampler": "", "max_queue_spans": 1e9, "pg_sqlcommenter": true}}`,
+		clientTLSYAML,
+		"proxies: [{name: a, protocol: grpc, listen: ':1', upstream: 'a:1', tls: {client: terminate, cert_names: [LOCALHOST, '0:0::1', '::ffff:127.0.0.1', x.test], client_auth: none}}]",
+		"proxies: [{name: a, protocol: pg, listen: ':1', upstream: 'a:1', pg: {client_tls: terminate}, tls: {cert_names: ['*.localhost', 'a.', '[::1]'], client_auth: require, client_ca_file: ca.pem}}]",
+		`{"proxies": [{"name": "a", "protocol": "tcp", "listen": ":1", "upstream": "a:1", "tls": {"client": "", "cert_names": [], "client_auth": "none", "client_ca_file": ""}}]}`,
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))

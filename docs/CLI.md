@@ -83,7 +83,9 @@ snag version   Print the snag version
   the running one. The last `snag up` to start owns the file.
 
 Inside `snag run`, the command it starts gets `SNAG_API` and `SNAG_TOKEN`,
-and an empty `SNAG_API_HOST`, so client commands work there without flags.
+and an empty `SNAG_API_HOST`, so client commands work there without flags
+(and `SNAG_CA_CERT` when the config terminates client TLS, otherwise an
+empty one, see [snag run](#snag-run)).
 
 Client commands take these flags:
 
@@ -101,7 +103,7 @@ Client commands take these flags:
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
 | 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
 | 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, command not found, a report or `--har` file that could not be written). |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, a report or `--har` file that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
 
 `snag run` emits 121 and 122 only when the command itself exited 0, so they
@@ -175,6 +177,20 @@ With an `otel` block, a line naming where spans go comes before the seed:
 Tracing: OTLP -> 127.0.0.1:4318/v1/traces
 ```
 
+When an enabled proxy of the config terminates client TLS (`tls.client:
+terminate`), snag reads the local CA from `$XDG_STATE_HOME/snag/ca` (the
+one `snag cert init` creates) to issue that proxy's certificate, and a
+line with the fingerprint of its root comes before the seed:
+
+```
+Local CA: sha256 0a11f69985bb8be3af1effc26a15e7b42ac3df4391b75e498784fc0c1957d32d
+```
+
+snag logs a warning when the CA expires in less than 30 days. Without
+such a proxy at start nothing is read and no line is printed; a proxy
+added later reads the CA then. snag never creates a CA (see the failure
+below).
+
 With `SNAG_PRINT_TOKEN=0` (exactly `0`) the token is left out of that line,
 for logs that others can read, such as a container's:
 
@@ -197,7 +213,9 @@ the upstream of a proxy that also has a mock block
 (`127.0.0.1:8000 +mock`, `api.internal:443 (tls) +mock`).
 
 `snag up` fails (exit 1) when the config is invalid, a listener cannot be
-bound, or the API address is not loopback without `--allow-remote-api`:
+bound, an enabled proxy that terminates client TLS has no usable local CA or a
+name the CA does not permit, or the API address is not loopback without
+`--allow-remote-api`:
 
 ```
 $ snag up --api 0.0.0.0:8475
@@ -208,6 +226,8 @@ $ snag up --otel=http://otel-collector:4318
 snag: invalid configuration:
   otel.endpoint: non-loopback endpoint refused; start snag with --allow-remote-otel=otel-collector:4318 to allow this destination
 $ snag up --otel=http://otel-collector:4318 --allow-remote-otel=otel-collector
+$ snag up -c https.yaml
+snag: start proxies: proxy api: client TLS needs a local CA; run "snag cert init" (snag never creates one by itself) or start with --ephemeral-ca
 ```
 
 ## snag run
@@ -225,6 +245,20 @@ The API listens on `--api` (default `127.0.0.1` with a random port), never
 on `api.listen` of the config. `--api` replaces `api.listen` in the running
 config. Its one-off token is never written to disk, and the dashboard is
 not served.
+
+Enabled proxies that terminate client TLS use the local CA as under `snag
+up`; without a usable one `snag run` fails (125) before the command starts.
+When any proxy of the config terminates client TLS (a disabled one
+included, since the command may enable it), the command also gets
+`SNAG_CA_CERT`, the path of the CA's root certificate
+(`$XDG_STATE_HOME/snag/ca/root.pem`), for its clients to trust. When only
+disabled proxies terminate, that file exists only once `snag cert init`
+has created the CA. Otherwise `SNAG_CA_CERT` is empty, also when the
+environment of `snag run` had one:
+
+```sh
+snag run -c ci.yaml -- sh -c 'curl --cacert "$SNAG_CA_CERT" https://127.0.0.1:18443/health'
+```
 
 | Flag | Meaning |
 |---|---|
@@ -469,7 +503,10 @@ snag-live.yaml: ok (2 proxies, 3 rules)
 An `otel` endpoint that is not loopback gets a warning too: `snag up`
 refuses it unless it was started with `--allow-remote-otel` for that
 destination, a process flag this offline check cannot know. `POST
-/v1/validate` to a running snag applies the real check.
+/v1/validate` to a running snag applies the real check. Neither reads the
+local CA: whether it exists and permits a proxy's `tls.cert_names` is
+checked only when the proxy starts (`snag up`, `snag run`, or a change
+applied through the API).
 
 ```
 $ snag validate -c traced.yaml
@@ -533,7 +570,11 @@ request itself (404 until a route matches).
 | `--tls-server-name` | Server name to verify on the upstream certificate. |
 | `--tls-ca-file` | PEM file of CA certificates for the upstream. |
 | `--tls-insecure-skip-verify` | Do not verify the upstream certificate (dangerous). |
-| `--pg-client-tls` | pg only: `deny` (default) or `passthrough`. |
+| `--tls-client` | `terminate`: snag terminates the clients' TLS with a certificate from the local CA (`http` and `grpc`). |
+| `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate`). |
+| `--tls-client-auth` | Client certificate check: `none`. `optional` and `require` are not supported yet and are refused. |
+| `--tls-client-ca-file` | PEM file of the CAs that sign client certificates; not supported yet and refused. |
+| `--pg-client-tls` | pg only: `deny` (default) or `passthrough`. `terminate` is not supported yet and is refused. |
 | `--mysql-client-tls` | mysql only: `deny` (default) or `passthrough`. |
 
 ```
@@ -546,9 +587,14 @@ $ snag proxy add --name mydb --protocol mysql --listen :13306 --upstream 127.0.0
 added proxy mydb (mysql) 127.0.0.1:13306 -> 127.0.0.1:3306 [listening]
 $ snag proxy add --name stub --protocol http --listen :18001 --mock
 added proxy stub (http) 127.0.0.1:18001 -> mock [listening]
+$ snag proxy add --name secure --protocol http --listen :18443 --upstream 127.0.0.1:8000 --tls-client terminate --tls-cert-name localhost --tls-cert-name 127.0.0.1
+added proxy secure (http) 127.0.0.1:18443 -> 127.0.0.1:8000 [listening]
 ```
 
-The client TLS mode of a pg or mysql proxy shows only in `snag proxy ls
+The values are passed to the server unchanged, so a refused value fails
+with the server's validation message, and a proxy that terminates TLS
+without a usable local CA fails with the `snag up` hint (above). The
+client TLS mode of a pg or mysql proxy shows only in `snag proxy ls
 --json`, as `client_tls` in its `pg` or `mysql` object. `--mysql-client-tls` on another
 protocol fails with `mysql: only valid for protocol mysql`.
 
@@ -561,14 +607,18 @@ snag proxy ls [--json]
 Alias `list`. Lists proxies with their status and open connections.
 UPSTREAM is `mock` for a proxy without an upstream that answers from its
 mock block, and ends in ` +mock` for a proxy with an upstream and a mock
-block. `--json` prints the proxy views of [API.md](API.md#endpoints),
-which leave the mock block out and summarize it in `status.mock`.
+block. TLS says which legs use TLS: `client` (snag terminates the
+client's TLS), `upstream` (`tls.upstream`), `client+upstream` or `-`.
+`--json` prints the proxy views of [API.md](API.md#endpoints),
+which leave the mock block out and summarize it in `status.mock`, and
+describe the certificate of a terminating proxy in `status.tls`.
 
 ```
-NAME  PROTOCOL  LISTEN           UPSTREAM              STATUS     CONNS
-web   http      127.0.0.1:18000  127.0.0.1:8000 +mock  listening  0
-db    pg        127.0.0.1:15432  127.0.0.1:5432        disabled   0
-stub  http      127.0.0.1:18001  mock                  listening  0
+NAME    PROTOCOL  LISTEN           UPSTREAM              TLS     STATUS     CONNS
+web     http      127.0.0.1:18000  127.0.0.1:8000 +mock  -       listening  0
+db      pg        127.0.0.1:15432  127.0.0.1:5432        -       disabled   0
+stub    http      127.0.0.1:18001  mock                  -       listening  0
+secure  http      127.0.0.1:18443  127.0.0.1:8000        client  listening  0
 ```
 
 ### snag proxy rm | enable | disable

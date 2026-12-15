@@ -151,7 +151,7 @@ func TestValidateBad(t *testing.T) {
 		{"max conns", "proxies: [{name: a, protocol: tcp, listen: '127.0.0.1:1', upstream: 'a:1', max_conns: -1}]", "proxies[0].max_conns", "must be"},
 		{"tls without upstream", "proxies: [{name: a, protocol: tcp, listen: '127.0.0.1:1', upstream: 'a:1', tls: {insecure_skip_verify: true}}]", "proxies[0].tls.upstream", "must be true"},
 		{"pg opts on http", "proxies: [{name: a, protocol: http, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: deny}}]", "proxies[0].pg", "only valid"},
-		{"pg client tls", "proxies: [{name: a, protocol: pg, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: terminate}}]", "proxies[0].pg.client_tls", "deny or passthrough"},
+		{"pg client tls", "proxies: [{name: a, protocol: pg, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: on}}]", "proxies[0].pg.client_tls", "deny or passthrough"},
 		{"string port type", "proxies: [{name: a, protocol: tcp, listen: '127.0.0.1:1', upstream: 'a:1', max_conns: lots}]", "proxies[0].max_conns", "must be an integer"},
 		{"no actions", withRules("  - {name: r, proxy: web, actions: []}\n"), "rules[0].actions", "1..8"},
 		{"nine actions", withRules("  - {name: r, proxy: web, actions: [drop, drop, drop, drop, drop, drop, drop, drop, drop]}\n"), "rules[0].actions", "1..8"},

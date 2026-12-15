@@ -9,6 +9,13 @@ export interface TLSSpec {
   server_name?: string;
   ca_file?: string;
   insecure_skip_verify?: boolean;
+  /** "terminate": snag terminates the clients' TLS (http and grpc). */
+  client?: string;
+  /** Names of the certificate served to clients. */
+  cert_names?: string[];
+  /** none, optional or require. */
+  client_auth?: string;
+  client_ca_file?: string;
 }
 
 export interface ProxySpec {
@@ -38,6 +45,20 @@ export interface ProxyStatus {
   active_conns: number;
   error: string;
   mock?: MockStatusSummary;
+  /** Client TLS termination of a running proxy. */
+  tls?: TLSStatus;
+}
+
+export interface TLSStatus {
+  mode: string;
+  cert_names: string[];
+  leaf_not_after?: string;
+  leaf_sha256?: string;
+  /** Fingerprint of the root of the CA that issued the certificate. */
+  ca_sha256?: string;
+  client_auth?: string;
+  /** Why the certificate can no longer be renewed. */
+  problem?: string;
 }
 
 export interface ProxyView extends ProxySpec {
@@ -155,6 +176,19 @@ export interface SnagEvent {
   redis?: RedisInfo;
   /** Present on every MySQL statement event and MySQL startup fault. */
   mysql?: MySQLInfo;
+  /** The client TLS session, on proxies that terminate client TLS. */
+  tls?: TLSInfo;
+}
+
+export interface TLSInfo {
+  /** "1.2" or "1.3". */
+  version: string;
+  alpn?: string;
+  /** The client's server_name, cleaned. */
+  sni?: string;
+  /** SHA-256 of the verified client certificate. */
+  client_cert?: string;
+  resumed?: boolean;
 }
 
 export interface RedisInfo {

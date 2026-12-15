@@ -50,6 +50,9 @@ type ProxyStatusView struct {
 	Error       string `json:"error"`
 	// Mock summarizes the proxy's mock block; nil when it has none.
 	Mock *MockStatusSummary `json:"mock,omitempty"`
+	// TLS describes the client TLS termination of a running proxy; nil
+	// when it does not terminate or is not running.
+	TLS *engine.TLSStatus `json:"tls,omitempty"`
 }
 
 // MockStatusSummary summarizes the mock block a ProxyView omits.
@@ -160,7 +163,7 @@ type LogView struct {
 func (s *Server) proxyViews(cfg *rules.Config) []ProxyView {
 	st := map[string]ProxyStatusView{}
 	for _, ps := range s.eng.Status() {
-		st[ps.Name] = ProxyStatusView{Listening: ps.Listening, Addr: ps.Addr, ActiveConns: ps.ActiveConns, Error: ps.Error}
+		st[ps.Name] = ProxyStatusView{Listening: ps.Listening, Addr: ps.Addr, ActiveConns: ps.ActiveConns, Error: ps.Error, TLS: ps.TLS}
 	}
 	out := make([]ProxyView, 0, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {

@@ -9,10 +9,22 @@
 // Each Handler runs one http.Server fed by an in-memory listener:
 // ServeConn pushes the (already L4-shaped) client connection into it and
 // blocks until the server is done with that connection, which it then
-// closes. Clients speak HTTP/1.x in plaintext only (no TLS, no h2c). The
-// server uses ReadHeaderTimeout 30s, IdleTimeout 120s and MaxHeaderBytes
-// 1 MiB, and deliberately has no ReadTimeout or WriteTimeout: faults delay
-// responses and bodies, and long-lived streams (SSE, WebSocket) must work.
+// closes. Clients speak HTTP/1.x (no h2c), in plaintext unless the proxy
+// spec has tls.client: terminate. The server uses ReadHeaderTimeout 30s,
+// IdleTimeout 120s and MaxHeaderBytes 1 MiB, and deliberately has no
+// ReadTimeout or WriteTimeout: faults delay responses and bodies, and
+// long-lived streams (SSE, WebSocket) must work.
+//
+// With tls.client: terminate, New refuses to build a Handler without
+// Env.ClientTLS, so the proxy never serves plaintext. ServeConn runs the
+// TLS handshake (ALPN http/1.1) itself, within adapter.ClientHandshakeLimit,
+// before the server sees the connection; r.TLS is set on every request. A
+// failed handshake publishes at most one error event (ConnID set, ReqID
+// 0), classified by adapter.ClassifyClientHandshake; a plaintext request
+// whose first bytes net/http takes for an HTTP method also gets
+// net/http's 400 reply. Strict-Transport-Security and Alt-Svc are removed
+// from upstream responses (1xx included) before the response header
+// actions run, so the client never pins the name to snag's TLS.
 //
 // # Forwarding
 //
@@ -48,8 +60,10 @@
 // Unless the proxy spec sets allow_remote, a request is answered with 421
 // Misdirected Request, without evaluating rules or contacting the upstream,
 // when its Host is not empty (HTTP/1.0), an IP literal, localhost or a name
-// under .localhost (with or without a port and a trailing dot). Such a
-// request still emits an error event and a pass event with status 421.
+// under .localhost (with or without a port and a trailing dot), or, on a
+// TLS connection, one of the DNS names of tls.cert_names (port stripped,
+// case ignored). Such a request still emits an error event and a pass
+// event with status 421.
 //
 // # Retry-After checker
 //
@@ -92,7 +106,8 @@
 //   - rate_limit (returned by the RuleSet only when over its limit) answers
 //     like abort with its status and Retry-After.
 //   - drop closes the client connection without a response. When the
-//     underlying connection is TCP it is reset (SO_LINGER 0).
+//     underlying connection is TCP it is reset (SO_LINGER 0); a TLS
+//     connection gets no close_notify.
 //   - set_headers and remove_headers edit the forwarded request and the
 //     response returned to the client. Response edits that precede an
 //     abort also apply to the abort response.
@@ -106,7 +121,10 @@
 //     is the truncated length (or the body is chunked and ends cleanly when
 //     the length was unknown). Without fix_length the original framing is
 //     kept (Content-Length or chunked) and the connection is closed right
-//     after the truncated bytes, so the client sees an unexpected EOF.
+//     after the truncated bytes, so a client reading Content-Length or
+//     chunked framing sees an unexpected EOF; a TLS connection is closed
+//     below TLS, without a close_notify (a client that does not require
+//     one sees the cut only through that framing).
 //     With log.capture_bodies on, the end of a cut response (the close, or
 //     the final chunk) can lag by up to 250ms while the Before capture is
 //     filled (see Events); the truncated bytes themselves are not delayed.
@@ -228,10 +246,10 @@
 // applies. sse_disconnect ends the stream after_ms after the response
 // headers arrived, on an event boundary: a partly read event is not sent.
 // An end of "clean" finishes the chunked body; "abort" closes the
-// connection without the final chunk. A cut that comes after the upstream
-// already ended its stream changes nothing and is not counted, except a
-// disconnect cut that discards an event still held back by a delay: that
-// cut applies with its end.
+// connection without the final chunk (over TLS without a close_notify). A
+// cut that comes after the upstream already ended its stream changes
+// nothing and is not counted, except a disconnect cut that discards an
+// event still held back by a delay: that cut applies with its end.
 //
 // Parameters are fixed when the request arrives. After everything the
 // stage waits on (the upstream, a delay slice, the caller's write) and
@@ -267,8 +285,9 @@
 // Every request emits exactly one terminal event, after the response was
 // sent: kind fault when at least one action took effect, otherwise pass,
 // with ReqID, ConnID, Method, Path (without query), Status (0 when no
-// response was sent), DurMS, Bytes (response body bytes sent) and Applied
-// listing every (rule, action) that took effect. When log.capture_bodies
+// response was sent), DurMS, Bytes (response body bytes sent), Applied
+// listing every (rule, action) that took effect and, over client TLS, TLS
+// describing the session. When log.capture_bodies
 // is on and a body action changed the body, Body holds the body before and
 // after, each capped at log.max_body_bytes: Before is the original
 // upstream body (encoded bytes when it has a Content-Encoding) and After is
@@ -296,9 +315,9 @@
 //
 // # Shutdown
 //
-// Shutdown stops accepting connections, lets in-flight requests (and
-// hijacked connections such as WebSockets) finish until its context is
-// done, then closes every remaining connection, waits for every ServeConn
-// call and server goroutine to return and closes idle upstream
-// connections.
+// Shutdown stops accepting connections, ends at once the connections still
+// in their TLS handshake, lets in-flight requests (and hijacked
+// connections such as WebSockets) finish until its context is done, then
+// closes every remaining connection, waits for every ServeConn call and
+// server goroutine to return and closes idle upstream connections.
 package httpx

@@ -1443,6 +1443,41 @@ async function main() {
   await nav.getByText('stub', { exact: true }).waitFor({ state: 'hidden' });
   log('mock proxy edit ok');
 
+  // A proxy that terminates client TLS: the dialog has no client TLS
+  // controls, and saving it writes tls.client, cert_names and client_auth
+  // back unchanged, with upstream TLS switched on and off around them.
+  // Disabled, so it needs no local CA.
+  const securePort = await freePort();
+  await api('POST', '/v1/proxies', {
+    name: 'secure',
+    protocol: 'http',
+    listen: `127.0.0.1:${securePort}`,
+    upstream: `127.0.0.1:${upPort}`,
+    enabled: false,
+    tls: { client: 'terminate', cert_names: ['localhost', '127.0.0.1'] },
+  });
+  const clientTLS = { client: 'terminate', cert_names: ['localhost', '127.0.0.1'], client_auth: 'none' };
+  const sameTLS = (got, want) => JSON.stringify(got, Object.keys(got ?? {}).sort()) === JSON.stringify(want, Object.keys(want).sort());
+  assert(sameTLS((await api('GET', '/v1/proxies/secure')).tls, clientTLS), 'terminating proxy stored');
+  await nav.getByText('secure', { exact: true }).click();
+  for (const [upstreamTLS, maxConns, want] of [
+    [true, '4', { ...clientTLS, upstream: true }],
+    [false, '0', clientTLS],
+  ]) {
+    await page.getByRole('button', { name: 'Edit proxy' }).click();
+    const tDlg = page.getByRole('dialog', { name: 'Edit proxy secure' });
+    await tDlg.getByLabel('Max connections (0 = unlimited)').fill(maxConns);
+    await tDlg.getByLabel('Connect to the upstream over TLS').setChecked(upstreamTLS);
+    await tDlg.getByRole('button', { name: 'Save proxy' }).click();
+    await tDlg.waitFor({ state: 'hidden' });
+    const sv = await api('GET', '/v1/proxies/secure');
+    assert(sv.max_conns === Number(maxConns) || (maxConns === '0' && sv.max_conns === undefined), `terminating proxy saved: ${JSON.stringify(sv)}`);
+    assert(sameTLS(sv.tls, want), `client TLS fields kept on dialog save: ${JSON.stringify(sv.tls)}`);
+  }
+  await api('DELETE', '/v1/proxies/secure');
+  await nav.getByText('secure', { exact: true }).waitFor({ state: 'hidden' });
+  log('terminating proxy edit ok');
+
   // 13. Delete a rule with confirmation; reset.
   await nav.getByText('web', { exact: true }).click();
   await page.getByRole('button', { name: 'Delete rule e2e-delay' }).click();

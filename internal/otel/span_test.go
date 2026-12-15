@@ -453,6 +453,7 @@ func maxEvent(proto string, fill func(n int) string) events.Event {
 		SSE: &events.SSEInfo{EventsIn: math.MinInt64, EventsOut: math.MaxInt64, Dropped: math.MaxInt64, Duplicated: math.MaxInt64,
 			Stripped: math.MaxInt64, DelayedMS: math.MaxFloat64, ErrorInjected: fill(64), Cut: fill(16), End: fill(16), Passthrough: fill(16)},
 		MySQL:   &events.MySQLInfo{Command: fill(256), Errno: math.MinInt64, Rollback: true, Skipped: fill(256)},
+		TLS:     &events.TLSInfo{Version: fill(16), ALPN: fill(32), SNI: fill(253), ClientCert: fill(64)},
 		TraceID: tTrace, SpanID: tSpan, ParentSpanID: tParent,
 	}
 	for range events.MaxApplied {
@@ -520,7 +521,8 @@ func TestEncBound(t *testing.T) {
 			held := len(pub.Proxy) + len(pub.Rule) + len(pub.Action) + len(pub.Scenario) + len(pub.ScenarioPhase) +
 				len(pub.Detail) + len(pub.Method) + len(pub.Path) + len(pub.SQLState) + len(pub.Mock) +
 				len(pub.SSE.ErrorInjected) + len(pub.SSE.Cut) + len(pub.SSE.End) + len(pub.SSE.Passthrough) +
-				len(pub.MySQL.Command) + len(pub.MySQL.Skipped)
+				len(pub.MySQL.Command) + len(pub.MySQL.Skipped) +
+				len(pub.TLS.Version) + len(pub.TLS.ALPN) + len(pub.TLS.SNI) + len(pub.TLS.ClientCert)
 			for _, a := range pub.Applied {
 				held += len(a.Rule) + len(a.Action) + len(a.Scenario) + len(a.ScenarioPhase)
 			}
@@ -553,6 +555,7 @@ func TestMem(t *testing.T) {
 	e.RetryAfter = &events.RetryAfterInfo{}
 	e.MySQL = &events.MySQLInfo{Command: "query"}
 	e.Redis = &events.RedisInfo{}
+	e.TLS = &events.TLSInfo{}
 	if mem(&e) <= base+100+len("events")+len("query") {
 		t.Error("pointed-to records not counted")
 	}
@@ -569,6 +572,10 @@ func TestMem(t *testing.T) {
 		"redis.error":            func(e *events.Event, v string) { e.Redis.Error = v },
 		"redis.reply":            func(e *events.Event, v string) { e.Redis.Reply = v },
 		"redis.passthrough":      func(e *events.Event, v string) { e.Redis.Passthrough = v },
+		"tls.version":            func(e *events.Event, v string) { e.TLS.Version = v },
+		"tls.alpn":               func(e *events.Event, v string) { e.TLS.ALPN = v },
+		"tls.sni":                func(e *events.Event, v string) { e.TLS.SNI = v },
+		"tls.client_cert":        func(e *events.Event, v string) { e.TLS.ClientCert = v },
 		"applied.scenario":       func(e *events.Event, v string) { e.Applied[0].Scenario = v },
 		"applied.scenario_phase": func(e *events.Event, v string) { e.Applied[0].ScenarioPhase = v },
 	} {

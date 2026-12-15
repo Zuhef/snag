@@ -85,6 +85,9 @@ func newRedisHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("redis adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
+	if env.ClientTLS != nil {
+		return nil, errors.New("redis adapter: this proxy relays plaintext and cannot terminate client TLS")
+	}
 	h := &redisHandler{env: env, logger: env.Logger, conns: map[uint64]*redisConn{}}
 	if h.logger == nil {
 		h.logger = slog.New(slog.DiscardHandler)
@@ -122,7 +125,7 @@ func (h *redisHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64)
 	// here is a proxy error, also one that wraps an EOF from the upstream.
 	err := h.relay.HandleConn(cctx, c, connID)
 	c.Close()
-	if err == nil || cctx.Err() != nil || l4FaultEnded(c) {
+	if err == nil || cctx.Err() != nil || adapter.L4FaultEnded(c) {
 		return
 	}
 	h.logger.Debug("redis connection ended", "conn_id", connID, "err", err)

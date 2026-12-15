@@ -84,7 +84,13 @@ func baseEnv(dir string) []string {
 // process is stopped (SIGTERM, then SIGKILL) when the test ends.
 func startSnag(t testing.TB, cfg string, args ...string) *snagProc {
 	t.Helper()
-	dir := t.TempDir()
+	return startSnagIn(t, t.TempDir(), cfg, args...)
+}
+
+// startSnagIn is startSnag with dir as the process's home (its state
+// directory is dir/state), for tests that prepare files there first.
+func startSnagIn(t testing.TB, dir, cfg string, args ...string) *snagProc {
+	t.Helper()
 	path := filepath.Join(dir, "snag.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)

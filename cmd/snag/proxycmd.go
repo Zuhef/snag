@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -52,6 +53,9 @@ type proxyAddOptions struct {
 	maxConns                         int
 	tlsUpstream, tlsInsecure         bool
 	tlsServerName, tlsCAFile         string
+	tlsClient, tlsClientAuth         string
+	tlsClientCAFile                  string
+	tlsCertNames                     []string
 	pgClientTLS, mysqlClientTLS      string
 	mock                             bool
 }
@@ -67,13 +71,18 @@ func (o *proxyAddOptions) spec() rules.ProxySpec {
 		MaxConns:    o.maxConns,
 		Enabled:     !o.disabled,
 	}
-	if o.tlsUpstream || o.tlsInsecure || o.tlsServerName != "" || o.tlsCAFile != "" {
-		p.TLS = &rules.TLSSpec{
-			Upstream:           o.tlsUpstream,
-			ServerName:         o.tlsServerName,
-			CAFile:             o.tlsCAFile,
-			InsecureSkipVerify: o.tlsInsecure,
-		}
+	t := rules.TLSSpec{
+		Upstream:           o.tlsUpstream,
+		ServerName:         o.tlsServerName,
+		CAFile:             o.tlsCAFile,
+		InsecureSkipVerify: o.tlsInsecure,
+		Client:             o.tlsClient,
+		CertNames:          o.tlsCertNames,
+		ClientAuth:         o.tlsClientAuth,
+		ClientCAFile:       o.tlsClientCAFile,
+	}
+	if !reflect.ValueOf(t).IsZero() {
+		p.TLS = &t
 	}
 	if o.pgClientTLS != "" {
 		p.PG = &rules.PGOptions{ClientTLS: o.pgClientTLS}
@@ -135,7 +144,11 @@ http proxy with --mock: that proxy gets an empty mock block (add routes with
 	f.StringVar(&o.tlsServerName, "tls-server-name", "", "server name to verify on the upstream certificate")
 	f.StringVar(&o.tlsCAFile, "tls-ca-file", "", "PEM file of CA certificates for the upstream")
 	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
-	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default) or passthrough")
+	f.StringVar(&o.tlsClient, "tls-client", "", "terminate: snag terminates the clients' TLS with a certificate from the local CA (http and grpc)")
+	f.StringArrayVar(&o.tlsCertNames, "tls-cert-name", nil, "DNS name or IP address of the certificate served to clients (repeatable; required with --tls-client terminate)")
+	f.StringVar(&o.tlsClientAuth, "tls-client-auth", "", "client certificate check: none (optional and require are not supported yet)")
+	f.StringVar(&o.tlsClientCAFile, "tls-client-ca-file", "", "PEM file of the CAs that sign client certificates (not supported yet)")
+	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default) or passthrough (terminate is not supported yet)")
 	f.StringVar(&o.mysqlClientTLS, "mysql-client-tls", "", "mysql only: deny (default) or passthrough")
 	f.BoolVar(&o.mock, "mock", false, "http only: give the proxy an empty mock block")
 	for _, name := range []string{"name", "listen", "upstream"} {
@@ -165,16 +178,31 @@ func newProxyLsCmd(cf *clientFlags) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), ps)
 			}
-			t := newTable(cmd.OutOrStdout(), "NAME", "PROTOCOL", "LISTEN", "UPSTREAM", "STATUS", "CONNS")
+			t := newTable(cmd.OutOrStdout(), "NAME", "PROTOCOL", "LISTEN", "UPSTREAM", "TLS", "STATUS", "CONNS")
 			for i := range ps {
 				st := viewStatus(&ps[i])
-				t.row(ps[i].Name, string(ps[i].Protocol), listenAddr(ps[i].Listen, st), upstreamLabel(ps[i].ProxySpec, ps[i].Status.Mock != nil), st.label(ps[i].Enabled), itoa(st.conns))
+				t.row(ps[i].Name, string(ps[i].Protocol), listenAddr(ps[i].Listen, st), upstreamLabel(ps[i].ProxySpec, ps[i].Status.Mock != nil),
+					tlsLabel(&ps[i].ProxySpec), st.label(ps[i].Enabled), itoa(st.conns))
 			}
 			return t.flush()
 		}),
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
 	return cmd
+}
+
+// tlsLabel is the TLS column of proxy ls: which legs of p use TLS.
+func tlsLabel(p *rules.ProxySpec) string {
+	client, upstream := p.TerminatesClientTLS(), p.TLS != nil && p.TLS.Upstream
+	switch {
+	case client && upstream:
+		return "client+upstream"
+	case client:
+		return "client"
+	case upstream:
+		return "upstream"
+	}
+	return "-"
 }
 
 // newProxyEnableCmd builds "snag proxy enable" (on) or "snag proxy disable".

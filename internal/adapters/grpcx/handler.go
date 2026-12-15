@@ -2,15 +2,18 @@ package grpcx
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -91,6 +94,9 @@ func New(env *adapter.Env) (adapter.Handler, error) {
 	}
 	if env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("grpcx: env must set RuleSet, Emit, Dial and NextReqID")
+	}
+	if env.Spec.TerminatesClientTLS() && env.ClientTLS == nil {
+		return nil, errors.New("grpcx: tls.client: terminate needs a server TLS config")
 	}
 	host, port, err := net.SplitHostPort(env.Spec.Upstream)
 	if err != nil || host == "" || port == "" {
@@ -174,7 +180,7 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	tc := &trackedConn{
-		Conn:     c,
+		raw:      c,
 		id:       connID,
 		ctx:      cctx,
 		cancel:   cancel,
@@ -192,11 +198,24 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	}()
 	defer cancel()
 	// Canceling the connection context (caller's ctx or a forced
-	// shutdown) closes the connection, which ends the HTTP/2 server
-	// loop serving it and cancels every RPC on it.
-	stop := context.AfterFunc(cctx, func() { tc.Close() })
+	// shutdown) closes the connection, which ends the handshake, the
+	// HTTP/2 server loop serving it and every RPC on it.
+	stop := context.AfterFunc(cctx, func() { tc.closeRaw() })
 	defer stop()
 
+	if cfg := h.env.ClientTLS; cfg != nil {
+		tlsConn, hc, err := adapter.ServerHandshake(cctx, c, cfg)
+		if err != nil {
+			h.handshakeFailed(err, tc, hc)
+			tc.closeRaw()
+			return
+		}
+		cs := tlsConn.ConnectionState()
+		tc.state, tc.info = cs, adapter.TLSInfoFrom(cs)
+		tc.tlsc.Store(tlsConn)
+	}
+
+	tc.handedOff.Store(true)
 	select {
 	case h.ln.ch <- tc:
 	case <-h.ln.done:
@@ -210,10 +229,32 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	tc.Close()
 }
 
+// handshakeFailed publishes the error event of a failed client handshake,
+// if it gets one.
+func (h *handler) handshakeFailed(err error, tc *trackedConn, hc *adapter.HelloConn) {
+	class := adapter.ClassifyClientHandshake(err, tc.raw, hc)
+	if class == "" {
+		h.log.Debug("client TLS handshake ended", "proxy", h.env.Spec.Name, "conn_id", tc.id, "err", err)
+		return
+	}
+	h.env.Emit(events.Event{
+		Kind:   events.KindError,
+		ConnID: tc.id,
+		Detail: (&adapter.ClientHandshakeError{Class: class, SNI: hc.SNI()}).Error(),
+	})
+}
+
 // Shutdown implements adapter.Handler.
 func (h *handler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closed = true
+	// Connections still in their TLS handshake hold no RPC: end them now
+	// instead of waiting for a stalled client.
+	for tc := range h.conns {
+		if !tc.handedOff.Load() {
+			tc.cancel()
+		}
+	}
 	h.mu.Unlock()
 	h.ln.Close()
 
@@ -401,27 +442,59 @@ func (chanAddr) Network() string { return "snag" }
 func (chanAddr) String() string  { return "snag-grpc-adapter" }
 
 // trackedConn is a client connection handed to the server. finished is
-// closed when the server is done with it.
+// closed when the server is done with it. On a proxy that terminates
+// client TLS it reads and writes through the TLS conn once the handshake
+// completed; raw is the connection below it.
 type trackedConn struct {
-	net.Conn
+	raw    net.Conn
+	tlsc   atomic.Pointer[tls.Conn]
 	id     uint64
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// The TLS session, written before tlsc is set and the conn is handed
+	// to the server, read-only afterwards. info is nil without TLS.
+	info  *events.TLSInfo
+	state tls.ConnectionState
+
+	handedOff atomic.Bool // sent to the server: the handshake is over
 	closeOnce sync.Once
 	closeErr  error
 	finOnce   sync.Once
 	finished  chan struct{}
 }
 
-// Close closes the underlying connection once.
+// conn is the connection RPCs are read from and written to.
+func (c *trackedConn) conn() net.Conn {
+	if t := c.tlsc.Load(); t != nil {
+		return t
+	}
+	return c.raw
+}
+
+func (c *trackedConn) Read(p []byte) (int, error)         { return c.conn().Read(p) }
+func (c *trackedConn) Write(p []byte) (int, error)        { return c.conn().Write(p) }
+func (c *trackedConn) SetDeadline(t time.Time) error      { return c.conn().SetDeadline(t) }
+func (c *trackedConn) SetReadDeadline(t time.Time) error  { return c.conn().SetReadDeadline(t) }
+func (c *trackedConn) SetWriteDeadline(t time.Time) error { return c.conn().SetWriteDeadline(t) }
+func (c *trackedConn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
+func (c *trackedConn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
+
+// Close closes the connection once; a TLS connection sends its
+// close_notify first.
 func (c *trackedConn) Close() error {
-	c.closeOnce.Do(func() { c.closeErr = c.Conn.Close() })
+	c.closeOnce.Do(func() { c.closeErr = c.conn().Close() })
 	return c.closeErr
 }
 
-// NetConn returns the underlying connection.
-func (c *trackedConn) NetConn() net.Conn { return c.Conn }
+// closeRaw closes the connection below TLS once, without a close_notify.
+func (c *trackedConn) closeRaw() error {
+	c.closeOnce.Do(func() { c.closeErr = c.raw.Close() })
+	return c.closeErr
+}
+
+// NetConn returns the connection below TLS.
+func (c *trackedConn) NetConn() net.Conn { return c.raw }
 
 func (c *trackedConn) finish() { c.finOnce.Do(func() { close(c.finished) }) }
 
@@ -450,12 +523,10 @@ func connState(c net.Conn, s http.ConnState) {
 	}
 }
 
-// connIDOf returns the connection ID stored by connContext.
-func connIDOf(ctx context.Context) uint64 {
-	if tc, ok := ctx.Value(connKey{}).(*trackedConn); ok {
-		return tc.id
-	}
-	return 0
+// connOf returns the connection stored by connContext.
+func connOf(ctx context.Context) *trackedConn {
+	tc, _ := ctx.Value(connKey{}).(*trackedConn)
+	return tc
 }
 
 // ruleSet returns the current rule set (never nil).

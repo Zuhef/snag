@@ -238,6 +238,8 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 		}
 		switch p.PG.ClientTLS {
 		case "", ClientTLSDeny, ClientTLSPassthrough:
+		case ClientTLSTerminate:
+			errs.add(path+".pg.client_tls", "terminate is not supported yet (use deny or passthrough)")
 		default:
 			errs.addf(path+".pg.client_tls", "must be deny or passthrough (got %q)", p.PG.ClientTLS)
 		}
@@ -251,6 +253,8 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 		}
 		switch p.MySQL.ClientTLS {
 		case "", ClientTLSDeny, ClientTLSPassthrough:
+		case ClientTLSTerminate:
+			errs.add(path+".mysql.client_tls", "terminate is not supported yet (use deny or passthrough)")
 		default:
 			errs.addf(path+".mysql.client_tls", "must be deny or passthrough (got %q)", p.MySQL.ClientTLS)
 		}
@@ -258,6 +262,7 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 			errs.add(path+".tls.upstream", "cannot be combined with mysql.client_tls: passthrough")
 		}
 	}
+	validateClientTLS(path, p, errs)
 }
 
 // phaseNeed is a rule element's requirement: which protocols support it and

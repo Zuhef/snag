@@ -14,11 +14,11 @@ func NormalizeListen(addr string) string {
 
 // ApplyDefaults fills defaults in place: version 1, api.listen
 // DefaultAPIListen, log.max_body_bytes DefaultMaxBodyBytes, bare ":port"
-// listen addresses normalized to loopback, pg.client_tls "deny" for pg
-// proxies, scope "rule", non-nil Proxies/Rules slices and the retry_after
-// and otel defaults (see RetryAfterConfig.ApplyDefaults and
-// OTelConfig.ApplyDefaults). It is idempotent
-// and does not touch Enabled (which only defaults to true on decode).
+// listen addresses normalized to loopback, the proxy defaults of
+// ProxySpec.ApplyDefaults, scope "rule", non-nil Proxies/Rules slices and
+// the retry_after and otel defaults (see RetryAfterConfig.ApplyDefaults
+// and OTelConfig.ApplyDefaults). It is idempotent and does not touch
+// Enabled (which only defaults to true on decode).
 // Validate still rejects listen addresses without a host, so callers that
 // skip ApplyDefaults fail closed.
 func (c *Config) ApplyDefaults() {
@@ -58,8 +58,10 @@ func (c *Config) ApplyDefaults() {
 	c.OTel.ApplyDefaults()
 }
 
-// ApplyDefaults normalizes the listen address and sets pg.client_tls and
-// mysql.client_tls to "deny" for pg and mysql proxies.
+// ApplyDefaults normalizes the listen address and tls.cert_names, sets
+// pg.client_tls and mysql.client_tls to "deny" for pg and mysql proxies,
+// and writes tls.client_auth back as "none" on a proxy that terminates
+// client TLS (and drops an explicit "none" on one that does not).
 func (p *ProxySpec) ApplyDefaults() {
 	p.Listen = NormalizeListen(p.Listen)
 	if p.Protocol == ProtocolPG {
@@ -76,6 +78,20 @@ func (p *ProxySpec) ApplyDefaults() {
 		}
 		if p.MySQL.ClientTLS == "" {
 			p.MySQL.ClientTLS = ClientTLSDeny
+		}
+	}
+	if t := p.TLS; t != nil {
+		for i, n := range t.CertNames {
+			t.CertNames[i] = normalizeCertName(n)
+		}
+		if len(t.CertNames) == 0 {
+			t.CertNames = nil
+		}
+		switch term := p.TerminatesClientTLS(); {
+		case term && t.ClientAuth == "":
+			t.ClientAuth = ClientAuthNone
+		case !term && t.ClientAuth == ClientAuthNone:
+			t.ClientAuth = ""
 		}
 	}
 }

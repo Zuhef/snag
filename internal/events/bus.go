@@ -30,8 +30,10 @@ const (
 	// MaxPathBytes bounds Event.Path.
 	MaxPathBytes = 2048
 	// MaxFieldBytes bounds Event.Method, Event.SQLState and the MySQLInfo
-	// strings.
+	// strings, and TLSInfo.Version, ALPN and ClientCert.
 	MaxFieldBytes = 256
+	// MaxSNIBytes bounds TLSInfo.SNI, the longest DNS name.
+	MaxSNIBytes = 253
 	// MaxRedisKeyBytes bounds RedisInfo.Key, the length EscapeKey
 	// produces at most.
 	MaxRedisKeyBytes = 200
@@ -237,7 +239,8 @@ func NewBus(opts Options) (*Bus, error) {
 // become 0, values above MaxDurMS, including +Inf, become MaxDurMS),
 // caps and cleans the RedisInfo strings the same way (MaxRedisKeyBytes,
 // MaxRedisFieldBytes) and clamps its Keys to [0, MaxRedisKeys], caps
-// and cleans the MySQLInfo strings to MaxFieldBytes, clears the trace
+// and cleans the MySQLInfo strings to MaxFieldBytes and the TLSInfo
+// strings to MaxFieldBytes (SNI to MaxSNIBytes), clears the trace
 // IDs unless TraceID and SpanID are 32 and 16 lowercase hex digits, not
 // all zero (and ParentSpanID alone unless it is 16 such digits), stores
 // the event in the ring,
@@ -250,9 +253,9 @@ func NewBus(opts Options) (*Bus, error) {
 // the number removed (any caller value is replaced); statistics still
 // count every entry, but filters only see the kept ones.
 //
-// Publish copies e.Applied, e.Body, e.Redis and e.MySQL, so the caller may
-// reuse them; e.RetryAfter and e.SSE are kept as given and must not be
-// modified afterwards. The event delivered to subscribers and returned
+// Publish copies e.Applied, e.Body, e.Redis, e.MySQL and e.TLS, so the
+// caller may reuse them; e.RetryAfter and e.SSE are kept as given and must
+// not be modified afterwards. The event delivered to subscribers and returned
 // by Recent is shared and must be treated as read-only. Publish after
 // Close does nothing.
 func (b *Bus) Publish(e Event) {
@@ -296,6 +299,14 @@ func (b *Bus) Publish(e Event) {
 		mi.Command = truncateClean(mi.Command, MaxFieldBytes)
 		mi.Skipped = truncateClean(mi.Skipped, MaxFieldBytes)
 		e.MySQL = &mi
+	}
+	if e.TLS != nil {
+		ti := *e.TLS
+		ti.Version = truncateClean(ti.Version, MaxFieldBytes)
+		ti.ALPN = truncateClean(ti.ALPN, MaxFieldBytes)
+		ti.SNI = truncateClean(ti.SNI, MaxSNIBytes)
+		ti.ClientCert = truncateClean(ti.ClientCert, MaxFieldBytes)
+		e.TLS = &ti
 	}
 	// A span needs both IDs; a bad parent alone makes it a root.
 	if !isLowerHex(e.TraceID, 32) || !isLowerHex(e.SpanID, 16) {

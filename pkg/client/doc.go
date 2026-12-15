@@ -62,6 +62,35 @@
 //	}
 //	return s.Err()
 //
+// # HTTPS proxies
+//
+// An http or grpc proxy whose TLS.Client is ClientTLSTerminate presents
+// its clients a certificate for TLS.CertNames, issued by snag's local CA
+// (the user creates it once with snag cert init; snag never creates one).
+// Without a CA, or with a name the CA does not permit, AddProxy fails with
+// a conflict that says so. ProxyStatus.TLS describes the certificate and
+// Event.TLS the client's session. Under snag run, SNAG_CA_CERT names the
+// root certificate to trust when the run's config file has a proxy with
+// tls.client: terminate (a disabled one is enough); otherwise it is empty
+// and the root is snag/ca/root.pem under $XDG_STATE_HOME (or ~/.local/state):
+//
+//	p, err := c.AddProxy(ctx, client.ProxySpec{Name: "api", Protocol: client.ProtocolHTTP,
+//		Listen: "127.0.0.1:0", Upstream: "127.0.0.1:8000", Enabled: true,
+//		TLS: &client.TLSSpec{Client: client.ClientTLSTerminate, CertNames: []string{"127.0.0.1"}}})
+//	if err != nil {
+//		return err
+//	}
+//	pem, err := os.ReadFile(os.Getenv("SNAG_CA_CERT"))
+//	if err != nil {
+//		return err
+//	}
+//	roots := x509.NewCertPool()
+//	if !roots.AppendCertsFromPEM(pem) {
+//		return errors.New("no certificate in SNAG_CA_CERT")
+//	}
+//	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+//	resp, err := hc.Get("https://" + p.Status.Addr + "/")
+//
 // # Tests
 //
 // WithFault, AddFault and MustFault add a rule for the duration of a test

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
+	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -59,6 +61,9 @@ func New(env *adapter.Env) (adapter.Handler, error) {
 	}
 	if env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("httpx: env must set RuleSet, Emit, Dial and NextReqID")
+	}
+	if env.Spec.TerminatesClientTLS() && env.ClientTLS == nil {
+		return nil, errors.New("httpx: tls.client: terminate needs a server TLS config")
 	}
 	// An upstream-less proxy answers from its mock block only.
 	var host, port string
@@ -217,7 +222,7 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	tc := &trackedConn{
-		Conn:     c,
+		raw:      c,
 		id:       connID,
 		ctx:      cctx,
 		cancel:   cancel,
@@ -235,11 +240,24 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	}()
 	defer cancel()
 	// Canceling the connection context (caller's ctx or a forced
-	// shutdown) closes the connection, which ends the server goroutine
-	// serving it and any hijacked relay.
-	stop := context.AfterFunc(cctx, func() { tc.Close() })
+	// shutdown) closes the connection, which ends the handshake, the
+	// server goroutine serving it and any hijacked relay.
+	stop := context.AfterFunc(cctx, func() { tc.closeRaw(false) })
 	defer stop()
 
+	if cfg := h.env.ClientTLS; cfg != nil {
+		tlsConn, hc, err := adapter.ServerHandshake(cctx, c, cfg)
+		if err != nil {
+			h.handshakeFailed(err, tc, hc)
+			tc.closeRaw(false)
+			return
+		}
+		cs := tlsConn.ConnectionState()
+		tc.state, tc.info = cs, adapter.TLSInfoFrom(cs)
+		tc.tlsc.Store(tlsConn)
+	}
+
+	tc.handedOff.Store(true)
 	select {
 	case h.ln.ch <- tc:
 	case <-h.ln.done:
@@ -253,10 +271,47 @@ func (h *handler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 	tc.Close()
 }
 
+// handshakeFailed publishes the error event of a failed client handshake,
+// if it gets one, and answers a plaintext HTTP request with net/http's
+// own 400.
+func (h *handler) handshakeFailed(err error, tc *trackedConn, hc *adapter.HelloConn) {
+	var rhe tls.RecordHeaderError
+	if errors.As(err, &rhe) && rhe.Conn != nil && looksLikeHTTP(rhe.RecordHeader) {
+		_, _ = io.WriteString(rhe.Conn, "HTTP/1.0 400 Bad Request\r\n\r\nClient sent an HTTP request to an HTTPS server.\n")
+	}
+	class := adapter.ClassifyClientHandshake(err, tc.raw, hc)
+	if class == "" {
+		h.log.Debug("client TLS handshake ended", "proxy", h.env.Spec.Name, "conn_id", tc.id, "err", err)
+		return
+	}
+	h.env.Emit(events.Event{
+		Kind:   events.KindError,
+		ConnID: tc.id,
+		Detail: (&adapter.ClientHandshakeError{Class: class, SNI: hc.SNI()}).Error(),
+	})
+}
+
+// looksLikeHTTP reports whether the first bytes of a connection are the
+// start of an HTTP request, as net/http tells them apart.
+func looksLikeHTTP(hdr [5]byte) bool {
+	switch string(hdr[:]) {
+	case "GET /", "HEAD ", "POST ", "PUT /", "OPTIO":
+		return true
+	}
+	return false
+}
+
 // Shutdown implements adapter.Handler.
 func (h *handler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closed = true
+	// Connections still in their TLS handshake hold no request: end them
+	// now instead of waiting for a stalled client.
+	for tc := range h.conns {
+		if !tc.handedOff.Load() {
+			tc.cancel()
+		}
+	}
 	h.mu.Unlock()
 	h.ln.Close()
 
@@ -326,39 +381,85 @@ func (chanAddr) Network() string { return "snag" }
 func (chanAddr) String() string  { return "snag-http-adapter" }
 
 // trackedConn is a client connection handed to the server. finished is
-// closed when the server is done with it.
+// closed when the server is done with it. On a proxy that terminates
+// client TLS it reads and writes through the TLS conn once the handshake
+// completed; raw is the connection below it.
 type trackedConn struct {
-	net.Conn
+	raw    net.Conn
+	tlsc   atomic.Pointer[tls.Conn]
 	id     uint64
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// The TLS session, written before tlsc is set and the conn is handed
+	// to the server, read-only afterwards. info is nil without TLS.
+	info  *events.TLSInfo
+	state tls.ConnectionState
+
+	handedOff atomic.Bool // sent to the server: the handshake is over
 	hijacked  atomic.Bool
+	// cut makes Close end a TLS connection below TLS, without a
+	// close_notify, so a client that requires one reports the truncation.
+	cut       atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 	finOnce   sync.Once
 	finished  chan struct{}
 }
 
-// Close closes the underlying connection once.
+// conn is the connection requests are read from and written to.
+func (c *trackedConn) conn() net.Conn {
+	if t := c.tlsc.Load(); t != nil {
+		return t
+	}
+	return c.raw
+}
+
+func (c *trackedConn) Read(p []byte) (int, error)         { return c.conn().Read(p) }
+func (c *trackedConn) Write(p []byte) (int, error)        { return c.conn().Write(p) }
+func (c *trackedConn) SetDeadline(t time.Time) error      { return c.conn().SetDeadline(t) }
+func (c *trackedConn) SetReadDeadline(t time.Time) error  { return c.conn().SetReadDeadline(t) }
+func (c *trackedConn) SetWriteDeadline(t time.Time) error { return c.conn().SetWriteDeadline(t) }
+func (c *trackedConn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
+func (c *trackedConn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
+
+// Close closes the connection once; a TLS connection sends its
+// close_notify first unless cut is set.
 func (c *trackedConn) Close() error {
-	c.closeOnce.Do(func() { c.closeErr = c.Conn.Close() })
+	t := c.tlsc.Load()
+	if t == nil || c.cut.Load() {
+		return c.closeRaw(false)
+	}
+	c.closeOnce.Do(func() { c.closeErr = t.Close() })
 	return c.closeErr
 }
 
-// CloseWrite half-closes the underlying connection when it supports it.
-// Otherwise it returns errors.ErrUnsupported: reporting success without
-// half-closing would make an upgraded relay wait for the client after the
-// upstream ended, leaving the client waiting for data that never comes.
+// closeRaw closes the connection below TLS once, with a reset when reset
+// is set, so no close_notify is sent.
+func (c *trackedConn) closeRaw(reset bool) error {
+	c.closeOnce.Do(func() {
+		if tcp := tcpOf(c.raw); reset && tcp != nil {
+			_ = tcp.SetLinger(0)
+		}
+		c.closeErr = c.raw.Close()
+	})
+	return c.closeErr
+}
+
+// CloseWrite half-closes the connection when it supports it: a TLS
+// connection sends its close_notify. Otherwise it returns
+// errors.ErrUnsupported: reporting success without half-closing would make
+// an upgraded relay wait for the client after the upstream ended, leaving
+// the client waiting for data that never comes.
 func (c *trackedConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+	if cw, ok := c.conn().(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
 	return errors.ErrUnsupported
 }
 
-// NetConn returns the underlying connection.
-func (c *trackedConn) NetConn() net.Conn { return c.Conn }
+// NetConn returns the connection below TLS.
+func (c *trackedConn) NetConn() net.Conn { return c.raw }
 
 func (c *trackedConn) finish() { c.finOnce.Do(func() { close(c.finished) }) }
 

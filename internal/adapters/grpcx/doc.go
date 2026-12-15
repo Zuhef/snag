@@ -7,25 +7,31 @@
 // # Serving
 //
 // Each Handler runs one http.Server fed by an in-memory listener. The
-// server speaks only HTTP/2 in cleartext with prior knowledge (h2c), which
-// is what gRPC clients use for plaintext targets; there is no HTTP/1.1
-// upgrade path and no client-side TLS. ServeConn pushes the (already
-// L4-shaped) client connection into the server and blocks until the server
-// is done with it, then closes it. A client connection may carry
-// MaxConcurrentStreams concurrent RPCs; request metadata is bounded by
-// MaxHeaderBytes (64 KiB, which the server advertises in
-// SETTINGS_MAX_HEADER_LIST_SIZE) and MaxHeaderFields (100, pseudo-headers
-// included; not advertised). A larger header block is answered with HTTP
-// 431 (or a connection error when it is far over the limit) before the
-// handler runs, so it reaches neither the rules nor the upstream and emits
-// no event. The names declared in a "trailer" field and the request
-// trailers block are limited the same way, each on its own (oversized
-// trailers reset the stream). Header blocks are not flow-controlled and an
-// RPC's metadata stays in memory for its whole life, so these limits size
-// most of what an idle RPC costs (measured at up to about 300 KiB).
-// Response metadata from the upstream is bounded by MaxResponseHeaderBytes
-// (1 MiB) per header block. Idle connections are closed after 120s. There
-// is no read or write timeout: streams may legitimately live for hours.
+// server speaks only HTTP/2 with prior knowledge: h2c, which is what gRPC
+// clients use for plaintext targets, or HTTP/2 inside TLS that snag
+// terminates; there is no HTTP/1.1 upgrade path. When Env.ClientTLS is set
+// (tls.client: terminate), ServeConn first runs the client TLS handshake
+// (ALPN h2, at most adapter.ClientHandshakeLimit) and the server reads the
+// decrypted stream; New refuses tls.client: terminate without
+// Env.ClientTLS. A failed handshake publishes at most one error event
+// (ConnID set, ReqID 0), classified by adapter.ClassifyClientHandshake.
+// ServeConn pushes the (already L4-shaped) client connection into the
+// server and blocks until the server is done with it, then closes it. A
+// client connection may carry MaxConcurrentStreams concurrent RPCs; request
+// metadata is bounded by MaxHeaderBytes (64 KiB, which the server
+// advertises in SETTINGS_MAX_HEADER_LIST_SIZE) and MaxHeaderFields (100,
+// pseudo-headers included; not advertised). A larger header block is
+// answered with HTTP 431 (or a connection error when it is far over the
+// limit) before the handler runs, so it reaches neither the rules nor the
+// upstream and emits no event. The names declared in a "trailer" field and
+// the request trailers block are limited the same way, each on its own
+// (oversized trailers reset the stream). Header blocks are not
+// flow-controlled and an RPC's metadata stays in memory for its whole life,
+// so these limits size most of what an idle RPC costs (measured at up to
+// about 300 KiB). Response metadata from the upstream is bounded by
+// MaxResponseHeaderBytes (1 MiB) per header block. Idle connections are
+// closed after 120s. There is no read or write timeout: streams may
+// legitimately live for hours.
 //
 // # Forwarding
 //
@@ -113,7 +119,8 @@
 // at least one action took effect, otherwise pass, with ReqID, ConnID,
 // Method "grpc", Path (the full method, "/pkg.Service/Method"), Status
 // (the gRPC code the client sees), DurMS (stream lifetime as seen by
-// snag), Bytes (response message bytes relayed) and Applied. Status is
+// snag), Bytes (response message bytes relayed), Applied and, over client
+// TLS, TLS describing the session. Status is
 // read from the response trailers (or the single header block of a
 // trailers-only response) when relayed; without grpc-status it follows
 // gRPC's HTTP-to-code mapping (INTERNAL for a 200 without status). When
@@ -135,8 +142,9 @@
 //
 // # Shutdown
 //
-// Shutdown stops accepting connections, sends GOAWAY on every client
-// connection and lets in-flight RPCs finish until its context is done. It
+// Shutdown stops accepting connections, ends at once the connections still
+// in their TLS handshake, sends GOAWAY on every client connection and lets
+// in-flight RPCs finish until its context is done. It
 // then closes every remaining connection (canceling their RPCs and the
 // corresponding upstream streams), waits for every ServeConn call, server
 // goroutine and RPC handler to return, and closes every upstream

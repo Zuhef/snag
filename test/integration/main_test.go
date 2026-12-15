@@ -31,7 +31,8 @@
 // node or web/node_modules. The local CA interop test skips each of
 // openssl, node, python3 and java (with keytool) that is not on PATH; the
 // trust commands test likewise skips each of curl, node, python3 (or its
-// requests module), openssl, psql and java that is missing.
+// requests module), openssl, psql and java that is missing, and the HTTPS
+// test skips its curl case when curl is not on PATH.
 // The soak test runs only when SNAG_SOAK is set to a duration; the
 // overhead benchmark only when SNAG_BENCH=1. The trace export tests use a
 // receiver of their own; the one through a real OpenTelemetry Collector

@@ -88,7 +88,21 @@ const (
 	ClientTLSDeny = "deny"
 	// ClientTLSPassthrough relays TLS untouched; only L4 actions apply.
 	ClientTLSPassthrough = "passthrough"
+	// ClientTLSTerminate is the value of tls.client (and of pg.client_tls
+	// and mysql.client_tls) with which snag terminates the client's TLS.
+	ClientTLSTerminate = "terminate"
 )
+
+// Client certificate checks of a proxy that terminates client TLS
+// (tls.client_auth).
+const (
+	ClientAuthNone     = "none"
+	ClientAuthOptional = "optional"
+	ClientAuthRequire  = "require"
+)
+
+// MaxCertNames is the most tls.cert_names entries of one proxy.
+const MaxCertNames = 16
 
 // Postgres error severities accepted by pg_error.
 const (
@@ -275,13 +289,23 @@ type ProxySpec struct {
 	Mock        *MockSpec     `yaml:"mock,omitempty" json:"mock,omitempty"`
 }
 
-// TLSSpec configures TLS from snag to the upstream. Client-side TLS is not
-// terminated by snag.
+// TLSSpec configures TLS from snag to the upstream and, optionally, TLS
+// from clients terminated by snag.
 type TLSSpec struct {
 	Upstream           bool   `yaml:"upstream,omitempty" json:"upstream,omitempty"`
 	ServerName         string `yaml:"server_name,omitempty" json:"server_name,omitempty"`
 	CAFile             string `yaml:"ca_file,omitempty" json:"ca_file,omitempty"`
 	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
+	// Client is "" or ClientTLSTerminate (http and grpc proxies).
+	Client string `yaml:"client,omitempty" json:"client,omitempty"`
+	// CertNames are the DNS names and IP addresses of the certificate snag
+	// presents to clients when it terminates their TLS.
+	CertNames []string `yaml:"cert_names,omitempty" json:"cert_names,omitempty"`
+	// ClientAuth is ClientAuthNone (written back when terminating),
+	// ClientAuthOptional or ClientAuthRequire.
+	ClientAuth string `yaml:"client_auth,omitempty" json:"client_auth,omitempty"`
+	// ClientCAFile is a PEM file of the CAs that sign client certificates.
+	ClientCAFile string `yaml:"client_ca_file,omitempty" json:"client_ca_file,omitempty"`
 }
 
 // PGOptions holds Postgres-specific proxy options.

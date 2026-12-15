@@ -84,6 +84,9 @@ func newMySQLHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("mysql adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
+	if env.ClientTLS != nil {
+		return nil, errors.New("mysql adapter: this proxy relays plaintext and cannot terminate client TLS")
+	}
 	h := &mysqlHandler{env: env, logger: env.Logger, conns: map[uint64]*mysqlConn{}}
 	if h.logger == nil {
 		h.logger = slog.New(slog.DiscardHandler)
@@ -129,7 +132,7 @@ func (h *mysqlHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64)
 	// a fault causes, so an error here is a proxy error.
 	err := h.relay.HandleConn(cctx, c, connID)
 	c.Close()
-	if err == nil || cctx.Err() != nil || l4FaultEnded(c) {
+	if err == nil || cctx.Err() != nil || adapter.L4FaultEnded(c) {
 		return
 	}
 	h.logger.Debug("mysql connection ended", "conn_id", connID, "err", err)

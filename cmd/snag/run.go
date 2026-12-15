@@ -57,7 +57,9 @@ func newRunCmd(g *globalFlags) *cobra.Command {
 		Long: `Start the proxies of the config and the control API in-process, run
 COMMAND with SNAG_API and SNAG_TOKEN set (so tests can add faults with the Go
 client or the CLI), forward SIGINT and SIGTERM to it, and write a JSON report
-and/or a JUnit XML report when it exits.
+and/or a JUnit XML report when it exits. When a proxy of the config
+terminates client TLS (tls.client: terminate, also a disabled one),
+SNAG_CA_CERT names the local CA's root certificate (root.pem).
 
 The API listens on --api (default 127.0.0.1 with a random port), never on
 api.listen of the config, which --api replaces in the running config; its
@@ -101,8 +103,9 @@ directory (or one containing it) fails the run before the command starts.
 Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
       proxy cannot measure, a refused files root, conflicting flags, a
-      port in use, command not found, a --scenario that could not start, a
-      report or HAR file that could not be written);
+      port in use, an enabled proxy that terminates client TLS without a
+      usable local CA, command not found, a --scenario that could not
+      start, a report or HAR file that could not be written);
   the command's own status when it is not 0 (128+N when it was killed by
       signal N);
   122 when the command exited 0 and at least one expectation FAILED;
@@ -242,8 +245,9 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		recorder = &har.CaptureConfig{Enabled: true, MaxEntries: rules.RunCaptureDefaultMaxEntries, MaxBytes: o.harMaxBytes,
 			Policy: har.NewPolicy(o.harBodies, rules.DefaultCaptureMaxBodyBytes, nil, nil)}
 	}
+	ca, caCert := localCA(logger)
 	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root, runRecorder: recorder,
-		otelRemote: remote})
+		otelRemote: remote, ca: ca})
 	if err != nil {
 		return fail(err)
 	}
@@ -259,6 +263,10 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	child := exec.Command(path, args[1:]...)
 	child.Args[0] = args[0]
 	child.Env = childEnv(os.Environ(), in.baseURL(), token)
+	// A disabled terminating proxy counts: the command may enable it.
+	if caCert != "" && slices.ContainsFunc(cfg.Proxies, func(p rules.ProxySpec) bool { return p.TerminatesClientTLS() }) {
+		child.Env = append(child.Env, envCACert+"="+caCert) // os/exec uses the last of duplicate keys
+	}
 	child.Stdin = cmd.InOrStdin()
 	child.Stdout = cmd.OutOrStdout()
 	child.Stderr = cmd.ErrOrStderr()
@@ -461,18 +469,23 @@ func isExitError(err error) bool {
 	return errors.As(err, &ee)
 }
 
+// envCACert names the variable snag run sets for its command to the root
+// certificate clients must trust, when the config terminates client TLS.
+const envCACert = "SNAG_CA_CERT"
+
 // childEnv returns env with SNAG_API and SNAG_TOKEN replaced and
-// SNAG_API_HOST emptied: the child talks to this run's own API directly,
-// so an inherited Host override would make the API refuse it. The empty
-// entry comes last so that it also wins over a differently cased name on
+// SNAG_API_HOST and SNAG_CA_CERT emptied: the child talks to this run's own
+// API directly, so an inherited Host override would make the API refuse it,
+// and an inherited root certificate belongs to another snag. The empty
+// entries come last so that they also win over a differently cased name on
 // Windows, where os/exec keeps the last of case-insensitive duplicates.
 func childEnv(env []string, apiURL, token string) []string {
-	out := make([]string, 0, len(env)+3)
+	out := make([]string, 0, len(env)+4)
 	for _, kv := range env {
-		if strings.HasPrefix(kv, client.EnvAPI+"=") || strings.HasPrefix(kv, client.EnvToken+"=") || strings.HasPrefix(kv, client.EnvAPIHost+"=") {
+		if strings.HasPrefix(kv, client.EnvAPI+"=") || strings.HasPrefix(kv, client.EnvToken+"=") || strings.HasPrefix(kv, client.EnvAPIHost+"=") || strings.HasPrefix(kv, envCACert+"=") {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, client.EnvAPI+"="+apiURL, client.EnvToken+"="+token, client.EnvAPIHost+"=")
+	return append(out, client.EnvAPI+"="+apiURL, client.EnvToken+"="+token, client.EnvAPIHost+"=", envCACert+"=")
 }

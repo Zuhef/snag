@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/zuhef/snag/internal/adapter"
@@ -17,6 +18,7 @@ import (
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/engine"
 	"github.com/zuhef/snag/internal/har"
+	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/webui"
 )
@@ -62,6 +64,10 @@ type bootOptions struct {
 	// otelRemote are the destinations --allow-remote-otel allows
 	// (engine.Options.OTelRemote).
 	otelRemote []rules.HostPort
+
+	// ca is the local CA of proxies that terminate client TLS
+	// (engine.Options.CA); nil: none.
+	ca localca.Source
 }
 
 // instance is a running engine and control API.
@@ -80,7 +86,7 @@ func boot(ctx context.Context, o bootOptions) (*instance, error) {
 	}
 	eng, err := engine.New(o.cfg, engine.Options{Factories: factories(), Logger: o.logger, OnCommit: o.onCommit, OnEffective: o.onEffective,
 		FilesRoot: o.filesRoot, FilesRootPath: rootPath, RunRecorder: o.runRecorder, Version: version,
-		OTelRemote: o.otelRemote})
+		OTelRemote: o.otelRemote, CA: o.ca})
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +114,26 @@ func boot(ctx context.Context, o bootOptions) (*instance, error) {
 		return nil, errors.Join(err, eng.Close())
 	}
 	return &instance{eng: eng, srv: srv, addr: addr}, nil
+}
+
+// localCA returns the persistent CA source of up and run and the path of
+// its root.pem ("" when there is no state directory; the source then
+// fails with that cause). Nothing is read until a proxy that terminates
+// client TLS needs the CA, and snag never creates one.
+func localCA(logger *slog.Logger) (localca.Source, string) {
+	dir, err := localca.DefaultDir()
+	if err != nil {
+		return noDirSource{err}, ""
+	}
+	return localca.NewDirSource(dir, logger), filepath.Join(dir, "root.pem")
+}
+
+// noDirSource is the CA source when the state directory is unknown.
+type noDirSource struct{ err error }
+
+func (s noDirSource) Issuer() (*localca.Issuer, error) { return nil, s.err }
+func (s noDirSource) Info() (localca.Info, bool) {
+	return localca.Info{Source: "none", Error: s.err.Error()}, false
 }
 
 // stopAPI shuts the control API down, waiting at most apiShutdownTimeout

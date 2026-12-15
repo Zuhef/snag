@@ -35,9 +35,10 @@ const MaxDetailBytes = 512
 // Event is one decision or lifecycle record. The Bus always assigns Seq
 // (strictly increasing) and assigns Time when it is zero. It bounds and
 // cleans Detail (MaxDetailBytes), Path (MaxPathBytes), Method, SQLState and
-// the MySQL strings (MaxFieldBytes) and the Redis fields (MaxRedisKeyBytes,
-// MaxRedisFieldBytes, MaxRedisKeys), clamps DurMS to [0, MaxDurMS] and
-// clears trace IDs that are not lowercase hex of the right length.
+// the MySQL and TLS strings (MaxFieldBytes, MaxSNIBytes) and the Redis
+// fields (MaxRedisKeyBytes, MaxRedisFieldBytes, MaxRedisKeys), clamps DurMS
+// to [0, MaxDurMS] and clears trace IDs that are not lowercase hex of the
+// right length.
 type Event struct {
 	Seq      uint64    `json:"seq"`
 	Time     time.Time `json:"time"`
@@ -101,6 +102,10 @@ type Event struct {
 	// MySQL startup fault. Publish copies it and caps its strings (see
 	// MaxFieldBytes).
 	MySQL *MySQLInfo `json:"mysql,omitempty"`
+	// TLS is set on the terminal and error events of requests on a
+	// connection whose client TLS snag terminated. Publish copies it and
+	// caps its strings (see MaxFieldBytes and MaxSNIBytes).
+	TLS *TLSInfo `json:"tls,omitempty"`
 	// TraceID, SpanID and ParentSpanID identify the span snag recorded for
 	// a sampled request: 32, 16 and 16 lowercase hex digits, never all
 	// zero. ParentSpanID is set when the request carried a valid parent.
@@ -213,6 +218,24 @@ type MySQLInfo struct {
 	// Skipped is why an error action was not applied: "long_data",
 	// "bind_budget" or "unclassified". Only the first reason is kept.
 	Skipped string `json:"skipped,omitempty"`
+}
+
+// TLSInfo describes the client TLS session of a connection whose TLS
+// snag terminated. It never holds a certificate subject, which can name a
+// person.
+type TLSInfo struct {
+	// Version is "1.2" or "1.3".
+	Version string `json:"version"`
+	// ALPN is the negotiated application protocol, if any.
+	ALPN string `json:"alpn,omitempty"`
+	// SNI is the server_name the client sent, with control and format
+	// characters replaced by '?', at most MaxSNIBytes.
+	SNI string `json:"sni,omitempty"`
+	// ClientCert is the SHA-256 (lowercase hex) of the verified client
+	// certificate.
+	ClientCert string `json:"client_cert,omitempty"`
+	// Resumed is set when the session was resumed.
+	Resumed bool `json:"resumed,omitempty"`
 }
 
 // FormatEarlyMS formats how early a retry came (RetryAfterInfo.EarlyMS)

@@ -38,6 +38,7 @@ func (p ProxySpec) DeepCopy() ProxySpec {
 	out.Mock = p.Mock.DeepCopy()
 	if p.TLS != nil {
 		t := *p.TLS
+		t.CertNames = slices.Clone(t.CertNames)
 		out.TLS = &t
 	}
 	if p.PG != nil {

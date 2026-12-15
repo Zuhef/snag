@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -125,6 +126,9 @@ type reqState struct {
 
 	// har records the request into its captures (nil: none).
 	har *harState
+
+	// conn is the client connection (nil only outside a server).
+	conn *trackedConn
 }
 
 type stateKey struct{}
@@ -153,6 +157,12 @@ func (st *reqState) random() *rand.Rand {
 // applies pre-forward actions and forwards the request.
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tc, _ := r.Context().Value(connKey{}).(*trackedConn)
+	if tc != nil && tc.info != nil {
+		// net/http sees snag's conn, not the TLS conn, so it leaves r.TLS
+		// nil; HAR and the scheme checks read it.
+		cs := tc.state
+		r.TLS = &cs
+	}
 	if tc != nil {
 		// A hijacked connection is no longer the server's: once this
 		// handler is done with it, close it and release ServeConn.
@@ -170,6 +180,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		method: r.Method,
 		path:   events.StripQuery(r.URL.Path),
 		start:  time.Now(),
+		conn:   tc,
 	}
 	if tc != nil {
 		st.connID = tc.id
@@ -204,7 +215,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // serve answers r, after ServeHTTP has set up st and the terminal event.
 func (h *handler) serve(st *reqState, w http.ResponseWriter, r *http.Request) {
-	if !h.env.Spec.AllowRemote && !hostAllowed(r.Host) {
+	if !h.env.Spec.AllowRemote && !hostAllowed(r.Host) && !h.certNameHost(st, r.Host) {
 		h.emitError(st, "Host "+strconv.Quote(truncToken(r.Host))+" refused (DNS rebinding guard): not localhost or an IP literal; set allow_remote: true on the proxy to accept other host names")
 		const msg = "snag: unexpected Host header; use localhost or an IP address, or set allow_remote: true on this proxy\n"
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -279,7 +290,7 @@ func (h *handler) serve(st *reqState, w http.ResponseWriter, r *http.Request) {
 		case rules.KindDrop:
 			s.effective = true
 			s.note = "drop"
-			dropConn(w)
+			dropConn(w, st.conn)
 			return
 		case rules.KindSetHeaders:
 			if len(s.act.SetHeaders.Request) > 0 {
@@ -313,15 +324,35 @@ func (h *handler) serve(st *reqState, w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.Body != http.NoBody {
 		pr.Body = &clientBody{ReadCloser: r.Body, failed: &st.clientBodyErr, har: st.har}
 	}
+	if h.env.ClientTLS != nil {
+		w = noPinWriter{w}
+	}
 	h.proxy.ServeHTTP(w, pr)
 	if st.abortAfter {
 		// The truncated bytes were written; push them out, then close the
 		// connection without finishing the response (no terminating
 		// chunk, fewer bytes than Content-Length).
 		_ = http.NewResponseController(w).Flush()
+		if st.conn != nil {
+			st.conn.cut.Store(true)
+		}
 		panic(http.ErrAbortHandler)
 	}
 }
+
+// noPinWriter removes Strict-Transport-Security and Alt-Svc from the
+// informational responses ReverseProxy forwards without the response hook.
+type noPinWriter struct{ http.ResponseWriter }
+
+func (w noPinWriter) WriteHeader(code int) {
+	if code < http.StatusOK && code != http.StatusSwitchingProtocols {
+		w.Header().Del("Strict-Transport-Security")
+		w.Header().Del("Alt-Svc")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w noPinWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // unforwarded marks the request-side header edits as not applied: rewrite
 // made them on a request that is answered without being sent.
@@ -490,12 +521,17 @@ func writeRawAbort(w http.ResponseWriter, status int, hdr http.Header) {
 }
 
 // dropConn closes the client connection without a response, resetting it
-// when the underlying connection is TCP.
-func dropConn(w http.ResponseWriter) {
+// when the underlying connection is TCP; a TLS connection gets no
+// close_notify.
+func dropConn(w http.ResponseWriter, tc *trackedConn) {
 	conn, _, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		// The server closes the connection after an aborted handler.
 		panic(http.ErrAbortHandler)
+	}
+	if tc != nil {
+		tc.closeRaw(true)
+		return
 	}
 	if tcp := tcpOf(conn); tcp != nil {
 		_ = tcp.SetLinger(0)
@@ -638,6 +674,9 @@ func (h *handler) emitError(st *reqState, detail string) {
 		Path:   st.path,
 		Detail: events.TruncateDetail(detail),
 	}
+	if st.conn != nil {
+		ev.TLS = st.conn.info
+	}
 	st.span.SetIDs(&ev)
 	h.env.Emit(ev)
 }
@@ -658,6 +697,9 @@ func (h *handler) emitTerminal(st *reqState) {
 		UpstreamError: st.upstreamErr,
 		Mock:          st.mockRoute,
 		MockMiss:      st.mockMiss,
+	}
+	if st.conn != nil {
+		ev.TLS = st.conn.info
 	}
 	// The event-stream stage writes its step notes first.
 	sseInfo, sseNotes := st.finishSSE()
@@ -750,6 +792,15 @@ func hostAllowed(hostport string) bool {
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	return host == "localhost" || strings.HasSuffix(host, ".localhost")
+}
+
+// certNameHost reports whether the request came over client TLS with a
+// Host (port stripped, lower-cased) that is one of the proxy's cert names,
+// the user's own names for it. A rebinding page sends its own name, which
+// the certificate does not cover.
+func (h *handler) certNameHost(st *reqState, host string) bool {
+	return st.conn != nil && st.conn.info != nil && h.env.Spec.TLS != nil &&
+		slices.Contains(h.env.Spec.TLS.CertNames, factsHost(host))
 }
 
 // factsHost lower-cases the Host header and strips the port.

@@ -11,11 +11,15 @@ package adapter
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"io"
 	"log/slog"
 	"net"
+	"syscall"
 
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/har"
+	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/rules"
 )
 
@@ -51,6 +55,10 @@ type Env struct {
 	// the upstream host. Adapters must Clone it before setting NextProtos.
 	UpstreamTLS *tls.Config
 
+	// ClientTLS is the server TLS config when snag terminates client TLS
+	// (tls.client: terminate), else nil. Adapters must not mutate it.
+	ClientTLS *tls.Config
+
 	// NextReqID allocates request IDs, unique across the process.
 	NextReqID func() uint64
 
@@ -84,3 +92,26 @@ type Handler interface {
 
 // Factory builds a Handler for one proxy.
 type Factory func(env *Env) (Handler, error)
+
+// ClientHangup reports whether err is the ordinary end of a client
+// connection: EOF, a reset, or a use of the closed connection.
+func ClientHangup(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
+
+// L4FaultEnded reports whether c is a shaped connection that an L4 fault
+// (reset_peer, limit_data, a stall timeout) closed; the manager already
+// reported that fault.
+func L4FaultEnded(c net.Conn) bool {
+	sc, ok := c.(interface{ Stats() l4.Stats })
+	if !ok {
+		return false
+	}
+	switch sc.Stats().End {
+	case l4.EndReset, l4.EndLimit, l4.EndStallTimeout:
+		return true
+	}
+	return false
+}

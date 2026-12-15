@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -69,6 +70,7 @@ func childMain(mode string) int {
 	var b strings.Builder
 	fmt.Fprintf(&b, "api=%s\n", os.Getenv(client.EnvAPI))
 	fmt.Fprintf(&b, "token=%s\n", os.Getenv(client.EnvToken))
+	fmt.Fprintf(&b, "ca_cert=%s\n", os.Getenv(envCACert))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, err := client.FromEnv()
@@ -462,7 +464,10 @@ func startInstanceRoot(t *testing.T, cfgYAML string, root *os.Root) *instance {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := boot(context.Background(), bootOptions{cfg: cfg, listen: "127.0.0.1:0", token: tok, filesRoot: root})
+	// The persistent CA of the test's state dir, read only by a proxy that
+	// terminates client TLS, as for snag up.
+	ca, _ := localCA(slog.New(slog.DiscardHandler))
+	in, err := boot(context.Background(), bootOptions{cfg: cfg, listen: "127.0.0.1:0", token: tok, filesRoot: root, ca: ca})
 	if err != nil {
 		t.Fatal(err)
 	}
