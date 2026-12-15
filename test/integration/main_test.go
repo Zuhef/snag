@@ -28,11 +28,12 @@
 // cannot import redis; without SNAG_PYTHON it uses snag/venv/bin/python in
 // the user's cache directory and skips when that one is not usable.
 // The dev proxy test runs the Vite dev server of web/ and skips without
-// node or web/node_modules. The soak test
-// runs only when SNAG_SOAK is set to a duration; the overhead benchmark
-// only when SNAG_BENCH=1. The trace export tests use a receiver of their
-// own; the one through a real OpenTelemetry Collector runs only when
-// SNAG_TEST_OTELCOL names an otelcol binary.
+// node or web/node_modules. The local CA interop test skips each of
+// openssl, node, python3 and java (with keytool) that is not on PATH.
+// The soak test runs only when SNAG_SOAK is set to a duration; the
+// overhead benchmark only when SNAG_BENCH=1. The trace export tests use a
+// receiver of their own; the one through a real OpenTelemetry Collector
+// runs only when SNAG_TEST_OTELCOL names an otelcol binary.
 // SNAG_INTEG_BUILD_RACE=1 builds the snag binary itself with -race.
 package integration
 

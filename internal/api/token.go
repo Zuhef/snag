@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zuhef/snag/internal/fsutil"
 )
 
 // TokenBytes is the number of random bytes in a generated token.
@@ -67,14 +69,14 @@ func WriteTokenFile(path, tok string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("token dir: %w", err)
 	}
-	if err := secureDir(dir); err != nil {
+	if err := fsutil.SecureDir(dir, "token dir"); err != nil {
 		return err
 	}
 	if fi, err := os.Lstat(path); err == nil {
 		if !fi.Mode().IsRegular() && fi.Mode()&fs.ModeSymlink == 0 {
 			return fmt.Errorf("token file %s: exists and is not a regular file", path)
 		}
-		if err := checkOwner(path, fi); err != nil {
+		if err := fsutil.CheckOwner(path, fi); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -108,46 +110,6 @@ func WriteTokenFile(path, tok string) error {
 		return fmt.Errorf("token file: %w", err)
 	}
 	ok = true
-	syncDir(dir)
+	fsutil.SyncDir(dir)
 	return nil
-}
-
-// secureDir checks the token directory: not a symlink, owned by the
-// current user, not writable by group or others; it tightens group/other
-// read or search bits to reach 0700.
-func secureDir(dir string) error {
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("token dir: %w", err)
-	}
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("token dir %s: is a symlink; refusing to use it", dir)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("token dir %s: not a directory", dir)
-	}
-	if err := checkOwner(dir, fi); err != nil {
-		return err
-	}
-	perm := fi.Mode().Perm()
-	if permsEnforced && perm&0o022 != 0 {
-		return fmt.Errorf("token dir %s: permissions %04o allow group or others to write; fix with chmod 700", dir, perm)
-	}
-	if permsEnforced && perm != 0o700 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return fmt.Errorf("token dir %s: tighten permissions: %w", dir, err)
-		}
-	}
-	return nil
-}
-
-// syncDir fsyncs a directory so a rename inside it is durable. Errors are
-// ignored: some platforms and file systems cannot sync directories.
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
-	}
-	_ = d.Sync()
-	_ = d.Close()
 }

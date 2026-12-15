@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/zuhef/snag/internal/fsutil"
 )
 
 // MaxTokenFileBytes bounds how much of a token file ReadToken reads.
@@ -46,17 +48,11 @@ func CheckRemoteToken(tok string) error {
 // path, otherwise ~/.local/state/snag/token. The API server writes the file
 // and API clients read it, so both must use this function.
 func DefaultTokenPath() (string, error) {
-	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" && filepath.IsAbs(dir) {
-		return filepath.Join(dir, "snag", "token"), nil
-	}
-	home, err := os.UserHomeDir()
+	dir, err := fsutil.StateDir()
 	if err != nil {
 		return "", fmt.Errorf("token path: %w", err)
 	}
-	if home == "" {
-		return "", errors.New("token path: home directory is not set")
-	}
-	return filepath.Join(home, ".local", "state", "snag", "token"), nil
+	return filepath.Join(dir, "token"), nil
 }
 
 // ReadToken reads the control API token from path. It refuses anything
