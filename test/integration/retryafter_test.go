@@ -61,16 +61,22 @@ log:
 	}
 
 	ctx := ctxFor(t, time.Minute)
-	evs, err := snag.Client.Log(ctx, client.LogQuery{Limit: 50, Proxy: "web"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A request's event is published after its response is written, so
+	// wait for the events to arrive before checking them.
 	var terms []client.Event
-	for _, e := range evs {
-		if e.Kind == "pass" || e.Kind == "fault" {
-			terms = append(terms, e)
+	waitFor(t, "three terminal events", func() bool {
+		evs, err := snag.Client.Log(ctx, client.LogQuery{Limit: 50, Proxy: "web"})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		terms = terms[:0]
+		for _, e := range evs {
+			if e.Kind == "pass" || e.Kind == "fault" {
+				terms = append(terms, e)
+			}
+		}
+		return len(terms) >= 3
+	})
 	if len(terms) != 3 {
 		t.Fatalf("terminal events %+v", terms)
 	}
@@ -121,12 +127,24 @@ log:
 	if st != 200 || up.hits.Load() != hits+1 {
 		t.Fatalf("after expiry: %d", st)
 	}
-	evs, err = snag.Client.Log(ctx, client.LogQuery{Limit: 1, Proxy: "web", Kind: "pass"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(evs) != 1 || evs[0].RetryAfter == nil || !evs[0].RetryAfter.Violation || evs[0].RetryAfter.Refaulted {
-		t.Fatalf("after expiry %+v", evs)
+	// Before expiry every /api request was faulted, so this is the only
+	// /api pass event.
+	var after []client.Event
+	waitFor(t, "the event of the request after expiry", func() bool {
+		evs, err := snag.Client.Log(ctx, client.LogQuery{Limit: 5, Proxy: "web", Kind: "pass"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		after = after[:0]
+		for _, e := range evs {
+			if e.Path == "/api" {
+				after = append(after, e)
+			}
+		}
+		return len(after) > 0
+	})
+	if len(after) != 1 || after[0].RetryAfter == nil || !after[0].RetryAfter.Violation || after[0].RetryAfter.Refaulted {
+		t.Fatalf("after expiry %+v", after)
 	}
 
 	// The token is never stored or logged.

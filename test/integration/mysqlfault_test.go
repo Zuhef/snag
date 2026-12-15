@@ -146,7 +146,14 @@ func TestMySQLFaults(t *testing.T) {
 			query(t, c, "BEGIN")
 			query(t, c, "INSERT INTO ddl VALUES (2)")
 			wantServerErr(t, c, "CREATE TABLE ddl_new (a INT)", 1105, "HY000", "ddl refused")
-			wantSignal(t, e.sessionStatements(t, c), commitPre, 1105, "HY000", "ddl refused", "CREATE TABLE ddl_new")
+			// mysqld adds a statement to its history only after sending
+			// the reply, and nothing ran on c since: wait for the SIGNAL.
+			var saw []string
+			waitFor(t, "the SIGNAL in the session's statement history", func() bool {
+				saw = e.sessionStatements(t, c)
+				return slices.ContainsFunc(saw, func(s string) bool { return strings.HasPrefix(s, "SIGNAL ") })
+			})
+			wantSignal(t, saw, commitPre, 1105, "HY000", "ddl refused", "CREATE TABLE ddl_new")
 			query(t, c, "ROLLBACK")
 			c.Close()
 			if got := e.scalar(t, "SELECT GROUP_CONCAT(id ORDER BY id) FROM ddl"); got != "1,2" {
