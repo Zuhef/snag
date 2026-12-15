@@ -263,3 +263,58 @@ func TestWriteFileAtomicLinkNoTempDir(t *testing.T) {
 		t.Fatalf("a failed stage touched the target: %q", b)
 	}
 }
+
+// writeRegularFileAtomic refuses a link or FIFO without opening it, and a
+// link swapped in after its check is replaced by the rename, not written
+// through.
+func TestWriteRegularFileAtomicNeverFollows(t *testing.T) {
+	dir := t.TempDir()
+	target, link, fifo := filepath.Join(dir, "target"), filepath.Join(dir, "link"), filepath.Join(dir, "fifo")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	mkfifo(t, fifo)
+	for _, p := range []string{link, fifo} {
+		done := make(chan error, 1)
+		go func() { done <- writeRegularFileAtomic(p, []byte("new"), 0o644) }()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Errorf("%s: %v", p, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: blocked", p)
+		}
+	}
+	// The path was a regular file when checked and is a link by the time
+	// the temporary file is renamed over it.
+	out := filepath.Join(dir, "out")
+	if err := os.WriteFile(out, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(out); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceFile(out, fi, 0o644, os.Geteuid(), func(w io.Writer) error { _, err := w.Write([]byte("new")); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("link target changed: %q", b)
+	}
+	if fi, err := os.Lstat(out); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("out is not a regular file: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(out); string(b) != "new" {
+		t.Errorf("out holds %q", b)
+	}
+}

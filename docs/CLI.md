@@ -22,6 +22,7 @@ snag import    Replace the running configuration (YAML or JSON) atomically
 snag tui       Open the live terminal UI
 snag health    Check that a running snag answers and every enabled proxy listens
 snag skill     Print or install SKILL.md, a short instruction file that tells automated tools how to drive snag safely
+snag cert      Manage the local CA that signs the certificates of proxies terminating client TLS (init, ensure, export, status, rm)
 snag version   Print the snag version
 ```
 
@@ -47,6 +48,7 @@ snag version   Print the snag version
 - [snag tui](#snag-tui)
 - [snag health](#snag-health)
 - [snag skill](#snag-skill)
+- [snag cert](#snag-cert)
 - [snag version](#snag-version)
 
 ## Global flag
@@ -57,8 +59,8 @@ snag version   Print the snag version
 
 ## Finding the API and the token
 
-`up` and `run` start a control API. Every other command except `validate`
-and `version` is a client of a running one:
+`up` and `run` start a control API. Every other command except `validate`,
+`version`, `skill` and `cert` is a client of a running one:
 
 - The address comes from `--api` (for example `http://127.0.0.1:8475`),
   else `SNAG_API`, else `http://127.0.0.1:8475`. It must be a loopback
@@ -1598,6 +1600,178 @@ directory; `--dir` is required (exit 2 without it).
 
 The file is written to a temporary name and renamed into place, so a
 reader never sees half a file.
+
+## snag cert
+
+```
+snag cert init [--permit NAME]... [--allow-real-names] [--valid-for 8760h] [--force]
+snag cert ensure [--permit NAME]... [--allow-real-names] [--valid-for 8760h] [--min-remaining 720h]
+snag cert export [-o FILE] [--expect-sha256 HEX]
+snag cert status [--json]
+snag cert rm [--yes]
+```
+
+snag never installs or removes certificates in trust stores; these
+commands only manage files under your state directory and print
+instructions. They work on the files directly and need no running snag.
+Run one at a time: two that change the CA together (for example `rm`
+while `init --force` runs) leave the files consistent, but what each
+prints may not match what the other did, and `rm --yes` may also remove
+a CA created while it runs. Without `--yes`, `rm` never removes a CA it
+did not ask about.
+
+The local CA lives in `$XDG_STATE_HOME/snag/ca` (`~/.local/state/snag/ca`
+when `XDG_STATE_HOME` is unset or not absolute): `root.pem`, `ca.pem` and
+`ca-key.pem`, the directory 0700 and the files 0600. See the README
+sections [Local CA](../README.md#local-ca) and
+[Trusting the local CA](../README.md#trusting-the-local-ca).
+
+Every `snag cert` command exits 0 on success, 1 on failure and 2 for a
+usage error (an unknown flag, a value that cannot be parsed, a missing
+`--yes`).
+
+**Leftovers.** A crash during `init` can leave copies of the CA, key
+included, in `ca.tmp-*` or `ca.prev-*` directories next to `ca`. `init`,
+`ensure` and `rm` remove those that are yours and not symlinks first, and
+print `removed leftover CA copy PATH` for each; others are reported and
+left alone. `status` lists them and exits 1.
+
+### snag cert init
+
+Creates the CA and prints its root path, subject, SHA-256 fingerprint,
+validity, permitted names and the intermediate's fingerprint, then how to
+trust the root (per application and system-wide) and this warning:
+
+```
+Anyone who obtains ca-key.pem can impersonate the permitted names to programs that trust this root. Do not sync or back up /home/me/.local/state/snag/ca.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--permit NAME` | Also permit this DNS domain (with its subdomains) or IP range (a bare address is one host). Repeatable, at most 32, each at most 253 bytes. `localhost`, `127.0.0.0/8` and `::1/128` are always permitted. |
+| `--allow-real-names` | Accept permits that real hosts use: anything but `localhost`, `test`, `example`, `invalid` (with their subdomains) and loopback ranges. Each one is printed as `warning: this CA can sign certificates for NAME and its subdomains` for a domain, or `warning: this CA can sign certificates for addresses in RANGE` for an IP range. |
+| `--valid-for D` | CA lifetime, 24h to 43800h. Default 8760h. |
+| `--force` | Replace an existing CA. |
+
+Exit 1 when a CA exists and `--force` is not given, when a permit is
+refused, or when `--valid-for` is out of range:
+
+```
+$ snag cert init --permit local
+snag: --permit "local": refusing a name that real hosts use; a leaked ca-key.pem could impersonate them to every program that trusts this root. Pass --allow-real-names to accept the risk.
+$ snag cert init --permit dev --allow-real-names
+snag: --permit: refusing single-label "dev": it would let the CA sign every name under a top-level domain
+```
+
+A single label other than the reserved names, `local` and `alt` is
+refused even with `--allow-real-names`. An IPv4 range must be at least
+/8 and an IPv6 range at least /64; `0.0.0.0/x`, `::/x`, multicast and
+unspecified ranges are refused.
+
+**`--force`.** The new CA is written to a `ca.tmp-*` directory, the old
+`ca` is renamed to `ca.prev-*`, the new one is renamed to `ca` and the
+old one is deleted. `init --force` prints the old root's fingerprint and
+that it stays trusted wherever you added it until you remove it there,
+the commands to remove it (with the old root's name), and:
+
+```
+running snag instances switch to the new CA at each proxy's next handshake (checked at most once a minute); proxies whose names it no longer permits keep their current certificate (at most 7 days) and report the problem in status.
+```
+
+Between the two renames there is a short moment with no `ca` directory.
+A running snag that checks then logs one warning, keeps its current
+certificates and picks up the new CA at its next check, at most a minute
+later.
+
+### snag cert ensure
+
+For scripts. When there is no CA it creates one exactly like `init`
+(same flags and output). When one exists it exits 0 only if the CA loads,
+has at least `--min-remaining` (default 720h) left and permits every
+`--permit`, and prints one line:
+
+```
+The local CA in /home/me/.local/state/snag/ca is ready: sha256 a72c692ae70323e85d9db77279a3dc8c8fc3b15ef888fe481e63889bee31753b, valid until 2027-12-15T03:09:14Z, permits localhost, api.test, 127.0.0.0/8, ::1/128.
+```
+
+Otherwise it exits 1 with the reason. A permit counts as covered when the
+CA permits it or a domain or range above it, in any letter case, so
+`--permit API.test`, `--permit 127.0.0.5` and `--permit 127.1.0.0/16`
+pass against a CA with `api.test`. `ensure` never replaces a CA; use
+`init --force` for that. Permits that need `--allow-real-names` need it
+here too, even when the CA already covers them. When there is no CA,
+`--min-remaining` must be shorter than `--valid-for` (exit 2 otherwise),
+so a CA that `ensure` creates passes the next `ensure`; against an
+existing CA `--valid-for` is not compared. A `--valid-for` outside 24h to
+43800h exits 1, as for `init`.
+
+### snag cert export
+
+Prints the root certificate (PEM) to stdout, never a key. `-o FILE`
+writes it to FILE instead (`-o -` is stdout).
+
+- A new FILE gets mode 0644 minus the umask; a replaced file keeps its
+  mode. The file is written to a temporary name and renamed into place.
+- FILE must be a regular file or not exist: a symbolic link, FIFO,
+  device, directory or other special file is refused (exit 1) without
+  being opened, so a FIFO never blocks. Use the default or `-o -` for
+  stdout.
+- `--expect-sha256 HEX` compares the root's SHA-256 fingerprint (64 hex
+  digits, any case, colons allowed) first; on a mismatch nothing is
+  written and the exit status is 1. A malformed HEX exits 2.
+- A CA that does not load (for example an expired one or a key readable
+  by others) is not exported (exit 1).
+
+`snag cert export --help` also prints the trust commands.
+
+### snag cert status
+
+Shows the CA without any key material: root path, subject, SHA-256
+fingerprint, validity and time left, permitted names, the intermediate's
+fingerprint, and why the CA does not load if it does not. Leftover copies
+are listed as warnings:
+
+```
+warning: leftover CA copy at /home/me/.local/state/snag/ca.tmp-1a2b3c (contains a private key); run snag cert rm or snag cert init to remove it
+```
+
+`--json` prints one object with the fields `source` (`file` or `none`),
+`path`, `root_pem`, `sha256`, `subject`, `not_before`, `not_after`,
+`permitted`, `issuer_sha256`, `error` (why it does not load) and
+`leftovers` (paths). `source` is always present; the others are left
+out when empty.
+
+Exit 1 when there is no CA, it does not load, or leftovers exist.
+
+### snag cert rm
+
+Deletes `root.pem`, `ca.pem`, `ca-key.pem` and the directory, and the
+leftover copies. A key with loose permissions or a file that does not
+parse is deleted too; a symbolic link or an entry of another user is
+refused (exit 1). On a terminal it asks first and deletes only on `y` or
+`yes`; `--yes` (`-y`) skips the question, and is required when stdin is
+not a terminal (exit 2 without it).
+
+It prints the root's fingerprint, the commands to remove the root from
+trust stores (with its name filled in, or a note that it could not be
+read; the step that deletes your copies of the root comes last, because
+the Fedora/RHEL removal reads one), this warning:
+
+```
+Anyone who obtains ca-key.pem can impersonate the permitted names to programs that trust this root; a copy in a backup or a synced folder stays usable until the root is removed from every trust store.
+```
+
+and:
+
+```
+running snag instances stop issuing certificates at each proxy's next handshake (checked at most once a minute); certificates already issued stay valid for at most 7 days; restart snag to stop serving them now.
+```
+
+Exit 0 when it deleted the CA, or when there was no CA but leftover
+copies were removed; exit 1 when there was nothing to remove or a
+leftover copy could not be removed. When it deleted CA files but then
+failed (for example another file keeps the directory), it still prints
+the fingerprint and the untrust commands, then the error, and exits 1.
 
 ## snag version
 

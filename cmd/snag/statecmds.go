@@ -253,7 +253,35 @@ func writeAtomic(path string, perm os.FileMode, euid int, stage bool, write func
 		}
 		return errors.Join(write(f), f.Close())
 	}
+	if !exists {
+		fi = nil
+	}
+	return replaceFile(path, fi, perm, euid, write)
+}
+
+// writeRegularFileAtomic is writeFileAtomic for a path that must be a
+// regular file or absent: anything else is refused without being opened,
+// and an entry swapped in after that check is replaced by the rename,
+// never written through.
+func writeRegularFileAtomic(path string, data []byte, perm os.FileMode) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		fi = nil
+	} else if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (%s); refusing to write to it", path, fi.Mode().Type())
+	}
+	return replaceFile(path, fi, perm, os.Geteuid(), func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// replaceFile writes path through a temporary file renamed over it; fi is
+// what Lstat said of path, nil when it did not exist. rename(2) replaces
+// whatever entry path holds by then and never follows it.
+func replaceFile(path string, fi fs.FileInfo, perm os.FileMode, euid int, write func(io.Writer) error) error {
 	// Keep the mode only of the user's own file.
+	exists := fi != nil
 	keepMode := exists
 	if exists {
 		if uid, ok := fileOwner(fi); ok && uid != euid {

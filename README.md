@@ -33,6 +33,8 @@ think they do.
 - [Go client in tests](#go-client-in-tests)
 - [Container](#container)
 - [Instruction file for automated clients](#instruction-file-for-automated-clients)
+- [Local CA](#local-ca)
+- [Trusting the local CA](#trusting-the-local-ca)
 - [Security model](#security-model)
 - [Limitations](#limitations)
 - [Project layout](#project-layout)
@@ -1589,6 +1591,195 @@ is given. A symbolic link at `DIR/snag` or `DIR/snag/SKILL.md`, or
 anything there that is not a directory or regular file, is refused even
 with `--force`.
 
+## Local CA
+
+A proxy that serves TLS to its clients needs a certificate those clients
+trust. snag makes those certificates with a certificate authority (CA)
+that lives on your machine and that you create yourself:
+
+```sh
+snag cert init                        # create it; prints how to trust it
+snag cert export -o snag-ca.pem       # a copy of the root certificate to trust
+snag cert status                      # path, fingerprint, expiry, permitted names
+snag cert rm                          # delete it; prints how to untrust it
+```
+
+The CA is a root certificate, which is what programs trust, and an
+issuing intermediate whose key signs a certificate for each proxy. Both
+are ECDSA P-256. The root's key signs the intermediate once and is then
+thrown away, so it never reaches the disk. The intermediate cannot sign
+another CA. Proxy certificates are valid for 7 days, renewed after 3,
+and kept in memory only. Only `snag cert init` and `snag cert ensure`
+create a CA; `snag up` and `snag run` never do.
+
+**Files.** The CA lives in `$XDG_STATE_HOME/snag/ca`, or
+`~/.local/state/snag/ca` when `XDG_STATE_HOME` is unset or not an
+absolute path:
+
+| File | Content |
+|---|---|
+| `root.pem` | the root certificate: the file you trust (`snag cert export` prints it) |
+| `ca.pem` | the intermediate certificate |
+| `ca-key.pem` | the intermediate's private key (PKCS#8, unencrypted) |
+
+The directory has mode 0700 and the files 0600, created exclusively. snag
+refuses a state directory that is a symlink, belongs to another user or is
+writable by group or others. When it loads the CA it refuses a symlink, a
+file of another user, a file with more than one hard link, a file over
+64 KiB, a `ca-key.pem` readable by group or others (with a `chmod 600`
+hint), a chain whose parts do not belong together and a CA outside its
+validity. The key never leaves snag: it is not in any API response,
+event, log line, export or error.
+
+**Permitted names.** The root and the intermediate carry critical name
+constraints, so the CA can sign only certificates for:
+
+- `localhost` and every name under it, `127.0.0.0/8` and `::1/128`,
+  always;
+- the names given with `--permit` when the CA is created (at most 32):
+  a DNS domain, which covers its subdomains, or an IP range (an IPv4
+  prefix of at least /8, an IPv6 prefix of at least /64; a bare address
+  is one host). Names are compared without regard to case.
+
+URI and email names are limited to the reserved domain `invalid`, so the
+key cannot sign those either. snag also refuses to issue a proxy a
+certificate for a name outside this set itself, so the limit holds even
+for clients that ignore name constraints.
+
+`test`, `example` and `invalid` (with their subdomains) and loopback
+ranges are reserved names that no real host uses, and are accepted as
+they are. Every other name, such as `local`, `home.arpa`, `corp.internal`,
+`example.com`, `10.0.0.0/8` or `192.168.1.0/24`, is a name real hosts
+use: if `ca-key.pem` leaked, it could impersonate them. It is refused
+unless you pass `--allow-real-names`, and with the flag snag prints a
+warning for each such name:
+
+```
+$ snag cert init --permit local
+snag: --permit "local": refusing a name that real hosts use; a leaked ca-key.pem could impersonate them to every program that trusts this root. Pass --allow-real-names to accept the risk.
+$ snag cert init --permit local --allow-real-names
+warning: this CA can sign certificates for local and its subdomains
+...
+```
+
+A single label other than the reserved ones (and `local` or `alt`, which
+need the flag) is refused even with `--allow-real-names`, because it
+would cover a whole top-level domain. snag has no public-suffix list:
+`--permit co.uk --allow-real-names` is accepted, with its warning.
+
+**Lifetime.** `--valid-for` sets the CA's lifetime: 8760h (one year) by
+default, 24h to 43800h. `snag cert status` shows the expiry. When the CA
+expires, proxies cannot get new certificates; create a new one with
+`snag cert init --force`.
+
+**Scripts.** `snag cert ensure` creates the CA when there is none and
+otherwise exits 0 only when the existing one loads, has at least
+`--min-remaining` (default 720h) left and permits every `--permit`. It
+never replaces a CA.
+
+**Rotation.** `snag cert init --force` makes a new CA and replaces the old
+one with two renames. It prints the old root's fingerprint, because the
+old root stays trusted wherever you added it until you remove it there,
+and the commands to remove it. Running snag instances switch to the new
+CA at each proxy's next handshake (checked at most once a minute).
+Proxies whose names the new CA does not permit keep their current
+certificate (at most 7 days) and report the problem in their status.
+Between the two renames there is a short moment with no CA; an instance
+that checks then logs a warning, keeps its current certificates and
+picks up the new CA at its next check.
+
+**Removal.** `snag cert rm` asks for confirmation (or takes `--yes`),
+deletes the three files and the directory, and prints the root's
+fingerprint and the commands to untrust it. It deletes a key with loose
+permissions or a broken file too, and refuses only symlinks and entries
+of another user. Running snag instances stop issuing certificates at each
+proxy's next handshake (checked at most once a minute); certificates
+already issued stay valid for at most 7 days; restart snag to stop
+serving them at once.
+
+**Leftovers.** A crash during `snag cert init` can leave a copy of the CA,
+key included, in a `ca.tmp-*` or `ca.prev-*` directory next to `ca`.
+`snag cert init`, `ensure` and `rm` remove such directories of yours and
+say so; `snag cert status` lists them and exits 1:
+
+```
+warning: leftover CA copy at /home/me/.local/state/snag/ca.prev-1a2b3c (contains a private key); run snag cert rm or snag cert init to remove it
+```
+
+See [docs/CLI.md](docs/CLI.md#snag-cert) for every flag and exit code.
+
+## Trusting the local CA
+
+snag never installs or removes certificates in trust stores. Trust the
+root per application where you can: it then reaches only the programs you
+start that way. Every command below starts from a copy of the root:
+
+```sh
+snag cert export -o snag-ca.pem
+```
+
+Anyone who obtains `ca-key.pem` can impersonate the permitted names to
+programs that trust this root. Do not sync or back up
+`~/.local/state/snag/ca`. Untrust the root (below) when you stop using
+it, and after `snag cert rm` or `snag cert init --force`.
+
+**Per application.** Each of these was checked on Linux against a TLS
+server with a certificate from a snag CA: the client accepted the server
+with this setting and refused it with the root of another CA.
+
+| Client | Trust the root | Checked with |
+|---|---|---|
+| curl | `curl --cacert snag-ca.pem https://localhost:8443/` | curl 8.5 (OpenSSL 3.0) |
+| Node.js | `NODE_EXTRA_CA_CERTS=snag-ca.pem node app.js` (adds to Node's roots) | Node 22 |
+| Python requests | `REQUESTS_CA_BUNDLE=snag-ca.pem python app.py` (replaces requests' bundle) | requests 2.34, Python 3.13 |
+| OpenSSL-based tools | `SSL_CERT_FILE=snag-ca.pem ...` | `openssl s_client`, OpenSSL 3.0 |
+| Go programs on Linux | `SSL_CERT_FILE=snag-ca.pem ./app` | Go 1.27 `net/http` |
+| libpq (psql and drivers built on it) | `psql "host=localhost port=5433 sslmode=verify-full sslrootcert=snag-ca.pem"` | psql 16 against a server that speaks the Postgres TLS request |
+| Java | `keytool -importcert -noprompt -alias snag-ca -file snag-ca.pem -keystore snag-truststore.p12 -storepass changeit`, then `java -Djavax.net.ssl.trustStore=snag-truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit ...` | OpenJDK 21 |
+| grpc-go | `credentials.NewClientTLSFromFile("snag-ca.pem", "")` | grpc-go 1.85 |
+
+`SSL_CERT_FILE` replaces the default CA bundle file of OpenSSL and Go
+rather than adding to it, so roots that live only in that file are no
+longer trusted; both still read the system certificate directory (Go:
+`/etc/ssl/certs` and `/etc/pki/tls/certs`) unless `SSL_CERT_DIR` is set.
+Java's `-Djavax.net.ssl.trustStore` likewise replaces the JDK's default
+trust store for that run. On macOS and Windows, Go 1.27 also reads
+`SSL_CERT_FILE` for programs whose `go.mod` says `go 1.27` or later, but
+there it replaces the system trust store entirely: the program trusts
+only the roots in that file, so every public HTTPS host fails.
+`GODEBUG=x509sslcertoverrideplatform=0` keeps the system trust store and
+ignores the variable (not checked). To untrust, delete your copies
+(`snag-ca.pem`, `snag-truststore.p12`) and unset the variables that
+point at them, after the system-wide removals below: the Fedora/RHEL one
+reads `snag-ca.pem`.
+
+**System-wide.** The Debian/Ubuntu and Fedora/RHEL commands make the
+programs that use the system bundle (OpenSSL's default paths, curl, Go)
+trust the root for every user on the machine; the macOS and Windows ones
+the programs of your user that use the login keychain or your Root
+store; Firefox only that Firefox profile. Programs with a store of their
+own (Node by default, Python requests through certifi) still need the
+per-application setting above; Firefox needs its own import (last row
+below).
+snag only prints them; run them yourself. Only the
+Debian/Ubuntu commands were checked, as root in an Ubuntu 24.04
+container: before them a certificate from the CA did not verify against
+the system bundle (`/etc/ssl/certs/ca-certificates.crt`) or OpenSSL's
+default paths, after adding it did, and after removing it did not again.
+
+| System | Trust | Untrust | Checked |
+|---|---|---|---|
+| Debian, Ubuntu | `sudo cp snag-ca.pem /usr/local/share/ca-certificates/snag-ca.crt && sudo update-ca-certificates` (the name must end in `.crt`) | `sudo rm /usr/local/share/ca-certificates/snag-ca.crt && sudo update-ca-certificates --fresh` | yes |
+| Fedora, RHEL | `sudo trust anchor snag-ca.pem` | `sudo trust anchor --remove snag-ca.pem` (needs your copy of the root) | no |
+| macOS | `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db snag-ca.pem` | `security delete-certificate -t -c "CN" ~/Library/Keychains/login.keychain-db` | no |
+| Windows | `certutil -user -addstore Root snag-ca.pem` | `certutil -user -delstore Root "CN"` | no |
+| Firefox (its own store) | Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import | delete the root named CN there | no |
+
+`CN` is the root's common name, `snag local CA` followed by 8 hex digits,
+as `snag cert status` shows it under `subject`; `snag cert rm` and
+`snag cert init --force` print these commands with the name filled in,
+and when the name can no longer be read they say so instead.
+
 ## Security model
 
 snag can reconfigure itself to open listeners and forward to arbitrary
@@ -1903,6 +2094,67 @@ hosts, so its control API is locked to the local user by default.
   injected error events are encoded from validated configuration values.
   The buffer and the `sse_disconnect` timer are released when the request
   ends, however it ends.
+- **Local CA.** The CA key (`ca-key.pem`) is the most valuable thing
+  snag keeps: anyone who holds it can make certificates that every
+  program trusting the root accepts. snag limits what such a key can do
+  and who can reach it:
+  - The root and the intermediate carry critical name constraints, so
+    clients that enforce them accept only certificates for `localhost`,
+    the loopback addresses and the names given with `--permit`. URI and
+    email names are limited to the reserved domain `invalid`. The
+    intermediate cannot sign another CA, and the root's key is thrown
+    away after it signs the intermediate, so a stolen key cannot make an
+    unconstrained CA.
+  - By default the CA covers loopback names only; any name that real
+    hosts use needs `--allow-real-names` and is printed as a warning.
+  - The directory is 0700 and the key 0600, created exclusively; loading
+    refuses symlinks, files of another user, extra hard links, a key
+    readable by others and a chain whose parts do not match, so another
+    local user cannot read the key or plant a CA of their own.
+    `snag cert init` refuses to replace an existing CA without `--force`.
+  - The key never leaves snag: no API route creates a CA or returns key
+    material, and the key is not printed, logged or exported.
+  - snag never adds the root to a trust store. The CA expires after a year
+    by default, `snag cert status` shows its expiry, and `snag cert rm`
+    prints how to untrust it. Running instances notice a rotated or
+    removed CA at each proxy's next handshake (checked at most once a
+    minute).
+  - Copies left in `ca.tmp-*` or `ca.prev-*` by a crash during
+    `snag cert init --force` are removed by the next `init`, `ensure` or
+    `rm` and reported by `status`, so `rm` does not leave a key behind.
+
+  What stays:
+  - Constraint enforcement depends on the client. Go enforces the root's
+    and the intermediate's constraints when it verifies the chain itself
+    (on Linux, or with an explicit root pool); on macOS and Windows a Go
+    program using the system trust store hands verification to the
+    system, which was not tested. The OpenSSL 3.0.13 command line
+    tools, Node 22 and Python 3.13 (both on OpenSSL 3.5) and OpenJDK 21
+    were checked: each accepts the CA's chain and rejects a certificate
+    for `example.com` or `10.0.0.1` signed with its key. Browsers, NSS,
+    Schannel, Secure Transport and rustls were not tested. A client that
+    ignores name constraints is protected only by the key staying private,
+    and snag cannot detect such a client.
+  - A certificate without subject alternative names whose common name is
+    a host name was not tested: a client that still matches host names
+    against the common name might accept one for any name made with a
+    stolen key. Go does not fall back to the common name.
+  - The name constraints are critical and include URI and email
+    constraints. A client that does not support those might reject the
+    whole chain. OpenSSL, Node, Python, Java and Go accept it; untested
+    clients may not.
+  - Malware running as you, or root, can read the key file or snag's
+    memory, as with any CA tool. snag does not disable core dumps.
+  - `--allow-real-names --permit api.example.com` makes a CA that can sign
+    `api.example.com` and its subdomains for you, by design.
+  - `snag cert init --force` swaps the directory with two renames; between
+    them there is no CA, and a running snag that checks then logs one
+    warning and keeps its current certificates.
+  - There is no revocation: snag publishes no CRL or OCSP. If
+    `ca-key.pem` leaks, remove the root from every trust store you added
+    it to (`snag cert rm` prints how) and create a new CA with
+    `snag cert init --force`. A leaked proxy certificate key expires
+    within 7 days.
 
 **Trace export (outbound).** With an `otel` block, span data leaves the
 process, over plain HTTP:
@@ -2620,6 +2872,8 @@ internal/engine/          runtime: config, rule set swaps, proxies, events, Post
 internal/safefile/        reads mock fixture files confined to the files root (no symlinks out, no FIFOs, size cap)
 internal/redact/          names of headers and query parameters that carry credentials
 internal/har/             HAR capture: bounded entry stores, redaction policies, streaming HAR 1.2 encoder (harcheck/: strict checker for tests)
+internal/localca/         local CA: creation, loading and removal under the state dir, name constraints, per-proxy leaf certificates
+internal/fsutil/          private-file and state-dir checks shared by the token and the CA
 internal/clock/           wall clock and timers, with a fake clock for tests of time-driven behaviour
 internal/otel/            trace export: traceparent and sqlcommenter parsing, span mapping, OTLP protobuf encoder, exporter, destination policy
 internal/api/             control API: REST /v1, WebSocket /v1/events, /metrics, auth, dashboard serving
