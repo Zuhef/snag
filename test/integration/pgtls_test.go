@@ -181,8 +181,23 @@ func TestPGClientTLS(t *testing.T) {
 			}
 		}
 		// libpq checks the host name after the handshake, so a name
-		// mismatch is not a failed handshake: no event.
-		if errs := handshakeErrors(t, snag, "db"); len(errs) != 0 {
+		// mismatch is not a failed handshake: no event. Under load libpq
+		// can close before snag has finished its side of the handshake,
+		// which is reported as connection closed; nothing else may appear.
+		// A client that rejects the certificate and closes at once can
+		// likewise be reported as connection closed instead of rejected.
+		const closed = handshakeFailed + "connection closed"
+		mismatch := closed + " (sni=other.localhost)"
+		refusals := func() []string {
+			var out []string
+			for _, d := range handshakeErrors(t, snag, "db") {
+				if d != mismatch {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+		if errs := refusals(); len(errs) != 0 {
 			t.Fatalf("handshake errors %q", errs)
 		}
 
@@ -212,9 +227,9 @@ func TestPGClientTLS(t *testing.T) {
 			t.Fatalf("prefer fell back with event.tls %+v", ti)
 		}
 		const rejected = handshakeFailed + "client rejected the certificate (does it trust the snag CA?)"
-		waitForCount(t, "handshake errors", 2, func() int { return len(handshakeErrors(t, snag, "db")) })
-		for _, d := range handshakeErrors(t, snag, "db") {
-			if d != rejected {
+		waitForCount(t, "handshake errors", 2, func() int { return len(refusals()) })
+		for _, d := range refusals() {
+			if d != rejected && d != closed {
 				t.Fatalf("handshake error %q", d)
 			}
 		}

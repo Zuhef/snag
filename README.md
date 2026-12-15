@@ -1001,8 +1001,10 @@ instead of the TLS library's text, for example `client TLS handshake
 failed: client rejected the certificate (does it trust the snag CA?)
 (sni=localhost)` for a client that does not trust the root; a connection
 that sends nothing and closes (a port probe, a health check) produces
-none. Handshake failures count in the proxy's `errors`, never as
-requests. A plain `http://` request to the TLS port gets `400 Bad
+none. A client that rejects the certificate and closes at once can show
+up as `connection closed` instead, when its connection is gone before
+snag reads why. Handshake failures count in the proxy's `errors`, never
+as requests. A plain `http://` request to the TLS port gets `400 Bad
 Request` (see [CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
 
 **Connection actions see ciphertext.** `latency`, `bandwidth`, `stall`
