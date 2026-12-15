@@ -60,7 +60,8 @@ snag version   Print the snag version
 ## Finding the API and the token
 
 `up` and `run` start a control API. Every other command except `validate`,
-`version`, `skill` and `cert` is a client of a running one:
+`version`, `skill` and `cert` is a client of a running one, and so are
+`cert export --from-api` and `cert status --from-api`:
 
 - The address comes from `--api` (for example `http://127.0.0.1:8475`),
   else `SNAG_API`, else `http://127.0.0.1:8475`. It must be a loopback
@@ -84,8 +85,8 @@ snag version   Print the snag version
 
 Inside `snag run`, the command it starts gets `SNAG_API` and `SNAG_TOKEN`,
 and an empty `SNAG_API_HOST`, so client commands work there without flags
-(and `SNAG_CA_CERT` when the config terminates client TLS, otherwise an
-empty one, see [snag run](#snag-run)).
+(and `SNAG_CA_CERT` with `--ephemeral-ca` or when the config terminates
+client TLS, otherwise an empty one, see [snag run](#snag-run)).
 
 Client commands take these flags:
 
@@ -103,7 +104,7 @@ Client commands take these flags:
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
 | 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
 | 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, a report or `--har` file that could not be written). |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, `--ca-permit` or `--ca-allow-real-names` without `--ephemeral-ca` or with a refused name, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
 
 `snag run` emits 121 and 122 only when the command itself exited 0, so they
@@ -161,6 +162,9 @@ file that client commands read. With `--allow-remote-api`, a token from
 | `--files-root DIR` | Directory `body_file` fixtures of [mock routes](CONFIG.md#mock) are read from. Default: `snag-files` next to the `-c` file when it exists (none for stdin). A root that is a symbolic link, not a directory, world-writable, `/`, or the home directory or one containing it stops `snag up` (exit 1). See [Files root](CONFIG.md#files-root). |
 | `--otel[=URL]` | Export trace spans over OTLP/HTTP ([otel](CONFIG.md#otel)). `--otel=URL` sets the `endpoint` of the config's `otel` block, adding the block when there is none; `--otel` alone (shown as `URL[="on"]` in the help; `--otel=on` and `--otel=` do the same) adds the block with its defaults (endpoint `http://127.0.0.1:4318`) or keeps the config's. The URL needs the `=`: in `--otel URL` the URL is a separate argument. The block is part of the running config (`GET /v1/config`, `snag export`). An endpoint the config would refuse stops `snag up` (exit 1). |
 | `--allow-remote-otel HOST[:PORT]` | Allow trace export to this non-loopback destination (port 4318 when left out, IPv6 in brackets; repeatable, at most 8). Without it only `localhost` and loopback endpoints are accepted, in the config and in every later change. Unspecified, link-local, multicast and broadcast addresses are refused (exit 2). snag logs a warning naming each allowed destination. |
+| `--ephemeral-ca` | Use a new local CA held in memory for this process instead of the persistent one, which is then neither read nor created. Its key is never written. Get its root with `snag cert export --from-api` (below). |
+| `--ca-permit NAME` | With `--ephemeral-ca`: also permit this DNS domain (with its subdomains) or IP range; repeatable, at most 32. Same rules as `snag cert init --permit`: names other than `localhost`, `test`, `example`, `invalid` and loopback ranges need `--ca-allow-real-names`; a refused name exits 1. Without `--ephemeral-ca` exit 2. |
+| `--ca-allow-real-names` | With `--ephemeral-ca`: accept `--ca-permit` names that real hosts use, printing a warning for each (as `snag cert init --allow-real-names`). Without `--ephemeral-ca` exit 2. |
 
 Output on stdout:
 
@@ -188,8 +192,20 @@ Local CA: sha256 0a11f69985bb8be3af1effc26a15e7b42ac3df4391b75e498784fc0c1957d32
 
 snag logs a warning when the CA expires in less than 30 days. Without
 such a proxy at start nothing is read and no line is printed; a proxy
-added later reads the CA then. snag never creates a CA (see the failure
-below).
+added later reads the CA then. snag never creates a persistent CA (see
+the failure below).
+
+With `--ephemeral-ca` snag makes a new CA in memory at start instead,
+with the default lifetime of one year and the permitted names of
+`--ca-permit`; every start makes a different one. The `Local CA` line is
+always printed then, and the log records `local CA loaded` with the
+same `sha256` once. Clients get the root from the running instance and
+can pin that fingerprint:
+
+```sh
+snag up -c https.yaml --ephemeral-ca
+snag cert export --from-api --expect-sha256 0a11f69985bb8be3af1effc26a15e7b42ac3df4391b75e498784fc0c1957d32d -o snag-ca.pem
+```
 
 With `SNAG_PRINT_TOKEN=0` (exactly `0`) the token is left out of that line,
 for logs that others can read, such as a container's:
@@ -233,7 +249,7 @@ snag: start proxies: proxy api: client TLS needs a local CA; run "snag cert init
 ## snag run
 
 ```
-snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--har FILE] [--scenario NAME]... [--otel[=URL]] -- COMMAND [ARGS...]
+snag run [-c ci.yaml] [--report FILE] [--junit FILE] [--har FILE] [--scenario NAME]... [--otel[=URL]] [--ephemeral-ca] -- COMMAND [ARGS...]
 ```
 
 Start the proxies of the config and the control API in-process, run COMMAND
@@ -260,6 +276,20 @@ environment of `snag run` had one:
 snag run -c ci.yaml -- sh -c 'curl --cacert "$SNAG_CA_CERT" https://127.0.0.1:18443/health'
 ```
 
+With `--ephemeral-ca` the run uses a new CA held in memory instead (the
+persistent one is not read and nothing needs to exist beforehand), and
+`SNAG_CA_CERT` always names a copy of its root certificate, whatever the
+config: `ca.pem` in a new directory `snag-run-*` under the temporary
+directory (`$TMPDIR`, else `/tmp`; `%TMP%` on Windows), mode 0700, the file 0644. snag
+removes the directory when the run ends, after the command exited and
+before the reports are written, also when SIGINT or SIGTERM ended the
+run. A snag ended by a signal it does not catch (SIGKILL, SIGHUP,
+SIGQUIT) leaves it behind; it holds only the public root certificate. The CA's key is never written:
+
+```sh
+snag run --ephemeral-ca -c ci.yaml -- sh -c 'curl --cacert "$SNAG_CA_CERT" https://127.0.0.1:18443/health'
+```
+
 | Flag | Meaning |
 |---|---|
 | `-c, --config FILE` | Config file (YAML); none means no proxies. |
@@ -276,6 +306,8 @@ snag run -c ci.yaml -- sh -c 'curl --cacert "$SNAG_CA_CERT" https://127.0.0.1:18
 | `--har-max-bytes N` | Bytes of entries the recorder keeps, `1048576..134217728` (default `16777216`); the oldest entries go first, and at most 100000 are kept. Needs `--har`; out of range is 125. |
 | `--otel[=URL]` | Export trace spans, as for `snag up`. Spans still queued when the command exits are sent before snag exits (at most 5 seconds, when the collector does not answer); the reports and the exit code do not change. The command's environment is not changed for tracing. An endpoint the config would refuse is a snag failure (125). |
 | `--allow-remote-otel HOST[:PORT]` | As for `snag up`; a refused value is a snag failure (125). |
+| `--ephemeral-ca` | Use a new in-memory local CA for this run and set `SNAG_CA_CERT` to a temporary copy of its root (above). |
+| `--ca-permit NAME`, `--ca-allow-real-names` | As for `snag up`; a refused name, or either flag without `--ephemeral-ca`, is a snag failure (125). |
 | `--no-expect` | Do not evaluate the `expect` block (and skip its checks against the config's proxies). Combined with `--fail-unfired` or `--inconclusive` it is a snag failure (125): `--no-expect conflicts with --fail-unfired/--inconclusive`. |
 
 A new report file is created with mode 0644 minus the umask; replacing an
@@ -1656,14 +1688,15 @@ reader never sees half a file.
 ```
 snag cert init [--permit NAME]... [--allow-real-names] [--valid-for 8760h] [--force]
 snag cert ensure [--permit NAME]... [--allow-real-names] [--valid-for 8760h] [--min-remaining 720h]
-snag cert export [-o FILE] [--expect-sha256 HEX]
-snag cert status [--json]
+snag cert export [-o FILE] [--from-api] [--expect-sha256 HEX]
+snag cert status [--json] [--from-api]
 snag cert rm [--yes]
 ```
 
 snag never installs or removes certificates in trust stores; these
 commands only manage files under your state directory and print
-instructions. They work on the files directly and need no running snag.
+instructions. They work on the files directly and need no running snag,
+except `export` and `status` with `--from-api`.
 Run one at a time: two that change the CA together (for example `rm`
 while `init --force` runs) leave the files consistent, but what each
 prints may not match what the other did, and `rm --yes` may also remove
@@ -1771,6 +1804,25 @@ writes it to FILE instead (`-o -` is stdout).
   written and the exit status is 1. A malformed HEX exits 2.
 - A CA that does not load (for example an expired one or a key readable
   by others) is not exported (exit 1).
+- `--from-api` exports the CA of the running snag instead of the local
+  files, read from its control API (`GET /v1/ca`), found like other
+  commands that talk to it: `--api`, `$SNAG_API`, `$SNAG_TOKEN` or the
+  token file (`--api` and `--api-host` without `--from-api` exit 2). It
+  is how to get the root of a `snag up --ephemeral-ca` instance. The
+  answer must hold exactly one certificate whose fingerprint matches its
+  `sha256`; with `--expect-sha256` that fingerprint is compared before
+  anything is written, also to `-o FILE`, and the `-o` rules above apply.
+  An instance without a CA, or for which `GET /v1/ca` reports an error,
+  exits 1. That endpoint never reads the key, so a key file with bad
+  contents shows only once a proxy needs it. The root
+  crosses plain HTTP: `--expect-sha256` guards against reading the wrong
+  instance, not against an attacker on the path to an API opened with
+  `--allow-remote-api`, who can already read the token.
+
+```
+$ snag cert export --from-api --expect-sha256 "$FP" -o snag-ca.pem
+exported the root certificate (sha256 0a11...) to snag-ca.pem
+```
 
 `snag cert export --help` also prints the trust commands.
 
@@ -1785,13 +1837,21 @@ are listed as warnings:
 warning: leftover CA copy at /home/me/.local/state/snag/ca.tmp-1a2b3c (contains a private key); run snag cert rm or snag cert init to remove it
 ```
 
-`--json` prints one object with the fields `source` (`file` or `none`),
+`--json` prints one object with the fields `source` (`file` or `none`;
+also `ephemeral` with `--from-api`),
 `path`, `root_pem`, `sha256`, `subject`, `not_before`, `not_after`,
 `permitted`, `issuer_sha256`, `error` (why it does not load) and
 `leftovers` (paths). `source` is always present; the others are left
 out when empty.
 
 Exit 1 when there is no CA, it does not load, or leftovers exist.
+
+`--from-api` shows the CA of the running snag instead, read from its
+control API like `export --from-api`, with a `source:` line (`file`, or
+`ephemeral` and no `root:` line for a `--ephemeral-ca` instance); local
+leftovers are not checked then. Exit 1 when that instance has no CA or
+`GET /v1/ca` reports an error for it (see `export --from-api`). It has no
+`--expect-sha256`: pin the fingerprint with `export --from-api`.
 
 ### snag cert rm
 

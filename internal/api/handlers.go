@@ -208,6 +208,16 @@ func otelState(st *events.OTelStats) *OTelStateView {
 	return &OTelStateView{State: st.State}
 }
 
+// handleCA serves GET /v1/ca: the public certificate and facts of the
+// local CA, never key material; source "none" when there is none.
+func (s *Server) handleCA(w http.ResponseWriter, r *http.Request) {
+	if !allowRead(w, r) {
+		return
+	}
+	info, _ := s.eng.CAInfo()
+	writeJSON(w, http.StatusOK, info)
+}
+
 // panicExpiresAt returns the end of timed panic mode, or nil.
 func (s *Server) panicExpiresAt() *rules.Timestamp {
 	t, ok := s.eng.PanicExpiresAt()

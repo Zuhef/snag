@@ -13,7 +13,6 @@ import (
 // The CA errors of the library are stated with the flags of the command
 // that took the values: snag cert and the up/run flags.
 func TestCAFlagsExplain(t *testing.T) {
-	upFlags := caFlags{permit: "--ca-permit", allowRealNames: "--ca-allow-real-names"}
 	permitErr := func(permit []string, allow bool) error {
 		t.Helper()
 		_, _, err := localca.CheckPermits(permit, allow)
@@ -59,7 +58,7 @@ func TestCAFlagsExplain(t *testing.T) {
 		if got := certCAFlags.explain(tc.err).Error(); got != tc.cert {
 			t.Errorf("snag cert flags:\n got %s\nwant %s", got, tc.cert)
 		}
-		if got := upFlags.explain(tc.err).Error(); got != tc.up {
+		if got := upCAFlags.explain(tc.err).Error(); got != tc.up {
 			t.Errorf("up/run flags:\n got %s\nwant %s", got, tc.up)
 		}
 	}

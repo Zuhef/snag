@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zuhef/snag/internal/engine"
+	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/pkg/client"
@@ -36,6 +37,7 @@ type upOptions struct {
 	allowRemoteAPI bool
 	filesRoot      string
 	otel           otelFlags
+	ca             ephemeralCAFlags
 }
 
 // newUpCmd builds "snag up".
@@ -70,7 +72,16 @@ the config's otel block (adding the block when there is none), --otel alone
 adds the block with its defaults or keeps the config's. Only loopback
 endpoints are allowed unless each destination is named with
 --allow-remote-otel=HOST[:PORT]. A forbidden address in --allow-remote-otel
-is a usage error; an endpoint the config refuses stops snag up.`,
+is a usage error; an endpoint the config refuses stops snag up.
+
+A proxy that terminates client TLS gets its certificate from the local CA
+that snag cert init creates; snag up never creates one. --ephemeral-ca
+uses a new CA held in memory for this process instead: its key is never
+written, the persistent CA is not read, and the banner prints its
+fingerprint ("Local CA: sha256 <hex>"). Clients get its root certificate
+with snag cert export --from-api. --ca-permit NAME (repeatable) and
+--ca-allow-real-names widen it as --permit and --allow-real-names do for
+snag cert init; both need --ephemeral-ca.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			logger, err := g.logger(cmd.ErrOrStderr(), slog.LevelInfo)
@@ -88,6 +99,7 @@ is a usage error; an endpoint the config refuses stops snag up.`,
 	f.BoolVar(&o.allowRemoteAPI, "allow-remote-api", false, "allow the control API on a non-loopback address (dangerous)")
 	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
 	o.otel.register(f)
+	o.ca.register(f)
 	return cmd
 }
 
@@ -98,6 +110,9 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	stop := notifySignals(sigs)
 	defer stop()
 
+	if err := o.ca.check(); err != nil {
+		return usageError(err)
+	}
 	cfg, err := loadConfigFile(o.config, cmd.InOrStdin())
 	if err != nil {
 		return err
@@ -132,7 +147,14 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 		defer root.Close() // runs after in.close; opened once, never per reload
 	}
 
-	ca, _ := localCA(logger)
+	var ca localca.Source
+	if o.ca.on {
+		if ca, err = o.ca.source(cmd.ErrOrStderr(), logger); err != nil {
+			return err
+		}
+	} else {
+		ca, _ = localCA(logger)
+	}
 	ctx := cmd.Context()
 	in, err := boot(ctx, bootOptions{
 		cfg:         cfg,
@@ -171,7 +193,7 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 	if l := otelLine(in); l != "" {
 		fmt.Fprintln(out, l)
 	}
-	reportCA(out, in, logger, false)
+	reportCA(out, in, logger, o.ca.on)
 	fmt.Fprintf(out, "Seed: %d\n", in.eng.Seed())
 
 	var sig os.Signal

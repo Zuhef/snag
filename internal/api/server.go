@@ -353,48 +353,65 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
+// muxRoute is one pattern of the router; its handler dispatches on the
+// method.
+type muxRoute struct {
+	pattern string
+	handler http.HandlerFunc
+}
+
+// routeTable lists every route of the control API.
+func (s *Server) routeTable() []muxRoute {
+	return []muxRoute{
+		{"/v1/state", s.handleState},
+		{"/v1/proxies", s.handleProxies},
+		{"/v1/proxies/{name}", s.handleProxy},
+		{"/v1/proxies/{name}/mock", s.handleMock},
+		{"/v1/proxies/{name}/mock/routes", s.handleMockRoutes},
+		{"/v1/proxies/{name}/mock/routes/{route}", s.handleMockRoute},
+		{"/v1/proxies/{name}/mock/routes/{route}/enable", s.handleMockRouteToggle(true)},
+		{"/v1/proxies/{name}/mock/routes/{route}/disable", s.handleMockRouteToggle(false)},
+		{"/v1/proxies/{name}/mock/reset", s.handleMockReset},
+		{"/v1/proxies/{name}/mock/reload", s.handleMockReload},
+		{"/v1/rules", s.handleRules},
+		{"/v1/rules/{name}", s.handleRule},
+		{"/v1/rules/{name}/enable", s.handleRuleToggle(true)},
+		{"/v1/rules/{name}/disable", s.handleRuleToggle(false)},
+		{"/v1/panic", s.handlePanic},
+		{"/v1/reset", s.handleReset},
+		{"/v1/config", s.handleConfig},
+		{"/v1/validate", s.handleValidate},
+		{"/v1/presets", s.handlePresets},
+		{"/v1/stats", s.handleStats},
+		{"/v1/log", s.handleLog},
+		{"/v1/events", s.handleEvents},
+		{"/v1/scenarios", s.handleScenarios},
+		{"/v1/scenarios/{name}", s.handleScenario},
+		{"/v1/scenarios/{name}/{verb}", s.handleScenarioVerb},
+		{"/v1/captures", s.handleCaptures},
+		{"/v1/captures/{name}", s.handleCapture},
+		{"/v1/captures/{name}/enable", s.handleCaptureToggle(true)},
+		{"/v1/captures/{name}/disable", s.handleCaptureToggle(false)},
+		{"/v1/captures/{name}/clear", s.handleCaptureClear},
+		{"/v1/captures/{name}/har", s.handleCaptureHAR},
+		{"/v1/otel", s.handleOTel},
+		{"/v1/otel/test", s.handleOTelTest},
+		{"/v1/ca", s.handleCA},
+		{"/v1", notFound},
+		{"/v1/", notFound},
+		{"/metrics", s.handleMetrics},
+		{"/metrics/", notFound},
+		{"/auth/", notFound},
+		{"/", s.handleUI},
+	}
+}
+
 // routes builds the handler tree.
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/state", s.handleState)
-	mux.HandleFunc("/v1/proxies", s.handleProxies)
-	mux.HandleFunc("/v1/proxies/{name}", s.handleProxy)
-	mux.HandleFunc("/v1/proxies/{name}/mock", s.handleMock)
-	mux.HandleFunc("/v1/proxies/{name}/mock/routes", s.handleMockRoutes)
-	mux.HandleFunc("/v1/proxies/{name}/mock/routes/{route}", s.handleMockRoute)
-	mux.HandleFunc("/v1/proxies/{name}/mock/routes/{route}/enable", s.handleMockRouteToggle(true))
-	mux.HandleFunc("/v1/proxies/{name}/mock/routes/{route}/disable", s.handleMockRouteToggle(false))
-	mux.HandleFunc("/v1/proxies/{name}/mock/reset", s.handleMockReset)
-	mux.HandleFunc("/v1/proxies/{name}/mock/reload", s.handleMockReload)
-	mux.HandleFunc("/v1/rules", s.handleRules)
-	mux.HandleFunc("/v1/rules/{name}", s.handleRule)
-	mux.HandleFunc("/v1/rules/{name}/enable", s.handleRuleToggle(true))
-	mux.HandleFunc("/v1/rules/{name}/disable", s.handleRuleToggle(false))
-	mux.HandleFunc("/v1/panic", s.handlePanic)
-	mux.HandleFunc("/v1/reset", s.handleReset)
-	mux.HandleFunc("/v1/config", s.handleConfig)
-	mux.HandleFunc("/v1/validate", s.handleValidate)
-	mux.HandleFunc("/v1/presets", s.handlePresets)
-	mux.HandleFunc("/v1/stats", s.handleStats)
-	mux.HandleFunc("/v1/log", s.handleLog)
-	mux.HandleFunc("/v1/events", s.handleEvents)
-	mux.HandleFunc("/v1/scenarios", s.handleScenarios)
-	mux.HandleFunc("/v1/scenarios/{name}", s.handleScenario)
-	mux.HandleFunc("/v1/scenarios/{name}/{verb}", s.handleScenarioVerb)
-	mux.HandleFunc("/v1/captures", s.handleCaptures)
-	mux.HandleFunc("/v1/captures/{name}", s.handleCapture)
-	mux.HandleFunc("/v1/captures/{name}/enable", s.handleCaptureToggle(true))
-	mux.HandleFunc("/v1/captures/{name}/disable", s.handleCaptureToggle(false))
-	mux.HandleFunc("/v1/captures/{name}/clear", s.handleCaptureClear)
-	mux.HandleFunc("/v1/captures/{name}/har", s.handleCaptureHAR)
-	mux.HandleFunc("/v1/otel", s.handleOTel)
-	mux.HandleFunc("/v1/otel/test", s.handleOTelTest)
-	mux.HandleFunc("/v1", notFound)
-	mux.HandleFunc("/v1/", notFound)
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/metrics/", notFound)
-	mux.HandleFunc("/auth/", notFound)
-	mux.HandleFunc("/", s.handleUI)
+	for _, rt := range s.routeTable() {
+		mux.HandleFunc(rt.pattern, rt.handler)
+	}
 	return s.secure(mux)
 }
 

@@ -850,8 +850,10 @@ see **Redis and TLS** under [Pointing an application at
 snag](#pointing-an-application-at-snag)): snag ends the client's TLS
 session, so rules see the decrypted requests, and presents a
 certificate for the proxy's `cert_names` issued by a local certificate
-authority. You create that CA once (see [Local CA](#local-ca)); snag
-never creates one by itself and never installs it anywhere. Upstream TLS
+authority. You create that CA once (see [Local CA](#local-ca)), or start
+snag with `--ephemeral-ca` for one that lives only in memory (see
+[Ephemeral CA](#ephemeral-ca)); snag never creates a persistent CA by
+itself and never installs one anywhere. Upstream TLS
 (`tls.upstream`) is independent: either leg, both or neither can use TLS.
 
 Quick start:
@@ -881,7 +883,8 @@ the client the way the client takes extra roots (`--cacert`,
 `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `RootCAs` in Go), or see
 [Trusting the local CA](#trusting-the-local-ca). Under `snag run` the
 command gets its path in `SNAG_CA_CERT` when the config has a proxy that
-terminates TLS.
+terminates TLS; with `--ephemeral-ca` it always gets the path of a
+temporary copy of the in-memory root, removed when `snag run` exits.
 
 What snag does with the CA:
 
@@ -895,7 +898,8 @@ What snag does with the CA:
   snag: start proxies: proxy api: client TLS needs a local CA; run "snag cert init" (snag never creates one by itself) or start with --ephemeral-ca
   ```
 
-- When an enabled proxy of the startup config terminates TLS, `snag up` prints
+- When an enabled proxy of the startup config terminates TLS, or when
+  it runs with `--ephemeral-ca`, `snag up` prints
   `Local CA: sha256 <fingerprint of the root>` before the seed, and logs
   a warning when the CA expires in less than 30 days.
 - Each terminating proxy gets its own certificate for exactly its
@@ -990,7 +994,7 @@ Exit status of `snag run`:
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
 | 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
-| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, a report or `--har` file that could not be written |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`, `--ca-permit`/`--ca-allow-real-names` without `--ephemeral-ca` or with a refused name), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written |
 | 122 | the command exited 0, but at least one expectation FAILED |
 | 121 | the command exited 0, but the expectations were INCONCLUSIVE (too little traffic to decide) and the inconclusive policy (`expect.inconclusive` or `--inconclusive`) is `fail` (the default) |
 
@@ -1078,6 +1082,22 @@ To replay a failing run, pass the reported seed with `--seed`.
 run as a redacted HAR file, written when the command has exited (also
 when it failed), with mode 0600 for a new file; the report then has a
 `har` field with its entry counts. See [CLI.md](docs/CLI.md#snag-run).
+
+Proxies that terminate TLS need a CA, and a CI machine has none.
+`snag run --ephemeral-ca` needs no setup: it makes a CA in memory for the
+run (its key is never written), writes its root certificate to a fresh
+temporary file and gives the command its path in `SNAG_CA_CERT`, whatever
+the config. The file is removed when the run ends, also after SIGINT or
+SIGTERM:
+
+```sh
+snag run --ephemeral-ca -c ci.yaml -- go test ./...
+snag run --ephemeral-ca -c ci.yaml -- sh -c 'curl --cacert "$SNAG_CA_CERT" https://127.0.0.1:18443/health'
+```
+
+Go tests can also fetch the root through the client (`CA(ctx)`, then
+`CertPool()`). Without `--ephemeral-ca`, `SNAG_CA_CERT` names the
+persistent `root.pem` when the config has a terminating proxy.
 
 [examples/ci.yaml](examples/ci.yaml) is a starting point. A GitHub Actions
 job that builds snag from source and runs the tests through it:
@@ -1757,7 +1777,8 @@ are ECDSA P-256. The root's key signs the intermediate once and is then
 thrown away, so it never reaches the disk. The intermediate cannot sign
 another CA. Proxy certificates are valid for 7 days, renewed after 3,
 and kept in memory only. Only `snag cert init` and `snag cert ensure`
-create a CA; `snag up` and `snag run` never do.
+create a persistent CA; `snag up` and `snag run` never do. They can
+instead use a CA that lives only in memory, see [Ephemeral CA](#ephemeral-ca) below.
 
 **Files.** The CA lives in `$XDG_STATE_HOME/snag/ca`, or
 `~/.local/state/snag/ca` when `XDG_STATE_HOME` is unset or not an
@@ -1853,6 +1874,32 @@ say so; `snag cert status` lists them and exits 1:
 warning: leftover CA copy at /home/me/.local/state/snag/ca.prev-1a2b3c (contains a private key); run snag cert rm or snag cert init to remove it
 ```
 
+<a id="ephemeral-ca"></a>
+**Ephemeral CA.** `snag up --ephemeral-ca` and `snag run --ephemeral-ca`
+make a new CA in memory for that process instead, with the same chain,
+constraints and one-year lifetime. Its key is never written anywhere, the
+persistent CA is neither read nor created, and every start makes a
+different CA. `--ca-permit NAME` (repeatable) and `--ca-allow-real-names`
+widen it with the rules of `--permit` and `--allow-real-names` above;
+they need `--ephemeral-ca`. `snag up` prints its fingerprint
+(`Local CA: sha256 ...`) and logs it once as `local CA loaded`. Clients
+of a running instance get its root, and can pin that fingerprint, from
+the control API:
+
+```sh
+snag up -c snag.yaml --ephemeral-ca
+snag cert export --from-api --expect-sha256 <fingerprint> -o snag-ca.pem
+snag cert status --from-api
+```
+
+`snag cert export --from-api` reads `GET /v1/ca`, which returns the root
+certificate, its fingerprint, validity and permitted names, never a key,
+for an ephemeral CA and for the persistent one alike; see
+[docs/API.md](docs/API.md#local-ca). In Go, the client's `CA(ctx)` and
+`CertPool()` or `CertPoolExpect(fingerprint)` give the pool to trust.
+`snag run --ephemeral-ca` also writes the root to a temporary file for
+its command, see [CI: snag run](#ci-snag-run).
+
 See [docs/CLI.md](docs/CLI.md#snag-cert) for every flag and exit code.
 
 ## Trusting the local CA
@@ -1864,6 +1911,10 @@ start that way. Every command below starts from a copy of the root:
 ```sh
 snag cert export -o snag-ca.pem
 ```
+
+For a `--ephemeral-ca` instance there are no files: use
+`snag cert export --from-api -o snag-ca.pem` instead, or `$SNAG_CA_CERT`
+in a command `snag run` starts.
 
 Anyone who obtains `ca-key.pem` can impersonate the permitted names to
 programs that trust this root. Do not sync or back up
@@ -2290,7 +2341,20 @@ hosts, so its control API is locked to the local user by default.
     local user cannot read the key or plant a CA of their own.
     `snag cert init` refuses to replace an existing CA without `--force`.
   - The key never leaves snag: no API route creates a CA or returns key
-    material, and the key is not printed, logged or exported.
+    material, and the key is not printed, logged or exported. The key of
+    an `--ephemeral-ca` CA lives only in the memory of that process and
+    is never written; `snag run` writes only its root certificate to a
+    temporary file, which it removes when the run ends.
+  - The root certificate itself reaches clients over the plain-HTTP
+    control API (`GET /v1/ca`, `snag cert export --from-api`,
+    `snag cert status --from-api`). By default that API listens on
+    loopback only. With `--allow-remote-api` the token itself crosses
+    plain HTTP, so treat remote-API mode as untrusted as a whole: someone
+    on the path can replace the root as easily as read the token, and
+    pinning a fingerprint does not restore integrity there.
+    `--expect-sha256` and `CertPoolExpect` guard against talking to the
+    wrong instance (another `snag up` on the port), not against such an
+    attacker.
   - snag never adds the root to a trust store. The CA expires after a year
     by default, `snag cert status` shows its expiry, and `snag cert rm`
     prints how to untrust it. Running instances notice a rotated or
@@ -2565,6 +2629,11 @@ loopback API instead.
   dashboard reads the exact value from the raw response (and marks the
   value with `≈` where it cannot); other JavaScript consumers of the API
   may see a rounded seed. Set a smaller seed if that matters.
+- `snag run --ephemeral-ca` removes its temporary copy of the root when
+  it exits, also on SIGINT and SIGTERM. Ended by a signal it does not
+  catch (SIGKILL, SIGHUP, SIGQUIT), it leaves its `snag-run-*` directory
+  in the temporary directory; the directory holds only the public root
+  certificate.
 
 **HTTP**
 

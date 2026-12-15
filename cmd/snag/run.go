@@ -18,6 +18,7 @@ import (
 	"github.com/zuhef/snag/internal/api"
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/har"
+	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
 	"github.com/zuhef/snag/internal/safefile"
 	"github.com/zuhef/snag/internal/scenario"
@@ -46,13 +47,14 @@ type runOptions struct {
 	harMaxBytes int64
 
 	otel otelFlags
+	ca   ephemeralCAFlags
 }
 
 // newRunCmd builds "snag run".
 func newRunCmd(g *globalFlags) *cobra.Command {
 	o := &runOptions{}
 	cmd := &cobra.Command{
-		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... [--otel[=URL]] -- COMMAND [ARGS...]",
+		Use:   "run [-c ci.yaml] [--report FILE] [--junit FILE] [--scenario NAME]... [--otel[=URL]] [--ephemeral-ca] -- COMMAND [ARGS...]",
 		Short: "Run a command against snag and report which faults fired (CI mode)",
 		Long: `Start the proxies of the config and the control API in-process, run
 COMMAND with SNAG_API and SNAG_TOKEN set (so tests can add faults with the Go
@@ -60,6 +62,15 @@ client or the CLI), forward SIGINT and SIGTERM to it, and write a JSON report
 and/or a JUnit XML report when it exits. When a proxy of the config
 terminates client TLS (tls.client: terminate, also a disabled one),
 SNAG_CA_CERT names the local CA's root certificate (root.pem).
+
+--ephemeral-ca uses a new CA held in memory for this run instead of the
+persistent one (which is then not read); its key is never written. Its
+root certificate is written to ca.pem in a new private directory
+snag-run-* under the temporary directory, SNAG_CA_CERT names that file
+whatever the config, and the directory is removed when the run ends (also
+after SIGINT or SIGTERM). --ca-permit NAME (repeatable) and
+--ca-allow-real-names widen the CA as --permit and --allow-real-names do
+for snag cert init; both need --ephemeral-ca.
 
 The API listens on --api (default 127.0.0.1 with a random port), never on
 api.listen of the config, which --api replaces in the running config; its
@@ -116,6 +127,7 @@ Exit status, first match wins:
 A command can itself exit 121 or 122: the report's command_exit_code and
 expectations.verdict tell the cases apart.`,
 		Example: `  snag run -c ci.yaml --junit snag-junit.xml -- go test ./...
+  snag run --ephemeral-ca -c ci.yaml -- go test ./...
   snag run -c ci.yaml --scenario db-brownout -- go test ./...`,
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
@@ -148,6 +160,7 @@ expectations.verdict tell the cases apart.`,
 	f.Int64Var(&o.harMaxBytes, "har-max-bytes", rules.RunCaptureDefaultMaxBytes, "bytes of entries the --har recorder keeps (1048576..134217728)")
 	f.StringVar(&o.filesRoot, "files-root", "", "directory body_file paths are read from (default snag-files next to the config, when it exists)")
 	o.otel.register(f)
+	o.ca.register(f)
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return withCode(codeRunFailure, err) })
 	return cmd
 }
@@ -178,6 +191,9 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	}
 	if o.har != "" && (samePath(o.har, o.report) || samePath(o.har, o.junit)) {
 		return fail(errSameHARPath)
+	}
+	if err := o.ca.check(); err != nil {
+		return fail(err)
 	}
 	path, err := exec.LookPath(args[0])
 	if err != nil {
@@ -245,7 +261,22 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		recorder = &har.CaptureConfig{Enabled: true, MaxEntries: rules.RunCaptureDefaultMaxEntries, MaxBytes: o.harMaxBytes,
 			Policy: har.NewPolicy(o.harBodies, rules.DefaultCaptureMaxBodyBytes, nil, nil)}
 	}
-	ca, caCert := localCA(logger)
+	var ca localca.Source
+	var caCert string
+	rmRunRoot := func() {}
+	if o.ca.on {
+		if ca, err = o.ca.source(cmd.ErrOrStderr(), logger); err != nil {
+			return fail(err)
+		}
+		var dir string
+		if dir, caCert, err = writeRunRoot(ca); err != nil {
+			return fail(err)
+		}
+		rmRunRoot = func() { _ = os.RemoveAll(dir) }
+		defer rmRunRoot()
+	} else {
+		ca, caCert = localCA(logger)
+	}
 	in, err := boot(cmd.Context(), bootOptions{cfg: cfg, listen: cfg.API.Listen, token: token, logger: logger, onEffective: enabled.addNames, filesRoot: root, runRecorder: recorder,
 		otelRemote: remote, ca: ca})
 	if err != nil {
@@ -264,7 +295,7 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 	child.Args[0] = args[0]
 	child.Env = childEnv(os.Environ(), in.baseURL(), token)
 	// A disabled terminating proxy counts: the command may enable it.
-	if caCert != "" && slices.ContainsFunc(cfg.Proxies, func(p rules.ProxySpec) bool { return p.TerminatesClientTLS() }) {
+	if caCert != "" && (o.ca.on || slices.ContainsFunc(cfg.Proxies, func(p rules.ProxySpec) bool { return p.TerminatesClientTLS() })) {
 		child.Env = append(child.Env, envCACert+"="+caCert) // os/exec uses the last of duplicate keys
 	}
 	child.Stdin = cmd.InOrStdin()
@@ -315,6 +346,9 @@ func runRun(cmd *cobra.Command, o *runOptions, args []string, logger *slog.Logge
 		}
 	}
 	finished := time.Now()
+	// Before the reports: a signal while they are written can end snag
+	// without running deferred calls.
+	rmRunRoot()
 	// The command sends no more traffic: a phase that begins while snag
 	// shuts down, and the rollback below, do not count as enabling.
 	enabled.arm(false)
@@ -470,7 +504,8 @@ func isExitError(err error) bool {
 }
 
 // envCACert names the variable snag run sets for its command to the root
-// certificate clients must trust, when the config terminates client TLS.
+// certificate clients must trust, when the config terminates client TLS
+// or the run has --ephemeral-ca.
 const envCACert = "SNAG_CA_CERT"
 
 // childEnv returns env with SNAG_API and SNAG_TOKEN replaced and

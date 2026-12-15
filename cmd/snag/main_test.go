@@ -41,6 +41,7 @@ const (
 	envChildReset = "SNAG_TEST_CHILD_RESET" // non-empty: reset rules and statistics (snag reset)
 	envChildPut   = "SNAG_TEST_CHILD_PUT"   // non-empty: PUT back the config without its expect block
 	envChildSleep = "SNAG_TEST_CHILD_SLEEP" // duration to sleep before exiting
+	envChildChdir = "SNAG_TEST_CHILD_CHDIR" // directory the helper changes to first
 )
 
 func TestMain(m *testing.M) {
@@ -68,9 +69,17 @@ func childMain(mode string) int {
 		return 99
 	}
 	var b strings.Builder
+	if d := os.Getenv(envChildChdir); d != "" {
+		if err := os.Chdir(d); err != nil {
+			fmt.Fprintf(&b, "error=%v\n", err)
+		}
+	}
 	fmt.Fprintf(&b, "api=%s\n", os.Getenv(client.EnvAPI))
 	fmt.Fprintf(&b, "token=%s\n", os.Getenv(client.EnvToken))
 	fmt.Fprintf(&b, "ca_cert=%s\n", os.Getenv(envCACert))
+	if p := os.Getenv(envCACert); p != "" {
+		fmt.Fprintf(&b, "ca_file=%s\n", describeCAFile(p))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, err := client.FromEnv()
@@ -83,6 +92,9 @@ func childMain(mode string) int {
 			fmt.Fprintf(&b, "error=%v\n", err)
 		} else {
 			fmt.Fprintf(&b, "seed=%d\n", st.Seed)
+			if info, err := c.CA(ctx); err == nil {
+				fmt.Fprintf(&b, "ca_api=%s %s\n", info.Source, info.SHA256)
+			}
 			if cfg, err := c.Config(ctx); err != nil {
 				fmt.Fprintf(&b, "error=%v\n", err)
 			} else {

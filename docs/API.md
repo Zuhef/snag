@@ -229,6 +229,7 @@ its container this way: its client connects to the mapped port and sends
 | GET | `/v1/events` | | WebSocket, query `proxy`, `rule`, `kind`, `scenario`, `trace_id` |
 | GET | `/v1/otel` | | `{config, status}`: the `otel` block (`null` without one) and the exporter's status (see [Trace export](#otel)) |
 | POST | `/v1/otel/test` | | `{ok, status_code, error, trace_id, duration_ms, rejected}`: one test span sent; 409 without an `otel` block, 429 while another test runs |
+| GET | `/v1/ca` | | the local CA's root certificate and public facts, never a key: see [Local CA](#local-ca) |
 | | `/v1/proxies/{name}/mock`... | | see [Mock routes](#mock-routes) |
 | | `/v1/captures`... | | see [Captures](#captures) |
 | | `/v1/scenarios`... | | see [Scenarios](#scenarios) |
@@ -261,6 +262,47 @@ It is absent on other proxies and on a disabled one. For example:
  "status":{"listening":true,"addr":"127.0.0.1:18130","active_conns":0,"error":"",
            "mock":{"routes":1,"enabled_routes":0,"block_unmatched":true,"upstream_less":true}}}
 ```
+
+<a id="local-ca"></a>
+**Local CA.** `GET /v1/ca` (and `HEAD`) describes the CA that terminating
+proxies get their certificates from, with the usual authentication and
+headers. It always answers 200; any other method is 405 with
+`Allow: GET, HEAD`. It returns the root certificate and public facts
+only, never key material, and no endpoint creates, replaces, imports or
+deletes a CA. Fields:
+
+| Field | Meaning |
+|---|---|
+| `source` | `file` (created by `snag cert init`), `ephemeral` (in memory, from `--ephemeral-ca`) or `none` |
+| `path` | the root certificate file (`file` only) |
+| `root_pem` | the root certificate, PEM: the certificate clients trust |
+| `sha256` | the root's SHA-256 fingerprint, lower-case hex |
+| `subject` | the root's subject |
+| `not_before`, `not_after` | the root's validity (RFC 3339) |
+| `permitted` | the names and ranges the CA can sign: `localhost`, `127.0.0.0/8`, `::1/128` and any extra permits |
+| `issuer_sha256` | the fingerprint of the issuing intermediate certificate |
+| `error` | why a `file` CA does not load, or why there is none (for example no state directory) |
+
+Fields that do not apply are absent. A `file` CA is read from its public
+certificates on each request; its key is not read for this endpoint, so
+a key file with bad contents shows only once a proxy needs it, while a
+key file with a loose mode or the wrong owner is reported in `error`. For
+example:
+
+```json
+{"source":"none"}
+{"source":"ephemeral","root_pem":"-----BEGIN CERTIFICATE-----\n...","sha256":"0a11...",
+ "subject":"CN=snag local CA 1a2b3c4d,O=snag local development CA",
+ "not_before":"2026-12-15T09:00:00Z","not_after":"2027-12-15T10:00:00Z",
+ "permitted":["localhost","127.0.0.0/8","::1/128"],"issuer_sha256":"77e0..."}
+```
+
+The root crosses the API in plain HTTP. On the default loopback address
+only local users can see or change it. With `--allow-remote-api` the
+token itself crosses plain HTTP, so an attacker on the path can already
+reconfigure snag, and checking the fingerprint (`snag cert export
+--from-api --expect-sha256`, `CertPoolExpect` in the Go client) does not
+make that mode safe; it guards against reading the wrong instance.
 
 Every successful change records one `config` event and increases the
 rule-set `version` (`/v1/panic` does not, unless it ends running

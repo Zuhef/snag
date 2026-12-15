@@ -93,6 +93,7 @@
 //	GET    /v1/captures/{name}/har   HAR 1.2 document, streamed; X-Snag-Capture-Seq (HEAD: headers only)
 //	GET    /v1/otel                  OTelView
 //	POST   /v1/otel/test             -> events.OTelTestResult (409 without an otel block, 429 while a test runs)
+//	GET    /v1/ca                    localca.Info: the local CA's root certificate and public facts, never a key
 //	GET    /v1/rules                 []Rule
 //	POST   /v1/rules                 Rule (JSON or YAML) -> 201 Rule (409 duplicate)
 //	GET    /v1/rules/{name}          Rule

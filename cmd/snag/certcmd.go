@@ -20,6 +20,7 @@ import (
 
 	"github.com/zuhef/snag/internal/fsutil"
 	"github.com/zuhef/snag/internal/localca"
+	"github.com/zuhef/snag/pkg/client"
 )
 
 // certHelp is the first line of "snag cert --help".
@@ -345,18 +346,20 @@ func reportSwept(w io.Writer, before []string) {
 
 // printCAInfo prints the public facts of a CA, one per line.
 func printCAInfo(w io.Writer, info localca.Info) {
-	fmt.Fprintf(w, "  root:          %s\n", clean(info.Path))
+	if info.Path != "" { // an ephemeral CA has no file
+		fmt.Fprintf(w, "  root:          %s\n", clean(info.Path))
+	}
 	if info.SHA256 != "" {
 		fmt.Fprintf(w, "  subject:       %s\n", clean(info.Subject))
-		fmt.Fprintf(w, "  sha256:        %s\n", info.SHA256)
+		fmt.Fprintf(w, "  sha256:        %s\n", clean(info.SHA256))
 		fmt.Fprintf(w, "  valid:         %s to %s (%s left)\n", info.NotBefore.UTC().Format(time.RFC3339),
 			info.NotAfter.UTC().Format(time.RFC3339), max(time.Until(info.NotAfter), 0).Round(time.Minute))
 	}
 	if len(info.Permitted) > 0 {
-		fmt.Fprintf(w, "  permitted:     %s\n", strings.Join(info.Permitted, ", "))
+		fmt.Fprintf(w, "  permitted:     %s\n", clean(strings.Join(info.Permitted, ", ")))
 	}
 	if info.IssuerSHA256 != "" {
-		fmt.Fprintf(w, "  issuer sha256: %s\n", info.IssuerSHA256)
+		fmt.Fprintf(w, "  issuer sha256: %s\n", clean(info.IssuerSHA256))
 	}
 	if info.Error != "" {
 		fmt.Fprintf(w, "  error:         %s\n", clean(info.Error))
@@ -427,8 +430,10 @@ func loadCA(dir string) (localca.Info, bool) {
 // newCertExportCmd builds "snag cert export".
 func newCertExportCmd() *cobra.Command {
 	var output, expect string
+	var fromAPI bool
+	var cf clientFlags
 	cmd := &cobra.Command{
-		Use:   "export [-o FILE] [--expect-sha256 HEX]",
+		Use:   "export [-o FILE] [--from-api] [--expect-sha256 HEX]",
 		Short: "Print the root certificate of the local CA, never a key",
 		Long: `Print the root certificate (PEM) of the local CA to stdout, or write it to
 FILE. A new FILE gets mode 0644 minus the umask; a replaced file keeps its
@@ -436,6 +441,12 @@ mode, and is replaced atomically. A symbolic link, FIFO, device or other
 file that is not a regular file is refused. With --expect-sha256, nothing
 is written and the exit status is 1 unless the root's SHA-256 fingerprint
 is HEX. A CA that does not load is not exported.
+
+--from-api exports the CA of the running snag instead, read from its
+control API (GET /v1/ca) like other commands that talk to it ($SNAG_API,
+$SNAG_TOKEN or the token file, --api): the way to get the root of an
+--ephemeral-ca instance. The root then crosses plain HTTP; --expect-sha256
+guards against reading the wrong instance.
 
 ` + trustNext + "\n\n" + trustSteps + "\n" + certExitCodes,
 		Example: "  snag cert export -o snag-ca.pem",
@@ -450,16 +461,48 @@ is HEX. A CA that does not load is not exported.
 					return usageError(err)
 				}
 			}
-			dir, err := localca.DefaultDir()
-			if err != nil {
+			if err := needFromAPI(cmd, fromAPI); err != nil {
 				return err
 			}
-			info, ok := loadCA(dir)
+			var info localca.Info
+			if fromAPI {
+				ci, base, err := caFromAPI(cmd, &cf)
+				if err != nil {
+					return err
+				}
+				info = localca.Info(*ci)
+				switch {
+				case info.Source == "none":
+					return fmt.Errorf("%s; create one with snag cert init, or start snag with --ephemeral-ca", noCAFromAPI(base, info))
+				case info.Error != "":
+					return fmt.Errorf("the local CA of the snag at %s does not load: %s", base, clean(info.Error))
+				}
+				// What is written is then exactly one certificate, the one
+				// whose fingerprint is compared below.
+				if _, err := ci.CertPool(); err != nil {
+					return fmt.Errorf("the snag at %s sent an unusable root certificate (%s); nothing written", base, clean(err.Error()))
+				}
+				// CertPool compared the trimmed text with the canonical PEM
+				// of its one block; the padding around it is not written.
+				info.RootPEM = strings.TrimSpace(info.RootPEM) + "\n"
+				if info.SHA256 == "" {
+					return fmt.Errorf("the snag at %s sent no root fingerprint; nothing written", base)
+				}
+			} else {
+				dir, err := localca.DefaultDir()
+				if err != nil {
+					return err
+				}
+				var ok bool
+				info, ok = loadCA(dir)
+				switch {
+				case !ok:
+					return fmt.Errorf("no local CA in %s; create one with snag cert init", dir)
+				case info.Error != "":
+					return fmt.Errorf("the local CA in %s does not load: %s", dir, info.Error)
+				}
+			}
 			switch {
-			case !ok:
-				return fmt.Errorf("no local CA in %s; create one with snag cert init", dir)
-			case info.Error != "":
-				return fmt.Errorf("the local CA in %s does not load: %s", dir, info.Error)
 			case want != "" && info.SHA256 != want:
 				return fmt.Errorf("the local CA's root fingerprint is %s, not the expected %s; nothing written", info.SHA256, want)
 			}
@@ -470,13 +513,47 @@ is HEX. A CA that does not load is not exported.
 			if err := writeRegularFileAtomic(output, []byte(info.RootPEM), 0o644); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "exported the root certificate (sha256 %s) to %s\n", info.SHA256, clean(output))
+			fmt.Fprintf(cmd.ErrOrStderr(), "exported the root certificate (sha256 %s) to %s\n", clean(info.SHA256), clean(output))
 			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "", "write to FILE instead of stdout")
 	cmd.Flags().StringVar(&expect, "expect-sha256", "", "fail and write nothing unless the root's SHA-256 fingerprint is `HEX`")
+	cmd.Flags().BoolVar(&fromAPI, "from-api", false, "export the CA of the running snag, read from its control API")
+	addClientFlags(cmd, &cf)
 	return cmd
+}
+
+// needFromAPI refuses --api and --api-host without --from-api, where they
+// would be ignored.
+func needFromAPI(cmd *cobra.Command, fromAPI bool) error {
+	for _, name := range []string{"api", "api-host"} {
+		if !fromAPI && cmd.Flags().Changed(name) {
+			return usageError(fmt.Errorf("--%s needs --from-api", name))
+		}
+	}
+	return nil
+}
+
+// caFromAPI reads the CA of the running snag f names (GET /v1/ca) and
+// returns it with the API's address, cleaned for printing.
+func caFromAPI(cmd *cobra.Command, f *clientFlags) (*client.CAInfo, string, error) {
+	c, err := f.client()
+	if err != nil {
+		return nil, "", err
+	}
+	defer c.Close()
+	ci, err := c.CA(cmd.Context())
+	return ci, clean(c.BaseURL()), err
+}
+
+// noCAFromAPI says that the snag at base has no CA, and why if it said.
+func noCAFromAPI(base string, info localca.Info) string {
+	s := "the snag at " + base + " has no local CA"
+	if info.Error != "" {
+		s += " (" + clean(info.Error) + ")"
+	}
+	return s
 }
 
 // certStatus is what status --json prints.
@@ -487,9 +564,10 @@ type certStatus struct {
 
 // newCertStatusCmd builds "snag cert status".
 func newCertStatusCmd() *cobra.Command {
-	var asJSON bool
+	var asJSON, fromAPI bool
+	var cf clientFlags
 	cmd := &cobra.Command{
-		Use:   "status [--json]",
+		Use:   "status [--json] [--from-api]",
 		Short: "Show the local CA: path, fingerprint, validity, permitted names, problems",
 		Long: `Show the local CA without any key material: root path, subject, SHA-256
 fingerprint, validity, permitted names, the issuing certificate's
@@ -498,14 +576,45 @@ interrupted run (ca.tmp-*, ca.prev-*) are listed. --json prints the same
 as one object. The exit status is 1 when there is no CA, it does not load
 or leftovers exist.
 
+--from-api shows the CA of the running snag instead, read from its control
+API (GET /v1/ca) like other commands that talk to it; local leftovers are
+not checked then, and the exit status is 1 when it has no CA or its CA
+does not load.
+
 ` + certExitCodes,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := needFromAPI(cmd, fromAPI); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if fromAPI {
+				ci, base, err := caFromAPI(cmd, &cf)
+				if err != nil {
+					return err
+				}
+				info := localca.Info(*ci)
+				switch {
+				case asJSON:
+					if err := writeJSON(out, certStatus{Info: info}); err != nil {
+						return err
+					}
+				case info.Source == "none":
+					fmt.Fprintln(out, noCAFromAPI(base, info))
+				default:
+					fmt.Fprintf(out, "Local CA of the snag at %s\n", base)
+					fmt.Fprintf(out, "  source:        %s\n", clean(info.Source))
+					printCAInfo(out, info)
+				}
+				if info.Source == "none" || info.Error != "" {
+					return withCode(codeFailure, nil)
+				}
+				return nil
+			}
 			dir, err := localca.DefaultDir()
 			if err != nil {
 				return err
 			}
-			out := cmd.OutOrStdout()
 			info, ok := loadCA(dir)
 			left := localca.Leftovers(filepath.Dir(dir))
 			for _, p := range left {
@@ -529,6 +638,8 @@ or leftovers exist.
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	cmd.Flags().BoolVar(&fromAPI, "from-api", false, "show the CA of the running snag, read from its control API")
+	addClientFlags(cmd, &cf)
 	return cmd
 }
 
