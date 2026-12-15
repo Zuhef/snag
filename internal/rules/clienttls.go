@@ -2,6 +2,7 @@ package rules
 
 import (
 	"net"
+	"slices"
 	"strings"
 )
 
@@ -62,6 +63,11 @@ func numericLabel(l string) bool {
 	return l != "" && strings.Trim(l, "0123456789") == ""
 }
 
+// clientCertProtocols are the protocols whose proxies check client
+// certificates (tls.client_auth optional or require); the refusal on any
+// other protocol names them.
+var clientCertProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC}
+
 // validateClientTLS checks the client TLS fields of p's tls block, and
 // requires a tls block with cert_names when p terminates client TLS.
 func validateClientTLS(path string, p *ProxySpec, errs *ValidationErrors) {
@@ -94,15 +100,60 @@ func validateClientTLS(path string, p *ProxySpec, errs *ValidationErrors) {
 	if names {
 		validateCertNames(path, p, errs)
 	}
-	switch t.ClientAuth {
-	case "", ClientAuthNone:
-	case ClientAuthOptional, ClientAuthRequire:
-		errs.add(path+".client_auth", "optional and require are not supported yet: snag does not check client certificates (use none)")
-	default:
+	certs := t.ClientAuth == ClientAuthOptional || t.ClientAuth == ClientAuthRequire
+	if !certs && t.ClientAuth != "" && t.ClientAuth != ClientAuthNone {
 		errs.addf(path+".client_auth", "must be none, optional or require (got %q)", t.ClientAuth)
 	}
+	// clientCertField reports a client certificate field that cannot work
+	// on p, or pairing (when not "") if p could check certificates.
+	clientCertField := func(field, pairing string) {
+		switch {
+		case !slices.Contains(clientCertProtocols, p.Protocol):
+			protos := make([]string, len(clientCertProtocols))
+			for i, proto := range clientCertProtocols {
+				protos[i] = string(proto)
+			}
+			list := protos[len(protos)-1]
+			if len(protos) > 1 {
+				list = strings.Join(protos[:len(protos)-1], ", ") + " and " + list
+			}
+			errs.add(path+"."+field, "client certificates are checked only on "+list+" proxies")
+		case !p.TerminatesClientTLS():
+			notTerminating(path, field, p, errs)
+		case pairing != "":
+			errs.add(path+"."+field, pairing)
+		}
+	}
+	if certs {
+		pairing := ""
+		if t.ClientCAFile == "" {
+			pairing = t.ClientAuth + " needs client_ca_file (a PEM file of the CAs that sign client certificates)"
+		}
+		clientCertField("client_auth", pairing)
+	}
 	if t.ClientCAFile != "" {
-		errs.add(path+".client_ca_file", "client certificates are not supported yet (leave client_ca_file empty)")
+		pairing := ""
+		if t.ClientAuth == "" || t.ClientAuth == ClientAuthNone {
+			pairing = "needs client_auth: optional or require"
+		}
+		clientCertField("client_ca_file", pairing)
+	}
+}
+
+// notTerminating reports field, set on p's tls block while p does not
+// terminate client TLS, naming the terminate setting of p's protocol.
+func notTerminating(path, field string, p *ProxySpec, errs *ValidationErrors) {
+	switch {
+	case p.PG != nil && p.PG.ClientTLS == ClientTLSPassthrough:
+		errs.add(path+"."+field, "cannot be combined with pg.client_tls: passthrough")
+	case p.MySQL != nil && p.MySQL.ClientTLS == ClientTLSPassthrough:
+		errs.add(path+"."+field, "cannot be combined with mysql.client_tls: passthrough")
+	case p.Protocol == ProtocolPG:
+		errs.add(path+"."+field, "only valid with pg.client_tls: terminate")
+	case p.Protocol == ProtocolMySQL:
+		errs.add(path+"."+field, "only valid with mysql.client_tls: terminate")
+	default:
+		errs.add(path+"."+field, "only valid with tls.client: terminate")
 	}
 }
 
@@ -110,23 +161,9 @@ func validateClientTLS(path string, p *ProxySpec, errs *ValidationErrors) {
 func validateCertNames(path string, p *ProxySpec, errs *ValidationErrors) {
 	t := p.TLS
 	term := p.TerminatesClientTLS()
-	notTerm := func(field string) {
-		switch {
-		case p.PG != nil && p.PG.ClientTLS == ClientTLSPassthrough:
-			errs.add(path+"."+field, "cannot be combined with pg.client_tls: passthrough")
-		case p.MySQL != nil && p.MySQL.ClientTLS == ClientTLSPassthrough:
-			errs.add(path+"."+field, "cannot be combined with mysql.client_tls: passthrough")
-		case p.Protocol == ProtocolPG:
-			errs.add(path+"."+field, "only valid with pg.client_tls: terminate")
-		case p.Protocol == ProtocolMySQL:
-			errs.add(path+"."+field, "only valid with mysql.client_tls: terminate")
-		default:
-			errs.add(path+"."+field, "only valid with tls.client: terminate")
-		}
-	}
 	switch {
 	case len(t.CertNames) > 0 && !term:
-		notTerm("cert_names")
+		notTerminating(path, "cert_names", p, errs)
 	case len(t.CertNames) == 0 && term:
 		errs.add(path+".cert_names", "required when snag terminates client TLS")
 	case len(t.CertNames) > MaxCertNames:

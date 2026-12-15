@@ -104,7 +104,7 @@ Client commands take these flags:
 | 2 | The command line could not be parsed (unknown command or flag, wrong number of arguments, invalid value). `snag run` uses 125 instead. |
 | 121 | `snag run` only: the command exited 0 and the expectations were INCONCLUSIVE under the `fail` policy (the default). |
 | 122 | `snag run` only: the command exited 0 and at least one expectation FAILED. |
-| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, `--ca-permit` or `--ca-allow-real-names` without `--ephemeral-ca` or with a refused name, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written). |
+| 125 | `snag run` only: snag itself failed (an unknown or invalid flag, conflicting flags, `--ca-permit` or `--ca-allow-real-names` without `--ephemeral-ca` or with a refused name, no command to run, invalid config or `expect` block, a check a proxy cannot measure, a refused files root, a port in use, an enabled proxy that terminates client TLS without a usable local CA, a `tls.client_ca_file` that cannot be loaded, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written). |
 | other | `snag run` only: the exit status of the command it ran, or 128+N when that command was killed by signal N. `snag up` exits with 128+N when a second signal N interrupts its shutdown. |
 
 `snag run` emits 121 and 122 only when the command itself exited 0, so they
@@ -230,9 +230,9 @@ the upstream of a proxy that also has a mock block
 (`127.0.0.1:8000 +mock`, `api.internal:443 (tls) +mock`).
 
 `snag up` fails (exit 1) when the config is invalid, a listener cannot be
-bound, an enabled proxy that terminates client TLS has no usable local CA or a
-name the CA does not permit, or the API address is not loopback without
-`--allow-remote-api`:
+bound, an enabled proxy that terminates client TLS has no usable local CA, a
+name the CA does not permit or a `tls.client_ca_file` that cannot be loaded,
+or the API address is not loopback without `--allow-remote-api`:
 
 ```
 $ snag up --api 0.0.0.0:8475
@@ -576,7 +576,9 @@ examples/snag.yaml: ok (6 proxies, 11 rules)
 ## snag proxy
 
 Manage the proxies of a running snag. Every change is applied atomically.
-Only the affected listener restarts.
+Only the affected listener restarts, plus any proxy whose
+`tls.client_ca_file` changed on disk since it was built (see
+[CONFIG.md](CONFIG.md#proxies)).
 
 ### snag proxy add
 
@@ -605,8 +607,8 @@ request itself (404 until a route matches).
 | `--tls-insecure-skip-verify` | Do not verify the upstream certificate (dangerous). |
 | `--tls-client` | `terminate`: snag terminates the clients' TLS with a certificate from the local CA (`http`, `grpc` and `redis`). |
 | `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate` or `--pg-client-tls terminate`). |
-| `--tls-client-auth` | Client certificate check: `none`. `optional` and `require` are not supported yet and are refused. |
-| `--tls-client-ca-file` | PEM file of the CAs that sign client certificates; not supported yet and refused. |
+| `--tls-client-auth` | Client certificate check on `http` and `grpc` proxies with `--tls-client terminate`: `none` (default), `optional` (a client may send a certificate; one that is sent must be valid) or `require` (every client must send a valid one). `optional` and `require` need `--tls-client-ca-file`; proxies of other protocols refuse them. |
+| `--tls-client-ca-file` | PEM file of the CAs that sign client certificates (a regular file of at most 4 MiB with at least one certificate); needs `--tls-client-auth optional` or `require`. The snag server opens the path, so a relative path is relative to the directory `snag up` runs in, not to the CLI's; pass an absolute path. |
 | `--pg-client-tls` | pg only: `deny` (default), `passthrough` or `terminate` (snag terminates the clients' TLS after their SSLRequest; needs `--tls-cert-name` and a local CA). See [Postgres client TLS](CONFIG.md#postgres-client-tls). |
 | `--mysql-client-tls` | mysql only: `deny` (default) or `passthrough`. |
 
@@ -622,6 +624,8 @@ $ snag proxy add --name stub --protocol http --listen :18001 --mock
 added proxy stub (http) 127.0.0.1:18001 -> mock [listening]
 $ snag proxy add --name secure --protocol http --listen :18443 --upstream 127.0.0.1:8000 --tls-client terminate --tls-cert-name localhost --tls-cert-name 127.0.0.1
 added proxy secure (http) 127.0.0.1:18443 -> 127.0.0.1:8000 [listening]
+$ snag proxy add --name mtls --protocol http --listen :18444 --upstream 127.0.0.1:8000 --tls-client terminate --tls-cert-name localhost --tls-client-auth require --tls-client-ca-file "$PWD/client-ca.pem"
+added proxy mtls (http) 127.0.0.1:18444 -> 127.0.0.1:8000 [listening]
 ```
 
 The values are passed to the server unchanged, so a refused value fails
@@ -823,7 +827,9 @@ Manage the [mock routes](CONFIG.md#mock) of an http proxy in a running
 snag. A route answers matching requests itself instead of forwarding them;
 routes are tried in order, and the first enabled route whose match passes
 answers with its responses in order (the last one repeats). Changes take
-effect immediately and never restart the proxy.
+effect immediately and never restart the proxy (unless its
+`tls.client_ca_file` changed on disk; `snag mock reset` and `snag mock
+reload` never look at the file; see [CONFIG.md](CONFIG.md#proxies)).
 
 ```
 snag mock add (-f FILE | --name R [--method M] [--path GLOB] ...) [--before ROUTE]
@@ -1566,7 +1572,9 @@ snag import -f FILE
 ```
 
 Replace the whole running configuration with FILE (YAML or JSON; `-` reads
-stdin) in one step. Proxies whose spec did not change keep running. A seed
+stdin) in one step. Proxies whose spec did not change keep running, except
+a proxy whose `tls.client_ca_file` changed on disk since it was built: it
+is rebuilt, and its connections get 2 seconds to finish. A seed
 of 0 keeps the current seed. `api.listen` and `log.file` take effect only
 when snag restarts.
 

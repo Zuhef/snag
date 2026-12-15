@@ -116,8 +116,9 @@ Exit status, first match wins:
   125 when snag itself failed (invalid config or expect block, a check a
       proxy cannot measure, a refused files root, conflicting flags, a
       port in use, an enabled proxy that terminates client TLS without a
-      usable local CA, command not found, a --scenario that could not
-      start, a report or HAR file that could not be written);
+      usable local CA, a tls.client_ca_file that cannot be loaded,
+      command not found, a --scenario that could not start, a report or
+      HAR file that could not be written);
   the command's own status when it is not 0 (128+N when it was killed by
       signal N);
   122 when the command exited 0 and at least one expectation FAILED;

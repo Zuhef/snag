@@ -158,6 +158,8 @@ proxies:
       insecure_skip_verify: false
       client: ""        # http, grpc and redis: terminate
       cert_names: []
+      client_auth: ""    # with client: terminate: none (default), optional or require
+      client_ca_file: "" # with client_auth: optional or require
     pg: { client_tls: deny }
     mock: {}        # http only; see mock below
 ```
@@ -175,8 +177,10 @@ proxies:
 | `tls.server_name` | string | upstream host | Name to verify on the upstream certificate. |
 | `tls.ca_file` | path | system roots | PEM file with the CA certificates to trust (at most 4 MiB, at least one certificate). Must be a regular file or a symbolic link to one; a FIFO, device or socket is refused (on Unix the file is opened without waiting on a FIFO). |
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
-| `tls.client` | string | `""` | `terminate`: snag terminates the client's TLS on an `http`, `grpc` or `redis` proxy and presents a certificate for `tls.cert_names` issued by its local CA, so rules see the decrypted requests. The CA is the one `snag cert init` creates in `$XDG_STATE_HOME/snag/ca`, read when the proxy is built (at start, or when an API change adds or changes the proxy; proxies that do not terminate never read it). snag never creates a persistent CA (with `--ephemeral-ca`, `snag up` and `snag run` use one that lives only in memory instead; see [Ephemeral CA](../README.md#ephemeral-ca)): without one, with one it cannot load, or with a name outside the CA's permitted names, the proxy does not start (`proxy api: client TLS needs a local CA; run "snag cert init" ...`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. Each proxy's certificate is minted in memory, valid 7 days and renewed every 3; its state is the proxy's `status.tls` in the API. TLS 1.2 or later; ALPN `http/1.1` on `http` proxies (a client that offers only `h2` fails the handshake; one that offers no ALPN gets HTTP/1.1) and `h2` on `grpc` proxies; none on `redis` proxies. A `pg` proxy terminates client TLS with `pg.client_tls: terminate` instead (`tls.client` is refused there: `use pg.client_tls: terminate on pg proxies`), with ALPN `postgresql`; see [Postgres client TLS](#postgres-client-tls). A terminating `redis` proxy is TLS only, as a Redis `tls-port`: a plaintext client gets one `error` event (`not TLS`) and a close, with nothing written back. Its startup `redis_error` is sent inside TLS, after the handshake, and its 30 s handshake limit starts at the client's first byte, so a client that sends nothing stays connected, as on a plaintext `redis` proxy. Independent of `tls.upstream`, and allowed on a mock-only `http` proxy without an upstream. On an `http` proxy, `Strict-Transport-Security` and `Alt-Svc` are removed from upstream responses before rule actions run, so a browser does not pin the name to HTTPS or move to another protocol; a `set_headers` rule can still add them. A `drop` ends a TLS connection with a TCP reset and no TLS `close_notify`. A `truncate` without `fix_length` and an SSE `end: abort` deliver every byte up to the cut and then close the connection without a `close_notify`. A client that requires a `close_notify` (the `openssl s_client` tool, for example) reports a truncation; HTTP clients such as curl, Python and Go see the cut only through HTTP framing (`Content-Length`, or the missing final chunk), as on plaintext, so a close-delimited response (HTTP/1.0) reads as a clean end. A plaintext request on the TLS port whose first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO` gets `400 Bad Request` and one `error` event, as `net/http` decides; any other plaintext (for example `GET http://...`, `PUT http://...`, `DELETE` or `PATCH`) gets only the `error` event and a close. A connection that sends nothing and closes (a port probe, a health check), or sends nothing for 30 s while no L4 fault is active on it, produces no event. A client that sent part of a handshake and then closes gets one `error` event (`connection closed`); a handshake that does not finish within 30 s gets one (`timeout`). `max_conns`, `accept_delay` and `refuse` act at accept, before the handshake, so a client stalled in its handshake holds a `max_conns` slot for up to 30 s. `tls.client_auth` is written back as `none`; client certificates (`client_auth: optional` or `require`, `client_ca_file`) are not supported yet and are refused. See [L4 actions on TLS proxies](#l4-actions-on-tls-proxies). |
+| `tls.client` | string | `""` | `terminate`: snag terminates the client's TLS on an `http`, `grpc` or `redis` proxy and presents a certificate for `tls.cert_names` issued by its local CA, so rules see the decrypted requests. The CA is the one `snag cert init` creates in `$XDG_STATE_HOME/snag/ca`, read when the proxy is built (at start, when an API change adds or changes the proxy, or when it is rebuilt because its `tls.client_ca_file` changed; proxies that do not terminate never read it). snag never creates a persistent CA (with `--ephemeral-ca`, `snag up` and `snag run` use one that lives only in memory instead; see [Ephemeral CA](../README.md#ephemeral-ca)): without one, with one it cannot load, or with a name outside the CA's permitted names, the proxy does not start (`proxy api: client TLS needs a local CA; run "snag cert init" ...`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. Each proxy's certificate is minted in memory, valid 7 days and renewed every 3; its state is the proxy's `status.tls` in the API. TLS 1.2 or later; ALPN `http/1.1` on `http` proxies (a client that offers only `h2` fails the handshake; one that offers no ALPN gets HTTP/1.1) and `h2` on `grpc` proxies; none on `redis` proxies. A `pg` proxy terminates client TLS with `pg.client_tls: terminate` instead (`tls.client` is refused there: `use pg.client_tls: terminate on pg proxies`), with ALPN `postgresql`; see [Postgres client TLS](#postgres-client-tls). A terminating `redis` proxy is TLS only, as a Redis `tls-port`: a plaintext client gets one `error` event (`not TLS`) and a close, with nothing written back. Its startup `redis_error` is sent inside TLS, after the handshake, and its 30 s handshake limit starts at the client's first byte, so a client that sends nothing stays connected, as on a plaintext `redis` proxy. Independent of `tls.upstream`, and allowed on a mock-only `http` proxy without an upstream. On an `http` proxy, `Strict-Transport-Security` and `Alt-Svc` are removed from upstream responses before rule actions run, so a browser does not pin the name to HTTPS or move to another protocol; a `set_headers` rule can still add them. A `drop` ends a TLS connection with a TCP reset and no TLS `close_notify`. A `truncate` without `fix_length` and an SSE `end: abort` deliver every byte up to the cut and then close the connection without a `close_notify`. A client that requires a `close_notify` (the `openssl s_client` tool, for example) reports a truncation; HTTP clients such as curl, Python and Go see the cut only through HTTP framing (`Content-Length`, or the missing final chunk), as on plaintext, so a close-delimited response (HTTP/1.0) reads as a clean end. A plaintext request on the TLS port whose first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO` gets `400 Bad Request` and one `error` event, as `net/http` decides; any other plaintext (for example `GET http://...`, `PUT http://...`, `DELETE` or `PATCH`) gets only the `error` event and a close. A connection that sends nothing and closes (a port probe, a health check), or sends nothing for 30 s while no L4 fault is active on it, produces no event. A client that sent part of a handshake and then closes gets one `error` event (`connection closed`); a handshake that does not finish within 30 s gets one (`timeout`). `max_conns`, `accept_delay` and `refuse` act at accept, before the handshake, so a client stalled in its handshake holds a `max_conns` slot for up to 30 s. `tls.client_auth` is written back as `none` unless set; client certificates are set with `tls.client_auth` and `tls.client_ca_file` (below). See [L4 actions on TLS proxies](#l4-actions-on-tls-proxies). |
 | `tls.cert_names` | list of strings | required with `tls.client: terminate` or `pg.client_tls: terminate` | The DNS names and IP addresses the certificate is issued for, at most 16. DNS names are lower-cased; IP addresses are written in canonical form (`0:0::1` becomes `::1`, an IPv4-mapped IPv6 address becomes IPv4). No wildcards (list each name), no trailing dot, no IP zone (`%`), no brackets, no unspecified address (`0.0.0.0`, `::`), no numeric last label (`127.1`); each name at most 253 bytes, labels of 1 to 63 letters, digits and hyphens that do not start or end with a hyphen. A name repeated after normalization is an error, never dropped. On an `http` proxy a request over TLS whose `Host` (port stripped, case ignored) equals one of the DNS names passes the DNS-rebinding guard (see `allow_remote`); the other rules of that guard are unchanged, so name such proxies with `*.localhost` or `*.test` names that you map to 127.0.0.1 yourself. |
+| `tls.client_auth` | string | `none` with `tls.client: terminate`, else `""` | `http` and `grpc` proxies with `tls.client: terminate` (other protocols refuse `optional` and `require`). `none`: no client certificate is asked for. `optional`: snag asks for a client certificate; a client that sends none is served, one that sends a certificate is served only if it is valid. `require`: every client must send a valid certificate. Valid means signed by a CA in `tls.client_ca_file`, not expired, and with the `clientAuth` extended key usage (or no extended key usage at all); Go's TLS library checks it, snag adds no checks of its own. `optional` and `require` need `tls.client_ca_file`. A refused client gets a TLS alert, and snag logs one `error` event, `client TLS handshake failed: client certificate required` (no certificate under `require`) or `client certificate not trusted` (a certificate that does not verify against `tls.client_ca_file`: signed by another CA, expired, or without the `clientAuth` usage); other refusals, such as a certificate sent without its private key or one that cannot be parsed, are `other`. The events of a connection with a verified certificate carry `tls.client_cert`, the SHA-256 (lowercase hex) of the client's certificate; it is absent when no certificate was verified. The proxy's `status.tls.client_auth` shows the mode. |
+| `tls.client_ca_file` | path | `""` | PEM file of the CAs that sign client certificates; needs `tls.client_auth: optional` or `require`. The snag server opens the path, so a relative path is relative to the directory `snag up` runs in; give an absolute path. At most 4 MiB, at least one certificate, and at most 63 KiB of CA names (each CA's subject plus 2 bytes; the server sends them all in its certificate request, which TLS limits to 64 KiB); must be a regular file or a symbolic link to one (a FIFO, device or socket is refused, and on Unix the file is opened without waiting on a FIFO). Read when the proxy is built; a file snag cannot load stops the proxy from starting with an error that names the field and the path, never the file's contents (`proxy web: tls.client_ca_file: open <path>: no such file or directory`, `proxy web: tls.client_ca_file: <path>: not a regular file`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. After editing `client_ca_file`, re-apply the config (`snag import`, `PUT /v1/config`) or restart: every config write through the API or CLI (an import, or adding, changing or removing a proxy, rule, mock route, capture or scenario, or the `retry_after` block) compares the file's identity (device and inode on Unix, size and modification time) with the one read at build time and rebuilds the proxy when it differs, which closes the proxy's open connections after 2 seconds and invalidates its earlier TLS sessions. Without such a write nothing happens; `snag reset`, panic on or off (also when its time runs out), starting or stopping a scenario or moving it to its next step, `snag mock reset`, `snag mock reload`, `snag capture clear` and a rule expiring do not look at the file (they neither pick up an edit nor fail while it is missing). A rewrite that keeps the inode, the size and the modification time (a copy that preserves the source file's time, or a tool that sets fixed times) is not noticed, and neither is a change of permissions alone; writing a new file and renaming it over the old one is noticed unless the file system gives the new file the old one's inode number, size and modification time (possible after two replacements between re-applies with a tool that sets fixed times). While the file is missing, or replaced by one snag cannot load, every config write that keeps a proxy naming it enabled fails with that error (the API answers 409), a rule write included; restore the file, or disable or remove every proxy that names it in one change (`snag import` or `PUT /v1/config`), since `snag proxy disable` changes one proxy at a time and each change fails while another enabled proxy still names the file. The running proxy keeps the CAs it loaded. |
 | `mock` | object | absent | `http` proxies only: routes the proxy answers itself instead of forwarding. See [mock](#mock). |
 | `pg.client_tls` | string | `deny` | `pg` proxies only: `deny`, `passthrough` or `terminate`. See [Postgres client TLS](#postgres-client-tls). |
 | `mysql.client_tls` | string | `deny` | `mysql` proxies only. `deny`: the server's greeting is passed on without the TLS capability, so the session is plaintext between client and snag and statements can be inspected; a client that asks for TLS anyway is refused. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
@@ -184,8 +188,8 @@ proxies:
 Validation:
 
 - `tls.server_name`, `tls.ca_file` and `tls.insecure_skip_verify` need
-  `tls.upstream: true`. The client fields (`tls.client`, `tls.cert_names`)
-  do not.
+  `tls.upstream: true`. The client fields (`tls.client`, `tls.cert_names`,
+  `tls.client_auth`, `tls.client_ca_file`) do not.
 - An empty `upstream` is `upstream: required` unless the proxy is `http`
   and has a `mock` block; such a proxy may not set `tls.upstream`,
   `tls.server_name`, `tls.ca_file` or `tls.insecure_skip_verify`
@@ -204,6 +208,15 @@ Validation:
   valid with them (`cannot be combined with pg.client_tls: passthrough` on
   a `pg` passthrough proxy, `only valid with pg.client_tls: terminate` on
   a `pg` deny proxy, likewise for `mysql`).
+- `tls.client_auth` must be `none`, `optional` or `require` (`must be
+  none, optional or require`). `optional` and `require` need
+  `tls.client_ca_file` (`tls.client_auth: require needs client_ca_file (a
+  PEM file of the CAs that sign client certificates)`), and
+  `tls.client_ca_file` needs one of them (`tls.client_ca_file: needs
+  client_auth: optional or require`). On a proxy that does not terminate
+  client TLS both are `only valid with tls.client: terminate`; on `pg`,
+  `redis`, `mysql` and `tcp` proxies, also ones that terminate, both are
+  `client certificates are checked only on http and grpc proxies`.
 - `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
   be combined with `tls.upstream: true`.
 - `mysql` is only valid on `protocol: mysql`. `mysql.client_tls:
@@ -227,7 +240,9 @@ Validation:
 
 Changing a proxy at runtime restarts only that proxy's listener. Its
 in-flight connections get 2 seconds to finish. Changing rules, or only a
-proxy's `mock` block, never restarts a listener. Adding or removing the
+proxy's `mock` block, never restarts a listener, except that a config
+write rebuilds a proxy whose `tls.client_ca_file` changed on disk since
+it was built (see `tls.client_ca_file` above). Adding or removing the
 upstream of a mocked proxy is a proxy change and restarts it.
 
 In a container (the image, or `modules/snagtc` in Go tests), a proxy
@@ -510,7 +525,8 @@ its `Content-Type` and `nosniff` header are restored if a rule's
   [Retry-After checker](#retry_after) like an upstream response.
 
 Editing a `mock` block never restarts the proxy's listener, so open
-connections are kept. A `body_file` is
+connections are kept (unless its `tls.client_ca_file` changed on disk;
+see [Proxies](#proxies)). A `body_file` is
 read when the config is loaded and again only when a commit adds a route
 that names it or changes the `responses` of such a route; toggling,
 rematching, moving or deleting a route, and re-sending an identical block,
@@ -1569,7 +1585,8 @@ retry_after:
 | `refault` | bool | `false` | `true` needs `source: injected` (`retry_after.refault: requires source: injected`), so a misbehaving upstream can never make snag inject faults. |
 
 `GET /v1/config` shows the defaults filled in; `GET`→`PUT`→`GET` returns
-the same document. Changing the block never restarts a listener.
+the same document. Changing the block never restarts a listener (except
+a proxy whose `tls.client_ca_file` changed on disk; see [Proxies](#proxies)).
 
 **The route key.** Local clients all come from 127.0.0.1, so a client is
 not told apart by its address. The key is the proxy, the HTTP method and
@@ -2080,7 +2097,8 @@ recorded with its `101` and headers, `_snag.upgraded`, no body, and a
 time that covers the whole tunnel.
 
 **Changing captures.** Adding, changing or removing captures never
-restarts a listener. A change that hides more than before (a `redact`
+restarts a listener (except a proxy whose `tls.client_ca_file` changed on
+disk; see [Proxies](#proxies)). A change that hides more than before (a `redact`
 name added, `bodies` turned off, `max_body_bytes` lowered while `bodies`
 is on) clears that capture's entries, so nothing recorded under the
 looser settings is kept. A change that hides less keeps them, and lower
@@ -2453,6 +2471,7 @@ snag does not read `OTEL_*` environment variables, and the command of
 | `slicer.avg_bytes` | 1..1,048,576 |
 | `max_conns` | 0..1,000,000 |
 | `tls.cert_names` | 16 names per proxy, 253 bytes per name |
+| `tls.ca_file`, `tls.client_ca_file` | 4 MiB, regular file, at least one certificate; for `tls.client_ca_file` also 63 KiB of CA names (subjects plus 2 bytes each) |
 | `abort.body` | 1 MiB |
 | `abort.message`, `pg_error.message` | 4096 bytes |
 | `ttl` | 10ms..168h |

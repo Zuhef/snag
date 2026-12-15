@@ -599,7 +599,11 @@ func (e *Engine) emitConfig(detail string, expired []string) {
 // port freed by this very Apply can touch running proxies.
 //
 // Proxy specs are compared deeply after defaults, an absent tls or pg
-// block counting as equal to an empty one, and mock blocks ignored.
+// block counting as equal to an empty one, and mock blocks ignored. A
+// running proxy whose tls.client_ca_file was replaced or edited since it
+// was built (or can no longer be stat'ed) counts as changed, so an Apply
+// of the same config rebuilds it, or fails while the file is unusable;
+// rule expiry and mock reloads do not look at the file.
 //
 // mut may run more than once, as on ApplyReport.
 func (e *Engine) Apply(mut func(c *rules.Config) error) (uint64, error) {
@@ -741,7 +745,7 @@ func (e *Engine) applyLocked(mut func(c *rules.Config) error, kind string, now t
 	}
 	var started, stopped []string
 	if e.started {
-		started, stopped, err = e.reconcile(cur, next, commit)
+		started, stopped, err = e.reconcile(cur, next, commit, kind == commitApply)
 		if err != nil {
 			return ApplyResult{}, err
 		}
@@ -821,19 +825,29 @@ func listenPort(addr string) string {
 }
 
 // reconcile moves the running proxies from cur to next and calls commit
-// (which publishes next) once every new listener is bound. The caller
-// holds e.mu.
-func (e *Engine) reconcile(cur, next *rules.Config, commit func()) (started, stopped []string, err error) {
+// (which publishes next) once every new listener is bound. With
+// recheckCA, a running proxy whose tls.client_ca_file was replaced or
+// edited since it was built counts as changed, so applying the same
+// config again picks the new file up. The caller holds e.mu.
+func (e *Engine) reconcile(cur, next *rules.Config, commit func(), recheckCA bool) (started, stopped []string, err error) {
 	oldSpecs := map[string]rules.ProxySpec{}
 	for _, s := range cur.Proxies {
 		oldSpecs[s.Name] = s
+	}
+	caChanged := map[string]bool{}
+	if recheckCA {
+		for _, s := range next.Proxies {
+			if old, ok := oldSpecs[s.Name]; ok && specEqual(old, s) && e.mgr.ClientCAChanged(s.Name) {
+				caChanged[s.Name] = true
+			}
+		}
 	}
 	newNames := map[string]bool{}
 	var toStart []rules.ProxySpec
 	for _, s := range next.Proxies {
 		newNames[s.Name] = true
 		old, existed := oldSpecs[s.Name]
-		if existed && specEqual(old, s) {
+		if existed && specEqual(old, s) && !caChanged[s.Name] {
 			continue
 		}
 		if s.Enabled {
@@ -847,7 +861,7 @@ func (e *Engine) reconcile(cur, next *rules.Config, commit func()) (started, sto
 		if !changed {
 			for _, n := range next.Proxies {
 				if n.Name == s.Name {
-					changed = !specEqual(s, n)
+					changed = !specEqual(s, n) || caChanged[n.Name]
 					break
 				}
 			}

@@ -29,6 +29,9 @@ func TestClientTLSValid(t *testing.T) {
 		"http":           tlsProxy("http", ", tls: {client: terminate, cert_names: [api.localhost, localhost, 127.0.0.1, '::1']}"),
 		"http upstream":  tlsProxy("http", ", tls: {upstream: true, server_name: api.internal, client: terminate, cert_names: [localhost]}"),
 		"grpc":           tlsProxy("grpc", ", tls: {client: terminate, cert_names: [localhost], client_auth: none}"),
+		"http optional":  tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional, client_ca_file: ca.pem}"),
+		"grpc require":   tlsProxy("grpc", ", tls: {client: terminate, cert_names: [localhost], client_auth: require, client_ca_file: /etc/snag/client-ca.pem}"),
+		"mock require":   "proxies: [{name: a, protocol: http, listen: '127.0.0.1:1', tls: {client: terminate, cert_names: [localhost], client_auth: require, client_ca_file: ca.pem}, mock: {}}]",
 		"remote":         "proxies: [{name: a, protocol: http, listen: '0.0.0.0:1', allow_remote: true, upstream: 'a:1', tls: {client: terminate, cert_names: [x.test]}}]",
 		"16 names":       tlsProxy("http", ", tls: {client: terminate, cert_names: ["+names(16)+"]}"),
 		"253 bytes":      tlsProxy("http", ", tls: {client: terminate, cert_names: ["+longName(253)+"]}"),
@@ -119,11 +122,26 @@ func TestClientTLSInvalid(t *testing.T) {
 		{"dup v6", tlsProxy("http", term("a.test, '::1', '0:0::1'")), cn + "[2]", "duplicate of cert_names[1]"},
 		{"dup mapped", tlsProxy("http", term("127.0.0.1, '::ffff:127.0.0.1'")), cn + "[1]", "duplicate of cert_names[0]"},
 		{"client_auth value", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: always}"), "proxies[0].tls.client_auth", `must be none, optional or require (got "always")`},
-		{"client_auth optional", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional}"), "proxies[0].tls.client_auth", "optional and require are not supported yet"},
-		{"client_auth require", tlsProxy("grpc", ", tls: {client: terminate, cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "not supported yet"},
-		{"client_auth not terminating", tlsProxy("http", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "not supported yet"},
-		{"client_ca_file", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are not supported yet"},
-		{"client_ca_file alone", tlsProxy("tcp", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "not supported yet"},
+		{"client_auth bad value with file", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: Require, client_ca_file: ca.pem}"), "proxies[0].tls.client_auth", `must be none, optional or require (got "Require")`},
+		{"optional without file", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional}"), "proxies[0].tls.client_auth", "optional needs client_ca_file (a PEM file of the CAs that sign client certificates)"},
+		{"require without file", tlsProxy("grpc", ", tls: {client: terminate, cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "require needs client_ca_file"},
+		{"file without client_auth", tlsProxy("http", ", tls: {client: terminate, cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "needs client_auth: optional or require"},
+		{"file with none", tlsProxy("grpc", ", tls: {client: terminate, cert_names: [localhost], client_auth: none, client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "needs client_auth: optional or require"},
+		{"client_auth not terminating", tlsProxy("http", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "only valid with tls.client: terminate"},
+		{"client_auth not terminating grpc", tlsProxy("grpc", ", tls: {upstream: true, client_auth: optional}"), "proxies[0].tls.client_auth", "only valid with tls.client: terminate"},
+		{"file not terminating", tlsProxy("http", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "only valid with tls.client: terminate"},
+		{"client_auth on pg", tlsProxy("pg", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth on pg passthrough", tlsProxy("pg", ", pg: {client_tls: passthrough}, tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth on redis", tlsProxy("redis", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth on mysql", tlsProxy("mysql", ", tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"file on pg", tlsProxy("pg", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
+		{"file on redis", tlsProxy("redis", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
+		{"file on tcp", tlsProxy("tcp", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
+		// A terminating pg proxy also takes plaintext clients, so a client
+		// certificate check there could be skipped by not asking for TLS.
+		{"client_auth on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"file on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth on redis terminate", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
 	}
 	for _, c := range cases {
 		_, err := Load([]byte(c.doc))
@@ -172,6 +190,12 @@ func TestClientTLSIndependentErrors(t *testing.T) {
 			[]string{"proxies[0].tls.cert_names", "proxies[0].tls.client_auth"}},
 		"pg terminate ca file": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem, client_auth: optional}"),
 			[]string{"proxies[0].tls.client_ca_file", "proxies[0].tls.client_auth"}},
+		"pg both fields": {tlsProxy("pg", ", tls: {client_auth: require, client_ca_file: ca.pem}"),
+			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
+		"not terminating both": {tlsProxy("http", ", tls: {client_auth: optional, client_ca_file: ca.pem}"),
+			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
+		"redis terminate both": {tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: require, client_ca_file: ca.pem}"),
+			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
 	} {
 		_, err := Load([]byte(c.doc))
 		if err == nil {
@@ -248,10 +272,11 @@ proxies:
       server_name: api.internal
       client: terminate
       cert_names: [API.localhost, localhost, 127.0.0.1, "0:0::1"]
-  - {name: orders, protocol: grpc, listen: '127.0.0.1:19443', upstream: '127.0.0.1:9090', tls: {client: terminate, cert_names: [localhost], client_auth: none}}
+  - {name: orders, protocol: grpc, listen: '127.0.0.1:19443', upstream: '127.0.0.1:9090', tls: {client: terminate, cert_names: [localhost], client_auth: require, client_ca_file: client-ca.pem}}
+  - {name: maybe, protocol: http, listen: '127.0.0.1:18446', upstream: 'a:1', tls: {client: terminate, cert_names: [localhost], client_auth: optional, client_ca_file: /etc/ca.pem}}
   - {name: mocked, protocol: http, listen: '127.0.0.1:18444', tls: {client: terminate, cert_names: [mock.test]}, mock: {}}
   - {name: plain, protocol: tcp, listen: '127.0.0.1:18445', upstream: 'a:1', tls: {client_auth: none, cert_names: []}}
-  - {name: db, protocol: pg, listen: '127.0.0.1:18446', upstream: 'a:5432', pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [DB.localhost]}}
+  - {name: db, protocol: pg, listen: '127.0.0.1:18447', upstream: 'a:5432', pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [DB.localhost]}}
 `
 
 func TestClientTLSRoundTrip(t *testing.T) {
@@ -262,8 +287,8 @@ func TestClientTLSRoundTrip(t *testing.T) {
 	if got := c1.Proxies[0].TLS; !reflect.DeepEqual(got.CertNames, []string{"api.localhost", "localhost", "127.0.0.1", "::1"}) || got.ClientAuth != ClientAuthNone {
 		t.Fatalf("api tls %+v", *got)
 	}
-	if c1.Proxies[3].TLS == nil || !reflect.DeepEqual(*c1.Proxies[3].TLS, TLSSpec{}) {
-		t.Fatalf("plain tls %+v", c1.Proxies[3].TLS)
+	if c1.Proxies[4].TLS == nil || !reflect.DeepEqual(*c1.Proxies[4].TLS, TLSSpec{}) {
+		t.Fatalf("plain tls %+v", c1.Proxies[4].TLS)
 	}
 	out, err := c1.MarshalYAML()
 	if err != nil {
@@ -281,6 +306,7 @@ func TestClientTLSRoundTrip(t *testing.T) {
 		`"tls":{"upstream":true,"server_name":"api.internal","client":"terminate","cert_names":["api.localhost","localhost","127.0.0.1","::1"],"client_auth":"none"}`,
 		`"tls":{"client":"terminate","cert_names":["mock.test"],"client_auth":"none"}`,
 		`"tls":{"upstream":true,"cert_names":["db.localhost"],"client_auth":"none"},"pg":{"client_tls":"terminate"}`,
+		`"tls":{"client":"terminate","cert_names":["localhost"],"client_auth":"require","client_ca_file":"client-ca.pem"}`,
 	} {
 		if !strings.Contains(string(j), s) {
 			t.Errorf("JSON lacks %s:\n%s", s, j)
@@ -448,4 +474,26 @@ func FuzzCertName(f *testing.F) {
 			t.Fatalf("Permits(%q) = %v but Verify: %v", n, got, verr)
 		}
 	})
+}
+
+// TestClientCertRefusalFollowsList: the refusal on other protocols names
+// exactly the protocols in clientCertProtocols.
+func TestClientCertRefusalFollowsList(t *testing.T) {
+	defer func(l []Protocol) { clientCertProtocols = l }(clientCertProtocols)
+	for _, c := range []struct {
+		list []Protocol
+		want string
+	}{
+		{[]Protocol{ProtocolHTTP}, "http"},
+		{[]Protocol{ProtocolHTTP, ProtocolGRPC}, "http and grpc"},
+		{[]Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG}, "http, grpc and pg"},
+	} {
+		clientCertProtocols = c.list
+		p := ProxySpec{Name: "r", Protocol: ProtocolRedis, TLS: &TLSSpec{ClientCAFile: "ca.pem"}}
+		var errs ValidationErrors
+		validateClientTLS("proxies[0]", &p, &errs)
+		if got := errs.Error(); !strings.Contains(got, "client certificates are checked only on "+c.want+" proxies") {
+			t.Errorf("%v: %q", c.list, got)
+		}
+	}
 }

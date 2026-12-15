@@ -154,8 +154,9 @@ func newImportCmd(cf *clientFlags) *cobra.Command {
 		Use:   "import -f FILE",
 		Short: "Replace the running configuration (YAML or JSON) atomically",
 		Long: `Replace the whole running configuration with FILE in one step. Proxies
-whose spec did not change keep running; a seed of 0 keeps the current seed;
-api.listen and log.file take effect only when snag restarts.
+whose spec did not change keep running (except a proxy whose
+tls.client_ca_file changed on disk: it is rebuilt); a seed of 0 keeps the
+current seed; api.listen and log.file take effect only when snag restarts.
 
 An exported configuration is a snapshot: rules whose expires_at has passed
 by the time it is imported are dropped and listed as expired.`,

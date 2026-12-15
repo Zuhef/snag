@@ -128,7 +128,9 @@ statement fingerprint, or Redis command) or per client connection.
 atomically. A rule change never touches a listener or drops a connection.
 A proxy change restarts only that proxy's listener, and its in-flight
 connections get 2 seconds to finish; a change to its mock routes alone
-never restarts it. Changing a connection-level rule
+never restarts it. The one exception: a config write also rebuilds a
+proxy whose `tls.client_ca_file` changed on disk since it was built (see
+[Client certificates](#client-certificates-mtls)). Changing a connection-level rule
 (`latency`, `profile`, ...) also reshapes connections that are already open,
 so pooled connections see it too.
 
@@ -888,7 +890,9 @@ at snag](#pointing-an-application-at-snag). You create that CA once
 that lives only in memory (see [Ephemeral CA](#ephemeral-ca)); snag
 never creates a persistent CA by itself and never installs one
 anywhere. Upstream TLS (`tls.upstream`) is independent: either leg,
-both or neither can use TLS.
+both or neither can use TLS. An `http` or `grpc` proxy that terminates
+TLS can also ask clients for certificates (mTLS); see [Client
+certificates](#client-certificates-mtls) below.
 
 Quick start:
 
@@ -923,7 +927,8 @@ temporary copy of the in-memory root, removed when `snag run` exits.
 What snag does with the CA:
 
 - It reads the CA when a proxy that terminates TLS is built: at start,
-  or when such a proxy is added or changed through the API or the CLI.
+  when such a proxy is added or changed through the API or the CLI, or
+  when it is rebuilt because its `tls.client_ca_file` changed.
   Proxies that do not terminate TLS, and disabled ones, never read it.
   Without a CA, `snag up` and `snag run` do not start when an enabled
   proxy terminates TLS, and an API change is refused with 409:
@@ -988,16 +993,17 @@ rules:
       - set_headers: { request: { X-Forwarded-Proto: https } }
 ```
 
-**Events.** Every `pass` and `fault` event of a request or Redis command
-over TLS carries `tls` (`version`, `alpn`, `sni`). A failed handshake is
-one `error` event with a fixed class instead of the TLS library's text,
-for example `client TLS handshake failed: client rejected the
-certificate (does it trust the snag CA?) (sni=localhost)` for a client
-that does not trust the root; a connection that sends nothing and closes
-(a port probe, a health check) produces none. Handshake failures count
-in the proxy's `errors`, never as requests. A plain `http://` request to
-the TLS port gets `400 Bad Request` (see
-[CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
+**Events.** Every `pass` and `fault` event of a request, Redis command or
+Postgres statement over TLS carries `tls` (`version`, `alpn`, `sni`, and
+`client_cert` for a verified client certificate on `http` and `grpc`
+proxies). A failed handshake is one `error` event with a fixed class
+instead of the TLS library's text, for example `client TLS handshake
+failed: client rejected the certificate (does it trust the snag CA?)
+(sni=localhost)` for a client that does not trust the root; a connection
+that sends nothing and closes (a port probe, a health check) produces
+none. Handshake failures count in the proxy's `errors`, never as
+requests. A plain `http://` request to the TLS port gets `400 Bad
+Request` (see [CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
 
 **Connection actions see ciphertext.** `latency`, `bandwidth`, `stall`
 and the other connection actions act below TLS, and the handshake runs
@@ -1008,6 +1014,70 @@ byte got through: a stall that holds it keeps the connection open with
 no `timeout` event), and `corrupt_bytes` breaks the TLS session instead
 of corrupting the payload. [CONFIG.md](docs/CONFIG.md#l4-actions-on-tls-proxies)
 has the timings, including those of `bandwidth`.
+
+### Client certificates (mTLS)
+
+A terminating `http` or `grpc` proxy can also check client
+certificates. Give it the CAs that sign them in `client_ca_file`, a PEM
+file, and choose `client_auth`:
+
+- `none` (the default): no client certificate is asked for.
+- `optional`: a client that sends no certificate is served; one that
+  sends a certificate is served only if it is valid.
+- `require`: every client must send a valid certificate.
+
+```yaml
+proxies:
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18443
+    upstream: 127.0.0.1:8000
+    tls:
+      client: terminate
+      cert_names: [localhost]
+      client_auth: require
+      client_ca_file: /path/to/client-ca.pem
+```
+
+```sh
+curl --cacert ~/.local/state/snag/ca/root.pem \
+  --cert client.crt --key client.key https://localhost:18443/
+```
+
+A valid certificate is signed by a CA in `client_ca_file`, is not
+expired, and allows the `clientAuth` usage; Go's TLS library checks it,
+and snag adds no checks of its own. A client with no certificate (under
+`require`) or with one snag does not accept gets a TLS alert and no
+response. Over TLS 1.3, curl without `--cert` reports:
+
+```
+curl: (56) OpenSSL SSL_read: OpenSSL/3.0.13: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0
+```
+
+snag logs one `error` event per refused handshake, `client TLS handshake
+failed: client certificate required (sni=localhost)` or `... client
+certificate not trusted (sni=localhost)` for a certificate that does not
+verify; a certificate sent without its private key, or one that cannot
+be parsed, is `... other`. The `pass` and `fault` events
+of a connection with a verified certificate carry `tls.client_cert`, the
+SHA-256 of the client's certificate, and the proxy's `status.tls` shows
+`client_auth`. On the command line, `snag proxy add` takes
+`--tls-client-auth` and `--tls-client-ca-file`.
+
+snag reads `client_ca_file` when the proxy is built; the snag server
+opens the path, so give an absolute one. After editing it, re-apply the
+config (`snag import`, `PUT /v1/config`) or restart. Every config write
+through the API or CLI (an import, or adding, changing or removing a
+proxy, rule, mock route, capture or scenario, or the `retry_after`
+block) checks the file: when it changed, snag rebuilds that proxy (its
+connections get 2 seconds to finish), which no longer accepts TLS
+sessions from before. `snag reset`, panic on or off (also when its time
+runs out), starting or stopping a scenario or moving it to its next
+step, `snag mock reset`, `snag mock reload`, `snag capture clear` and a
+rule expiring do not look at the file. The file must be a regular file
+of at most 4 MiB with at least one certificate, and the names of its CAs
+must fit in a TLS certificate request (63 KiB; see
+[CONFIG.md](docs/CONFIG.md#proxies)).
 
 ## CI: snag run
 
@@ -1029,7 +1099,7 @@ Exit status of `snag run`:
 |---|---|
 | the command's status | the command ran; snag passes its exit code through |
 | 128+N | the command was killed by signal N (for example 143 for SIGTERM), or snag got signal N after the command exited and had not finished writing the reports 2 seconds later |
-| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`, `--ca-permit`/`--ca-allow-real-names` without `--ephemeral-ca` or with a refused name), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, an enabled proxy that terminates client TLS without a usable local CA, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written |
+| 125 | snag itself failed: an invalid `snag run` command line (unknown flag, no command to run, `--no-expect` with `--fail-unfired` or `--inconclusive`, `--ca-permit`/`--ca-allow-real-names` without `--ephemeral-ca` or with a refused name), invalid config, an invalid `expect` block, an `expect` check that a proxy of the config cannot measure, a listen port in use, an enabled proxy that terminates client TLS without a usable local CA, a `tls.client_ca_file` that cannot be loaded, command not found, the temporary root file of `--ephemeral-ca` or a report or `--har` file that could not be written |
 | 122 | the command exited 0, but at least one expectation FAILED |
 | 121 | the command exited 0, but the expectations were INCONCLUSIVE (too little traffic to decide) and the inconclusive policy (`expect.inconclusive` or `--inconclusive`) is `fail` (the default) |
 
@@ -2259,6 +2329,33 @@ hosts, so its control API is locked to the local user by default.
     are taken as the start of the TLS handshake, which then fails. The
     session after the handshake is read only through TLS, so plaintext
     injected ahead of the handshake is never taken as encrypted data.
+  - On `http` and `grpc` proxies, client certificates
+    (`tls.client_auth: optional` or `require`) are checked by Go's TLS
+    library alone: `require` uses `RequireAndVerifyClientCert` and
+    `optional` uses `VerifyClientCertIfGiven`, against the CAs in
+    `tls.client_ca_file` only (never the system roots). Go also checks
+    the `clientAuth` extended key usage and the validity period. snag
+    adds no verification code of its own: no custom
+    `VerifyPeerCertificate` or `VerifyConnection`. On these proxies every
+    connection goes through the handshake, so no request reaches the
+    rules or the upstream without the check. Edits to `client_ca_file`
+    take effect at the next config write through the API or CLI
+    (re-importing the same config is enough) or at restart: snag compares
+    the file's identity and rebuilds the proxy when it changed.
+    `snag reset`, panic on or off (also when its time runs out), starting
+    or stopping a scenario or moving it to its next step,
+    `snag mock reset`, `snag mock reload`, `snag capture clear` and a
+    rule expiring do not look at the file, so they neither pick up an
+    edit nor fail while the file is missing. The rebuilt proxy has new
+    session-ticket keys, so a client cannot resume a TLS session from
+    before the rebuild to skip the new check. Other protocols refuse
+    client certificates for now.
+  - `tls.client_ca_file` is read without blocking (a FIFO is refused
+    rather than waited on), must be a regular file of at most 4 MiB, and
+    the names of its CAs must fit in one TLS certificate request
+    (63 KiB), so a path to a pipe or a huge file cannot stall or exhaust
+    a config change, and a file the proxy could not use is refused when
+    the proxy is built.
   - Proxy certificates and their keys live in memory only and are valid
     for 7 days.
 - **Upstream TLS** verifies certificates by default (system roots, or
@@ -2653,6 +2750,9 @@ loopback API instead.
   but they take effect only when snag is started again with a config that
   contains them (snag does not write its config to disk; use
   `snag export -o FILE` first).
+- On every protocol, edits to the upstream `tls.ca_file` take effect only
+  when the proxy's spec changes, when the proxy is rebuilt because its
+  `tls.client_ca_file` changed, or at restart.
 - A proxy that is not running although its spec did not change (for
   example one that could not be restarted after a failed apply) is not
   retried by later applies. Disable and enable it
@@ -2768,6 +2868,34 @@ loopback API instead.
 - Handshake bytes, ciphertext and certificate serials are random, so a
   fixed `seed` reproduces which bytes a connection action hits but not
   which TLS record they belong to.
+- Client certificates (`tls.client_auth: optional` or `require`) are
+  checked on `http` and `grpc` proxies only for now; proxies of every
+  other protocol (`pg`, `redis`, `mysql`, `tcp`) refuse them.
+- Edits to `tls.client_ca_file` take effect at the next config write
+  through the API or CLI (re-importing the same config with `snag
+  import` or `PUT /v1/config` is enough) or at restart, never by
+  themselves. `snag reset`, panic on or off (also when its time runs
+  out), starting or stopping a scenario or moving it to its next step,
+  `snag mock reset`, `snag mock reload`, `snag capture clear` and a rule
+  expiring do not look at the file: they neither pick up an edit nor
+  fail while it is missing. snag compares the file's device and inode
+  (on Unix), size and modification time, so a rewrite that keeps the
+  inode and the size and lands within the file system's timestamp
+  granularity of the previous write, or keeps the old modification time
+  (a copy that preserves the source file's time, a tool that sets fixed
+  times), is not noticed, and neither is a change of permissions alone.
+  Writing a new file and renaming it over the old one is noticed unless
+  the file system gives the new file the old one's inode number, size
+  and modification time, which can happen after two replacements between
+  re-applies with a tool that sets fixed times. The rebuild that picks
+  up an edit closes the proxy's open connections after 2 seconds. While
+  the file is missing, or replaced by one snag cannot load, every config
+  write that keeps a proxy naming it enabled fails (the API answers
+  409), a rule write included; restore the file, or disable or remove
+  every proxy that names it in one change (`snag import` or `PUT
+  /v1/config` of a config where they are all disabled or removed): `snag
+  proxy disable` changes one proxy at a time, and each change fails
+  while another enabled proxy still names the file.
 
 **gRPC**
 

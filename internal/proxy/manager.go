@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
+	"github.com/zuhef/snag/internal/safefile"
 )
 
 // Defaults of Options.
@@ -163,6 +165,10 @@ type proxy struct {
 	handler adapter.Handler     // nil for tcp
 	logger  *slog.Logger
 
+	// clientCA identifies the tls.client_ca_file the client TLS config
+	// was built from (zero without one).
+	clientCA safefile.FileID
+
 	ctx    context.Context // parent of every connection context
 	cancel context.CancelFunc
 
@@ -239,7 +245,7 @@ func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 		return nil, err
 	}
 	logger := m.logger.With("proxy", spec.Name)
-	clientTLS, leaf, err := ClientTLSConfig(spec, m.opts.CA, logger)
+	clientTLS, leaf, clientCA, err := clientTLSConfig(spec, m.opts.CA, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -252,6 +258,7 @@ func (m *Manager) Build(spec rules.ProxySpec) (*Prepared, error) {
 		spec:       spec,
 		tls:        tlsCfg,
 		leaf:       leaf,
+		clientCA:   clientCA,
 		logger:     logger,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -448,6 +455,27 @@ func (m *Manager) Running(name string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.proxies[name] != nil
+}
+
+// ClientCAChanged reports whether the tls.client_ca_file of the running
+// proxy name is no longer the file its client TLS config was built from:
+// its device, inode, size or modification time differ, or it cannot be
+// stat'ed. It is false for a proxy that is not running or has no
+// client_ca_file.
+func (m *Manager) ClientCAChanged(name string) bool {
+	m.mu.Lock()
+	p := m.proxies[name]
+	m.mu.Unlock()
+	if p == nil || p.spec.TLS == nil || p.spec.TLS.ClientCAFile == "" || !p.spec.TerminatesClientTLS() {
+		return false
+	}
+	// Known limit: a rewrite that keeps the inode and size and lands
+	// within the timestamp granularity, or keeps the old modification
+	// time, is not seen; neither is a permission change, nor a
+	// replacement that reuses the old inode number with the same size
+	// and modification time.
+	st, err := os.Stat(p.spec.TLS.ClientCAFile)
+	return err != nil || safefile.IDOf(st) != p.clientCA
 }
 
 // Names returns the names of the running proxies, sorted.

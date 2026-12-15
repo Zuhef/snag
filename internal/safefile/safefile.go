@@ -47,9 +47,14 @@ func ReadConfined(root *os.Root, name string, max int64) ([]byte, FileID, error)
 	if int64(len(b)) > max {
 		return nil, FileID{}, fmt.Errorf("%s: larger than %d bytes", name, max)
 	}
+	return b, IDOf(fi), nil
+}
+
+// IDOf returns the FileID of the file fi describes.
+func IDOf(fi os.FileInfo) FileID {
 	id := fileID(fi)
 	id.Size, id.MtimeNs = fi.Size(), fi.ModTime().UnixNano()
-	return b, id, nil
+	return id
 }
 
 // relative names name in err instead of the absolute path an opened file
