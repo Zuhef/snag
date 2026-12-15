@@ -51,7 +51,7 @@ upstream):
 | `http` | HTTP/1.x, plaintext or HTTPS with the local CA (`tls.client: terminate`) | HTTP/1.1, plaintext or TLS |
 | `grpc` | HTTP/2 cleartext (h2c, prior knowledge), or HTTP/2 over TLS with the local CA | h2c, or HTTP/2 over TLS |
 | `pg` | Postgres wire protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
-| `redis` | RESP2 and RESP3, plaintext (TLS from the client is refused) | plaintext or TLS |
+| `redis` | RESP2 and RESP3, plaintext or TLS with the local CA (`tls.client: terminate`) | plaintext or TLS |
 | `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `tcp` | any TCP stream | plaintext or TLS |
 
@@ -64,7 +64,7 @@ upstream):
 | HTTP | `http` | `delay`, `abort` (status, body, headers, `Retry-After`), `rate_limit` (token bucket), `delay_body`, `truncate`, `corrupt_body`, `json_mutate`, `set_headers`, `remove_headers`, `drop` |
 | gRPC | `grpc` | `delay`, `abort` (gRPC status code and message), `deadline` (`DEADLINE_EXCEEDED` after the call's own `grpc-timeout`), `reset_stream`, `set_headers`, `remove_headers` |
 | Postgres | `pg` | `pg_error` (any SQLSTATE, at startup or per statement, ERROR or FATAL), `pg_delay`, `pg_terminate` |
-| Redis | `redis` | `redis_error` (any error prefix and message, per command or when the connection is accepted), `redis_delay`, `redis_miss` (read commands see missing keys), `redis_watch_abort` (EXEC fails as after a WATCH conflict), `redis_drop` (the command runs, its reply is lost), `redis_terminate` |
+| Redis | `redis` | `redis_error` (any error prefix and message, per command or when the connection is accepted, after the TLS handshake with `tls.client: terminate`), `redis_delay`, `redis_miss` (read commands see missing keys), `redis_watch_abort` (EXEC fails as after a WATCH conflict), `redis_drop` (the command runs, its reply is lost), `redis_terminate` |
 | MySQL / MariaDB | `mysql` | `mysql_error` (a server errno, SQLSTATE and message, per statement with an optional transaction rollback or close, or when the connection is accepted), `mysql_delay`, `mysql_terminate` |
 | Event streams (SSE) | `http` | `sse_truncate`, `sse_disconnect`, `sse_delay`, `sse_drop`, `sse_duplicate`, `sse_strip_done` (`data: [DONE]`, `message_stop`, `response.completed`), `sse_error` (OpenAI and Anthropic error events), applied event by event to `text/event-stream` responses such as LLM token streams |
 
@@ -742,7 +742,7 @@ bypass snag.
 | `grpc` | Target `127.0.0.1:19090` with plaintext (insecure) transport credentials. snag speaks h2c with prior knowledge to the client. Upstream TLS is set with `tls: { upstream: true }`. |
 | `grpcs` | Target `127.0.0.1:19443` with TLS transport credentials that trust snag's root certificate, on a `grpc` proxy with `tls: { client: terminate, cert_names: [127.0.0.1] }`. |
 | `pg` | DSN `postgres://user:password@127.0.0.1:15432/dbname?sslmode=disable`. See below for TLS. |
-| `redis` | `redis://127.0.0.1:16379` (RESP2 or RESP3, plaintext from the client to snag). Upstream TLS is set with `tls: { upstream: true }`. |
+| `redis` | `redis://127.0.0.1:16379` (RESP2 or RESP3, plaintext from the client to snag), or `rediss://127.0.0.1:16379` on a proxy with `tls: { client: terminate, cert_names: [localhost, 127.0.0.1] }`, see below. Upstream TLS is set with `tls: { upstream: true }`. |
 | `mysql` | `mysql -h 127.0.0.1 -P 13306 -u app -p shop` (not `-h localhost`, which the mysql client takes as its Unix socket); Go (go-sql-driver/mysql) `app:password@tcp(127.0.0.1:13306)/shop`; JDBC `jdbc:mysql://127.0.0.1:13306/shop` or `jdbc:mariadb://127.0.0.1:13306/shop?sslMode=disable`; PHP `new mysqli('127.0.0.1', 'app', $password, 'shop', 13306)`. See below for TLS and authentication. |
 | `tcp` | `127.0.0.1:21211` (or whatever `listen` says) wherever the client takes a host and port. |
 
@@ -775,17 +775,27 @@ such a proxy are rejected. `passthrough` cannot be combined with
 Drivers tested against the pg proxy: pgx (Go), psycopg 3 (Python),
 node-postgres and pgJDBC. gRPC has been tested with grpc-go clients only.
 
-**Redis and TLS.** Clients speak plaintext RESP2 or RESP3 to snag
-(`HELLO 3` works). A client that starts a TLS handshake (`rediss://`,
-`redis-cli --tls`) is closed with an `error` event: `client sent a TLS
-handshake; this redis proxy relays plaintext (use protocol tcp to relay
-TLS untouched)`. For a server that only accepts TLS, set
-`tls: { upstream: true }`. `AUTH` and `HELLO ... AUTH` are relayed
-untouched, so the server's own password or ACL applies. Only standalone
-Redis is supported (no Cluster or Sentinel). Clients tested against the
-redis proxy: redis-cli, redis-benchmark and redis-py (RESP2 and RESP3),
-with Redis 7.0; upstream TLS was tested against a real TLS-only
-redis-server. Valkey has not been tested.
+**Redis and TLS.** By default clients speak plaintext RESP2 or RESP3 to
+snag (`HELLO 3` works). A client that starts a TLS handshake
+(`rediss://`, `redis-cli --tls`) is closed with an `error` event:
+`client sent a TLS handshake; this redis proxy relays plaintext (set
+tls.client: terminate, or use protocol tcp to relay TLS untouched)`.
+With `tls: { client: terminate, cert_names: [localhost, 127.0.0.1] }`
+snag terminates the client's TLS instead, and every command is still
+inspected: point `rediss://` clients or
+`redis-cli --tls --cacert <root.pem>` at it, with a host name or address
+listed in `cert_names` (go-redis and node-redis check the URL's host
+against the certificate). Such a proxy is TLS only, like a Redis
+`tls-port` (a plaintext client gets an `error` event and a close),
+offers no ALPN, and sends a startup fault's error line inside TLS, after
+the handshake. For a server that only
+accepts TLS, set `tls: { upstream: true }`. `AUTH` and `HELLO ... AUTH`
+are relayed untouched, so the server's own password or ACL applies. Only
+standalone Redis is supported (no Cluster or Sentinel). Clients tested
+against the redis proxy: redis-cli, redis-benchmark and redis-py (RESP2
+and RESP3), with Redis 7.0; client TLS was tested with `redis-cli --tls`
+and Go's crypto/tls, upstream TLS against a real TLS-only redis-server.
+Valkey has not been tested.
 
 **MySQL and TLS.** With the default `mysql: { client_tls: deny }`, snag
 does not offer TLS in the server's greeting, so the session continues in
@@ -834,9 +844,11 @@ offer compression, so snag refuses such a client with `ERROR 1043`.
 
 ## HTTPS and TLS from clients
 
-By default clients speak plaintext to snag. An `http` or `grpc` proxy
-with `tls: { client: terminate }` accepts TLS instead: snag ends the
-client's TLS session, so rules see the decrypted requests, and presents a
+By default clients speak plaintext to snag. An `http`, `grpc` or `redis`
+proxy with `tls: { client: terminate }` accepts TLS instead (for Redis
+see **Redis and TLS** under [Pointing an application at
+snag](#pointing-an-application-at-snag)): snag ends the client's TLS
+session, so rules see the decrypted requests, and presents a
 certificate for the proxy's `cert_names` issued by a local certificate
 authority. You create that CA once (see [Local CA](#local-ca)); snag
 never creates one by itself and never installs it anywhere. Upstream TLS
@@ -913,13 +925,14 @@ domain you map to 127.0.0.1 yourself (`api.snag.test`, with `--permit
 test` at `snag cert init`), not with real host names.
 
 **Protocols.** TLS 1.2 and 1.3; for TLS 1.2 only the ECDHE-ECDSA suites
-with AES-GCM or ChaCha20-Poly1305. snag offers one application protocol
-(ALPN) per proxy:
+with AES-GCM or ChaCha20-Poly1305. snag offers at most one application
+protocol (ALPN) per proxy:
 
 | Proxy | ALPN | Clients |
 |---|---|---|
 | `http` | `http/1.1` | A client that offers `h2` and `http/1.1` (browsers, curl, Go) gets HTTP/1.1, and so does one that offers no ALPN. One that offers only `h2` fails the handshake. |
 | `grpc` | `h2` | gRPC clients with TLS credentials (grpc-go `credentials.NewClientTLSFromCert`). A client that does not speak HTTP/2 is refused. |
+| `redis` | none | `rediss://` URLs and `redis-cli --tls --cacert <root.pem>`, connecting with a name listed in `cert_names`. The ALPN a client offers is ignored. |
 
 WebSockets (`wss://`) and event streams work over HTTPS as over plaintext.
 On `http` proxies, `Strict-Transport-Security` and `Alt-Svc` are removed
@@ -936,21 +949,24 @@ rules:
       - set_headers: { request: { X-Forwarded-Proto: https } }
 ```
 
-**Events.** Every `pass` and `fault` event of a request over TLS carries
-`tls` (`version`, `alpn`, `sni`). A failed handshake is one `error` event
-with a fixed class instead of the TLS library's text, for example
-`client TLS handshake failed: client rejected the certificate (does it
-trust the snag CA?) (sni=localhost)` for a client that does not trust the
-root; a connection that sends nothing and closes (a port probe, a health
-check) produces none. Handshake failures count in the proxy's `errors`,
-never as requests. A plain `http://` request to the TLS port gets `400
-Bad Request` (see [CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
+**Events.** Every `pass` and `fault` event of a request or Redis command
+over TLS carries `tls` (`version`, `alpn`, `sni`). A failed handshake is
+one `error` event with a fixed class instead of the TLS library's text,
+for example `client TLS handshake failed: client rejected the
+certificate (does it trust the snag CA?) (sni=localhost)` for a client
+that does not trust the root; a connection that sends nothing and closes
+(a port probe, a health check) produces none. Handshake failures count
+in the proxy's `errors`, never as requests. A plain `http://` request to
+the TLS port gets `400 Bad Request` (see
+[CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
 
 **Connection actions see ciphertext.** `latency`, `bandwidth`, `stall`
 and the other connection actions act below TLS, and the handshake runs
 through them within its 30 s limit: `latency: {ms: 6000}` still lets
 requests through (about 24 s for the first one), a `stall` fails the
-handshake after 30 s, and `corrupt_bytes` breaks the TLS session instead
+handshake after 30 s (on a `redis` proxy only once the client's first
+byte got through: a stall that holds it keeps the connection open with
+no `timeout` event), and `corrupt_bytes` breaks the TLS session instead
 of corrupting the payload. [CONFIG.md](docs/CONFIG.md#l4-actions-on-tls-proxies)
 has the timings, including those of `bandwidth`.
 
@@ -2127,12 +2143,12 @@ hosts, so its control API is locked to the local user by default.
   browser has then checked the certificate for that name, and a
   rebinding page under another name gets a certificate that does not
   match it.
-- **Client TLS on http and grpc proxies.** Terminating TLS adds a few
+- **Client TLS on http, grpc and redis proxies.** Terminating TLS adds a few
   points to the ones above:
   - A rebinding page that reaches an HTTPS proxy fails the handshake in
     the browser, because the proxy's certificate has no name of the
     page's; the Host check above still applies.
-  - An upstream behind an HTTPS proxy on `localhost` or `127.0.0.1`
+  - An upstream behind an HTTPS (`http`) proxy on `localhost` or `127.0.0.1`
     could set browser state for the whole host, because browsers apply
     `Strict-Transport-Security` and cookies per host, not per port. snag
     removes `Strict-Transport-Security` and `Alt-Svc` from upstream
@@ -2143,13 +2159,14 @@ hosts, so its control API is locked to the local user by default.
     under a different host name from your HTTPS proxies, for example the
     dashboard at `127.0.0.1` and the proxies at `api.localhost`.
   - The handshake runs on the connection's own goroutine and must finish
-    within 30 s, connection actions included; a pending handshake holds
+    within 30 s (on `redis` proxies, counted from the client's first
+    byte), connection actions included; a pending handshake holds
     at most about 64 KiB. Nothing limits the number of pending
     handshakes except `max_conns`, when it is set.
   - Only TLS 1.2 and 1.3 are accepted, TLS 1.2 only with ECDHE-ECDSA
     suites with AES-GCM or ChaCha20-Poly1305. Each protocol offers only
     its own application protocol (ALPN), and a client that offers only
-    other ones fails the handshake.
+    other ones fails the handshake; `redis` proxies offer none.
   - Proxy certificates and their keys live in memory only and are valid
     for 7 days.
 - **Upstream TLS** verifies certificates by default (system roots, or
@@ -2605,7 +2622,7 @@ loopback API instead.
   (malformed requests, request headers over 1 MiB) get a 400 or 431 from
   the server and produce no event.
 
-**HTTPS and TLS from clients** (`http` and `grpc` proxies with
+**HTTPS and TLS from clients** (`http`, `grpc` and `redis` proxies with
 `tls.client: terminate`)
 
 - Certificates cover exactly the names listed in `cert_names`, and only
@@ -2615,23 +2632,26 @@ loopback API instead.
 - There are no TLS faults: no injected alerts, handshake failures or
   certificate problems. Connection actions act on the encrypted bytes
   only (see [CONFIG.md](docs/CONFIG.md#l4-actions-on-tls-proxies)).
-- `drop` ends a TLS connection with a TCP reset, and `truncate` without
-  `fix_length` and an SSE `end: abort` close it after the cut, all
-  without a TLS `close_notify`. Clients that require one (the `openssl
+- On `http` proxies, `drop` ends a TLS connection with a TCP reset, and
+  `truncate` without `fix_length` and an SSE `end: abort` close it after
+  the cut, all without a TLS `close_notify`. Clients that require one (the `openssl
   s_client` tool, for example) report a truncation.
 - The certificates are ECDSA only. A client that supports only RSA
   certificates fails the handshake, and so does an HTTP/2 client limited
   to TLS 1.2 that offers only `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`,
   the suite HTTP/2 makes mandatory for TLS 1.2.
-- snag adds no `X-Forwarded-Proto` or other `X-Forwarded-*` header, so
-  the upstream does not know the client used HTTPS. An upstream that
-  builds absolute URLs or redirects emits `http://host:PORT/...`, which
-  then reaches the TLS port in plaintext and gets `400`. Add the header
+- On `http` and `grpc` proxies, snag adds no `X-Forwarded-Proto` or
+  other `X-Forwarded-*` header, so the upstream does not know the client
+  used HTTPS. An upstream that builds absolute URLs or redirects emits
+  `http://host:PORT/...`, which then reaches the TLS port in plaintext
+  and gets `400`. Add the header
   with a `set_headers.request` rule (see
   [HTTPS and TLS from clients](#https-and-tls-from-clients)).
 - The handshake must finish within 30 s, and injected connection delays
   (`latency`, `bandwidth`, `stall`) count towards that limit. A client
-  stalled in its handshake holds a `max_conns` slot for up to 30 s.
+  stalled in its handshake holds a `max_conns` slot for up to 30 s. On
+  `redis` proxies the 30 s count from the client's first byte (see
+  **Redis** below).
 - Which names a CA permits beyond the defaults is checked only by the
   `--allow-real-names` gate of `snag cert init`; there is no public
   suffix check.
@@ -2724,9 +2744,10 @@ loopback API instead.
 
 - Standalone Redis only: no Cluster or Sentinel, and `MOVED` and `ASK`
   cannot be injected. Tested with Redis 7.0; Valkey has not been tested.
-- Clients must speak plaintext to snag. A client that starts a TLS
-  handshake (`rediss://`) is refused with an `error` event; snag can still
-  speak TLS to the server (`tls.upstream`).
+- Clients speak plaintext to snag unless the proxy terminates their TLS
+  (`tls.client: terminate`); without it, a client that starts a TLS
+  handshake (`rediss://`) is refused with an `error` event. Either way
+  snag can speak TLS to the server (`tls.upstream`).
 - Throughput: a `redis` proxy inspects every command and publishes an
   event for each, and costs far more than a `tcp` proxy. Measured with
   `redis-benchmark -c 50 -t get,set,lpush,lpop,mset` on 4 cores, its
@@ -2807,7 +2828,18 @@ loopback API instead.
   connection.
 - Startup-phase rules (`redis_error` with phase `startup`) are evaluated
   when a connection is accepted, so they also see and count port probes
-  that never send anything.
+  that never send anything. With `tls.client: terminate` they are
+  evaluated after the TLS handshake instead, so a probe that never
+  finishes one is not counted.
+- With `tls.client: terminate` the limits under **HTTPS and TLS from
+  clients** above apply too, except the HTTP-only ones (`X-Forwarded-*`,
+  HTTP/2 suites) and two differences: `redis_drop` and `redis_terminate`
+  close the TLS session with a `close_notify` (a `redis_terminate` that
+  cuts a reply still being written closes without one, as a plaintext
+  terminate cuts the reply), and the 30 s handshake limit starts at the
+  client's first byte, so a client that sends nothing, or whose first
+  byte a `stall` holds, keeps its connection and its `max_conns` slot
+  with no `timeout` event, as on a plaintext proxy.
 - The event of a blocking command (BLPOP, XREAD BLOCK, WAIT) appears when
   it returns, and its `dur_ms` includes the time it was blocked.
 
@@ -3037,15 +3069,17 @@ is not supported.
 **Terminal UI.** Tested in tmux and in a pseudo-terminal with
 `TERM=xterm-256color` only.
 
-**Not implemented.** snag terminates client TLS only on `http` and `grpc`
-proxies (no HTTPS interception of arbitrary hosts, no TLS from Redis
-clients, and TLS from MySQL clients only relayed untouched with `client_tls: passthrough`), has no ramps that move a
-fault parameter step by step within a scenario phase, no scenario views in
-the terminal UI or the dashboard (use `snag scenario`), HAR capture but
-no HAR replay, spy or diff modes, no capture views in the terminal UI or
-the dashboard (use `snag capture`), no frame-level WebSocket faults, no per-message faults inside gRPC
-streams, no Redis Cluster or Sentinel support, no OpenTelemetry metrics
-or logs (traces only) and no kernel-level packet loss.
+**Not implemented.** snag terminates client TLS only on `http`, `grpc`
+and `redis` proxies (no HTTPS interception of arbitrary hosts, and TLS
+from MySQL clients only relayed untouched with `client_tls:
+passthrough`), has no ramps that move a fault parameter step by step
+within a scenario phase, no scenario views in the terminal UI or the
+dashboard (use `snag scenario`), HAR capture but no HAR replay, spy or
+diff modes, no capture views in the terminal UI or the dashboard (use
+`snag capture`), no frame-level WebSocket faults, no per-message faults
+inside gRPC streams, no Redis Cluster or Sentinel support, no
+OpenTelemetry metrics or logs (traces only) and no kernel-level packet
+loss.
 
 ## Project layout
 

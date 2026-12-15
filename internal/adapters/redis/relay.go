@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/resp"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -26,9 +29,11 @@ type Token any
 // safe for concurrent use and must not block for long.
 type Injector interface {
 	// Startup is consulted once per accepted connection, before anything
-	// is read or dialed. A Fault of kind redis_error makes the relay write
-	// its error line and close; anything else lets the connection through.
-	Startup(connID uint64) *Fault
+	// is read or dialed; when the relay terminates client TLS, right after
+	// the handshake, with cs its state (nil otherwise). A Fault of kind
+	// redis_error makes the relay write its error line and close; anything
+	// else lets the connection through.
+	Startup(connID uint64, cs *tls.ConnectionState) *Fault
 	// Command is consulted once per inspected multibulk command. keys are
 	// the examined key arguments, in the order of c.Keys. The returned
 	// Fault (nil to forward the command untouched) must respect the
@@ -129,6 +134,13 @@ type Options struct {
 	// UpstreamTLS, when non-nil, makes the relay run a TLS handshake with
 	// the upstream right after dialing. It is cloned per connection.
 	UpstreamTLS *tls.Config
+	// ClientTLS, when non-nil, makes the relay terminate the client's TLS
+	// with this server config: the connection is TLS only, and commands
+	// and replies travel inside it. It is not modified.
+	ClientTLS *tls.Config
+	// Logger receives connection-level diagnostics, never a command
+	// argument. Nil discards.
+	Logger *slog.Logger
 	// ConnectTimeout bounds opening an upstream connection, the TLS
 	// handshake included. Zero means 30s.
 	ConnectTimeout time.Duration
@@ -145,6 +157,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if c.ReplyWait <= 0 {
 		c.ReplyWait = 30 * time.Second
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
 	}
 	return c
 }
@@ -166,7 +181,8 @@ func New(dial DialFunc, inj Injector, opts Options) *Relay {
 // Errors that end a connection, returned by HandleConn. Their text is the
 // whole message of the proxy error event.
 var (
-	errClientTLS       = errors.New("client sent a TLS handshake; this redis proxy relays plaintext (use protocol tcp to relay TLS untouched)")
+	errClientTLS       = errors.New("client sent a TLS handshake; this redis proxy relays plaintext (set tls.client: terminate, or use protocol tcp to relay TLS untouched)")
+	errClientTLSStream = errors.New("client TLS error after the handshake (bad record or alert); closing")
 	errGuard           = errors.New("client sent an HTTP request; closing as Redis does")
 	errMismatch        = errors.New("reply did not match the substituted command; closing to keep the client in step")
 	errOrderLost       = errors.New("reply order lost (the server answered a different number of times than expected); closing")
@@ -201,13 +217,18 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 	stop := context.AfterFunc(ctx, func() { client.Close() })
 	defer stop()
 
-	if f := r.inj.Startup(id); f != nil && f.Kind == rules.KindRedisError && f.Error != nil {
-		_, _ = client.Write(resp.ErrorLine(f.Error.Code, f.Error.Message))
-		lingerClose(client)
+	conn, cs, err := r.clientTLS(ctx, client, id)
+	if conn == nil {
+		client.Close()
+		return err
+	}
+	if f := r.inj.Startup(id, cs); f != nil && f.Kind == rules.KindRedisError && f.Error != nil {
+		_, _ = conn.Write(resp.ErrorLine(f.Error.Code, f.Error.Message))
+		lingerClose(conn)
 		return nil
 	}
 
-	in := &stampReader{flushReader: flushReader{r: client}}
+	in := &stampReader{flushReader: flushReader{r: conn}}
 	cr := resp.NewCommandReader(in)
 	// The upstream is dialed only once the client has sent something, so
 	// port probes and idle connections hold no server connection.
@@ -219,7 +240,7 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 		}
 		return err
 	}
-	if b[0] == 0x16 {
+	if b[0] == 0x16 && cs == nil {
 		client.Close()
 		return errClientTLS
 	}
@@ -229,7 +250,80 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 		client.Close()
 		return err
 	}
-	return newSession(ctx, r, id, client, in, cr, upstream).run()
+	return newSession(ctx, r, id, conn, in, cr, upstream).run()
+}
+
+// clientTLS returns the connection commands are read from: client, or,
+// with Options.ClientTLS, the TLS connection over it and its state. A nil
+// connection means it is over, with err the proxy error to report, if
+// any: a failed handshake is an *adapter.ClientHandshakeError.
+func (r *Relay) clientTLS(ctx context.Context, client net.Conn, id uint64) (net.Conn, *tls.ConnectionState, error) {
+	if r.opts.ClientTLS == nil {
+		return client, nil, nil
+	}
+	// As on plaintext, a client is not timed out before its first byte.
+	// The reader holds only the peeked bytes (16 is bufio's minimum).
+	br := bufio.NewReaderSize(client, 16)
+	if _, err := br.Peek(1); err != nil {
+		if benign(err) {
+			err = nil
+		}
+		return nil, nil, err
+	}
+	tc, hc, err := adapter.ServerHandshake(ctx, &peekedConn{Conn: client, r: br}, r.opts.ClientTLS)
+	if err != nil {
+		if class := adapter.ClassifyClientHandshake(err, client, hc); class != "" {
+			return nil, nil, &adapter.ClientHandshakeError{Class: class, SNI: hc.SNI()}
+		}
+		r.opts.Logger.Debug("redis: client TLS handshake ended", "conn_id", id, "err", err)
+		return nil, nil, nil
+	}
+	cs := tc.ConnectionState()
+	return tlsConn{tc}, &cs, nil
+}
+
+// tlsConn is the client's TLS connection. A TLS failure after the
+// handshake (a bad record, an alert, a protocol violation) is read and
+// written as one fixed text: the TLS library's own text can quote bytes
+// the client sent. Writes need it too: a read that fails also fails every
+// later write, and the backend can write before the frontend, asleep in
+// a delay, reads that failure.
+type tlsConn struct{ *tls.Conn }
+
+func (c tlsConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, tlsStreamErr(err)
+}
+
+func (c tlsConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, tlsStreamErr(err)
+}
+
+// tlsStreamErr turns a failure the TLS layer produced into
+// errClientTLSStream and passes every other error (an end of stream, a
+// deadline, the transport's or an L4 fault's own error) on unchanged.
+func tlsStreamErr(err error) error {
+	var oe *net.OpError
+	var rh tls.RecordHeaderError
+	if errors.As(err, &oe) && (oe.Op == "local error" || oe.Op == "remote error") ||
+		errors.As(err, &rh) || err != nil && strings.HasPrefix(err.Error(), "tls: ") {
+		return errClientTLSStream
+	}
+	return err
+}
+
+// peekedConn replays the bytes peeked into r before reading from Conn.
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *peekedConn) Read(p []byte) (int, error) {
+	if c.r.Buffered() > 0 {
+		return c.r.Read(p)
+	}
+	return c.Conn.Read(p)
 }
 
 // connectUpstream dials the upstream and, when configured, runs the TLS

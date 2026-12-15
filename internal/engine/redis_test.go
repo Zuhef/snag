@@ -1566,7 +1566,7 @@ func TestScenarioAttributionRedis(t *testing.T) {
 	a, b := phase("a"), phase("b")
 	r.addConn(5)
 	r.rs.Store(a)
-	if f := r.h.Startup(5); f == nil {
+	if f := r.h.Startup(5, nil); f == nil {
 		t.Fatal("no startup fault")
 	}
 	ev := r.only(t)

@@ -23,8 +23,8 @@ func proxyByName(t *testing.T, in *instance, name string) rules.ProxySpec {
 }
 
 // TestProxyAddTLSClient: the client TLS flags of proxy add reach the
-// proxy's tls block, proxy ls shows the TLS column and --json the
-// status, and enable/disable keep the fields.
+// proxy's tls block, on http and redis proxies, proxy ls shows the TLS
+// column and --json the status, and enable/disable keep the fields.
 func TestProxyAddTLSClient(t *testing.T) {
 	isolateHome(t)
 	checkGoroutines(t)
@@ -41,6 +41,10 @@ func TestProxyAddTLSClient(t *testing.T) {
 	add("cl", "--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "none")
 	add("up", "--tls-upstream")
 	add("plain")
+	if out := mustCLI(t, "proxy", "add", "--name", "kv", "--protocol", "redis", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
+		"--tls-client", "terminate", "--tls-cert-name", "localhost"); !strings.Contains(out, "added proxy kv (redis)") || !strings.Contains(out, "listening") {
+		t.Fatalf("proxy add kv: %q", out)
+	}
 	want := rules.TLSSpec{Upstream: true, Client: rules.ClientTLSTerminate, CertNames: []string{"api.localhost", "127.0.0.1"}, ClientAuth: rules.ClientAuthNone}
 	if p := proxyByName(t, in, "both"); p.TLS == nil || !reflect.DeepEqual(*p.TLS, want) {
 		t.Fatalf("proxy both tls %+v", p.TLS)
@@ -50,7 +54,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 	if !strings.Contains(out, "TLS") {
 		t.Fatalf("proxy ls has no TLS column:\n%s", out)
 	}
-	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "up": "upstream", "plain": "-"} {
+	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "kv": "client", "up": "upstream", "plain": "-"} {
 		if !hasRowField(out, name, col) {
 			t.Fatalf("proxy ls: %s should show %s:\n%s", name, col, out)
 		}
@@ -60,7 +64,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range views {
-		terminates := v.Name == "both" || v.Name == "cl"
+		terminates := v.Name == "both" || v.Name == "cl" || v.Name == "kv"
 		if st := v.Status.TLS; terminates != (st != nil) || terminates && (st.Mode != "terminate" || st.LeafSHA256 == "" || !reflect.DeepEqual(st.CertNames, v.TLS.CertNames)) {
 			t.Fatalf("proxy ls --json %s: status.tls %+v", v.Name, st)
 		}

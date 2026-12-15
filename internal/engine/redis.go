@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
@@ -29,7 +30,10 @@ import (
 // the relay's cap of commands awaiting a reply produce no event. A startup
 // fault produces one fault event without ReqID; a startup that passes
 // produces none. Events never hold a command argument other than the first
-// examined key, and that only with log.redis_keys.
+// examined key, and that only with log.redis_keys. On a proxy that
+// terminates client TLS every event after the handshake carries the
+// connection's TLS session, and a failed handshake is one error event
+// unless it was a probe, an L4 fault ended it, or Shutdown cancelled it.
 type redisHandler struct {
 	env    *adapter.Env
 	relay  *redis.Relay
@@ -52,6 +56,12 @@ type redisConn struct {
 	ended bool
 	// reported is set once the connection's proxy error was emitted.
 	reported bool
+	// started is set when Startup ran: on a proxy that terminates client
+	// TLS, the handshake is over.
+	started bool
+	// tls is the client TLS session, nil without one. Every event of the
+	// connection carries it.
+	tls *events.TLSInfo
 }
 
 // redisToken is the pending terminal event of one command.
@@ -85,8 +95,8 @@ func newRedisHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("redis adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
-	if env.ClientTLS != nil {
-		return nil, errors.New("redis adapter: this proxy relays plaintext and cannot terminate client TLS")
+	if env.Spec.TerminatesClientTLS() && env.ClientTLS == nil {
+		return nil, errors.New("redis adapter: tls.client: terminate needs a server TLS config")
 	}
 	h := &redisHandler{env: env, logger: env.Logger, conns: map[uint64]*redisConn{}}
 	if h.logger == nil {
@@ -95,7 +105,7 @@ func newRedisHandler(env *adapter.Env) (adapter.Handler, error) {
 	if h.env.Log == nil {
 		h.env.Log = func() rules.LogConfig { return rules.LogConfig{} }
 	}
-	h.relay = redis.New(redis.DialFunc(env.Dial), h, redis.Options{UpstreamTLS: env.UpstreamTLS})
+	h.relay = redis.New(redis.DialFunc(env.Dial), h, redis.Options{UpstreamTLS: env.UpstreamTLS, ClientTLS: env.ClientTLS, Logger: h.logger})
 	return h, nil
 }
 
@@ -137,6 +147,18 @@ func (h *redisHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64)
 func (h *redisHandler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closed = true
+	if h.env.ClientTLS != nil {
+		// Connections still before or in their TLS handshake hold no
+		// command: end them now instead of waiting for a stalled client.
+		for _, pc := range h.conns {
+			pc.mu.Lock()
+			started := pc.started
+			pc.mu.Unlock()
+			if !started {
+				pc.cancel()
+			}
+		}
+	}
 	h.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
@@ -157,6 +179,16 @@ func (h *redisHandler) Shutdown(ctx context.Context) error {
 	h.mu.Unlock()
 	<-done
 	return err
+}
+
+// tlsInfo returns the connection's client TLS session, nil without one.
+func (pc *redisConn) tlsInfo() *events.TLSInfo {
+	if pc == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.tls
 }
 
 // markEnded records that an injected fault ends the connection.
@@ -187,7 +219,7 @@ func (h *redisHandler) report(pc *redisConn, connID uint64, detail string) {
 			return
 		}
 	}
-	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: detail})
+	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: detail, TLS: pc.tlsInfo()})
 }
 
 // jitter returns a uniform offset in [-j, +j] milliseconds drawn from the
@@ -269,15 +301,23 @@ func (h *redisHandler) decide(rs *rules.RuleSet, fired []rules.Fired, phase rule
 }
 
 // Startup implements redis.Injector.
-func (h *redisHandler) Startup(connID uint64) *redis.Fault {
+func (h *redisHandler) Startup(connID uint64, cs *tls.ConnectionState) *redis.Fault {
+	pc := h.conn(connID)
+	if pc != nil {
+		pc.mu.Lock()
+		pc.started = true
+		if cs != nil {
+			pc.tls = adapter.TLSInfoFrom(*cs)
+		}
+		pc.mu.Unlock()
+	}
 	spec := &h.env.Spec
 	rs := h.env.RuleSet()
 	if !rs.Wants(spec.Name, rules.ProtocolRedis, rules.PhaseStartup) {
 		return nil
 	}
-	pc := h.conn(connID)
 	fired := rs.Evaluate(&rules.Facts{Proxy: spec.Name, Protocol: rules.ProtocolRedis, Phase: rules.PhaseStartup, ConnID: connID})
-	tok := &redisToken{pc: pc, term: -1, ev: events.Event{ConnID: connID, Detail: "startup", Redis: &events.RedisInfo{}}}
+	tok := &redisToken{pc: pc, term: -1, ev: events.Event{ConnID: connID, Detail: "startup", Redis: &events.RedisInfo{}, TLS: pc.tlsInfo()}}
 	f := h.decide(rs, fired, rules.PhaseStartup, nil, tok)
 	if f == nil || f.Error == nil {
 		return nil
@@ -290,9 +330,10 @@ func (h *redisHandler) Startup(connID uint64) *redis.Fault {
 // Command implements redis.Injector.
 func (h *redisHandler) Command(connID uint64, info *resp.CommandInfo, keys []string) (*redis.Fault, redis.Token) {
 	spec := &h.env.Spec
-	tok := &redisToken{pc: h.conn(connID), term: -1, ev: events.Event{
+	pc := h.conn(connID)
+	tok := &redisToken{pc: pc, term: -1, ev: events.Event{
 		Kind: events.KindPass, ConnID: connID, ReqID: h.env.NextReqID(), Method: info.Method(),
-		Redis: &events.RedisInfo{Keys: len(keys)},
+		Redis: &events.RedisInfo{Keys: len(keys)}, TLS: pc.tlsInfo(),
 	}}
 	if len(keys) > 0 && h.env.Log().RedisKeys {
 		tok.ev.Redis.Key = events.EscapeKey([]byte(keys[0]))
@@ -311,9 +352,10 @@ func (h *redisHandler) Command(connID uint64, info *resp.CommandInfo, keys []str
 
 // Passthrough implements redis.Injector.
 func (h *redisHandler) Passthrough(connID uint64, reason string) redis.Token {
-	return &redisToken{pc: h.conn(connID), term: -1, ev: events.Event{
+	pc := h.conn(connID)
+	return &redisToken{pc: pc, term: -1, ev: events.Event{
 		Kind: events.KindPass, ConnID: connID, ReqID: h.env.NextReqID(), Method: "unknown",
-		Redis: &events.RedisInfo{Passthrough: reason},
+		Redis: &events.RedisInfo{Passthrough: reason}, TLS: pc.tlsInfo(),
 	}}
 }
 

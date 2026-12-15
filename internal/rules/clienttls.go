@@ -86,9 +86,6 @@ func validateClientTLS(path string, p *ProxySpec, errs *ValidationErrors) {
 	case p.Protocol == ProtocolMySQL:
 		errs.add(path+".client", "use mysql.client_tls: terminate on mysql proxies")
 		names = false
-	case p.Protocol == ProtocolRedis:
-		errs.add(path+".client", "terminating client TLS on redis proxies is not supported yet")
-		names = false
 	}
 	if names {
 		validateCertNames(path, p, errs)

@@ -8,12 +8,26 @@
 // # Connection setup
 //
 // The Injector's Startup hook may refuse a connection with an error line
-// before anything is read. The upstream is dialed only after the client's
-// first byte, so port probes and idle connections hold no server
-// connection; a first byte of 0x16 (a TLS ClientHello) is refused, as the
-// relay speaks plaintext to clients. With Options.UpstreamTLS the relay
-// runs a TLS handshake with the upstream, verified as that config says,
-// bounded by Options.ConnectTimeout.
+// before anything is read (after the TLS handshake with Options.ClientTLS).
+// The upstream is dialed only after the client's first byte, so port
+// probes and idle connections hold no server connection; without
+// Options.ClientTLS a first byte of 0x16 (a TLS ClientHello) is refused,
+// as the relay then speaks plaintext to clients. With Options.UpstreamTLS
+// the relay runs a TLS handshake with the upstream, verified as that
+// config says, bounded by Options.ConnectTimeout.
+//
+// With Options.ClientTLS the relay terminates the client's TLS instead,
+// and the connection is TLS only, as on a Redis tls-port. It waits for the
+// client's first byte, then runs the handshake on a connection that
+// replays the peeked bytes, bounded by adapter.ClientHandshakeLimit. On a
+// failed handshake the relay writes nothing itself (the TLS library may
+// send its alert; a plaintext client gets nothing back) and returns an
+// *adapter.ClientHandshakeError, or only logs it at debug level when it
+// gets no event (adapter.ClassifyClientHandshake). Startup runs after the
+// handshake, so its error line travels inside TLS, and the upstream is
+// dialed after the first decrypted byte. A decrypted first byte of 0x16 is
+// not refused. A TLS failure on the client stream after the handshake ends
+// the connection with one fixed error text.
 //
 // # Positional matching
 //

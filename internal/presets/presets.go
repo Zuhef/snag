@@ -244,7 +244,8 @@ var pgPresets = []PGPreset{
 }
 
 // Redis preset phases: command errors answer one command, startup errors
-// are written when a connection is accepted and close it.
+// are written when a connection is accepted (after the TLS handshake on a
+// redis proxy with tls.client: terminate) and close it.
 const (
 	RedisPhaseCommand = "command"
 	RedisPhaseStartup = "startup"

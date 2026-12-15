@@ -144,12 +144,12 @@ func TestClientTLSWithoutCA(t *testing.T) {
 	}
 }
 
-// TestRelayHandlersRefuseClientTLS: the pg, redis and mysql handlers relay
+// TestRelayHandlersRefuseClientTLS: the pg and mysql handlers relay
 // plaintext, so a client TLS config handed to them fails the build instead
 // of being dropped.
 func TestRelayHandlersRefuseClientTLS(t *testing.T) {
 	for proto, f := range map[rules.Protocol]adapter.Factory{
-		rules.ProtocolPG: newPGHandler, rules.ProtocolRedis: newRedisHandler, rules.ProtocolMySQL: newMySQLHandler,
+		rules.ProtocolPG: newPGHandler, rules.ProtocolMySQL: newMySQLHandler,
 	} {
 		_, err := f(&adapter.Env{
 			Spec:      rules.ProxySpec{Name: "db", Protocol: proto},

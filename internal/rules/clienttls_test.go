@@ -75,7 +75,6 @@ func TestClientTLSInvalid(t *testing.T) {
 		{"tcp no names", tlsProxy("tcp", ", tls: {client: terminate}"), "proxies[0].tls.client", "tcp proxies cannot terminate TLS"},
 		{"pg tls.client", tlsProxy("pg", term("localhost")), "proxies[0].tls.client", "use pg.client_tls: terminate on pg proxies"},
 		{"mysql tls.client", tlsProxy("mysql", term("localhost")), "proxies[0].tls.client", "use mysql.client_tls: terminate on mysql proxies"},
-		{"redis tls.client", tlsProxy("redis", term("localhost")), "proxies[0].tls.client", "terminating client TLS on redis proxies is not supported yet"},
 		{"pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost]}"), "proxies[0].pg.client_tls", "terminate is not supported yet (use deny or passthrough)"},
 		{"pg terminate no names", tlsProxy("pg", ", pg: {client_tls: terminate}"), "proxies[0].pg.client_tls", "terminate is not supported yet"},
 		{"pg bad value", tlsProxy("pg", ", pg: {client_tls: on}"), "proxies[0].pg.client_tls", `must be deny or passthrough (got "on")`},

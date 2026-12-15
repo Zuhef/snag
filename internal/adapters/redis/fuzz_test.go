@@ -306,6 +306,8 @@ func FuzzRelay(f *testing.F) {
 		cmd("PING") + "*2\r\n$3\r\nSET\r\n$70000\r\n" + strings.Repeat("v", 70000) + "xx",
 		cmd("GET", strings.Repeat("k", 70000)) + cmd("GET", "a"),
 		strings.Repeat(cmd("GET", "a"), maxPending+20) + cmd("HELLO", "3") + cmd("EXEC"),
+		// A TLS record header first: refused, nothing dialed.
+		"\x16\x03\x01\x00\x05" + cmd("PING"),
 	}
 	for i, s := range seeds {
 		f.Add([]byte(s), []byte{byte(i), 0, 1, 2, 7, 9, 5}, i%3 == 0)

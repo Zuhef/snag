@@ -15,12 +15,15 @@ import (
 	"math/big"
 	mrand "math/rand/v2"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/zuhef/snag/internal/l4"
 	"github.com/zuhef/snag/internal/resp"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -1114,7 +1117,7 @@ func TestConnectionSetup(t *testing.T) {
 		if got := h.expectEOF(); got != "" {
 			t.Fatalf("client got %q", got)
 		}
-		if err := h.wait(); !errors.Is(err, errClientTLS) {
+		if err := h.wait(); !errors.Is(err, errClientTLS) || !strings.Contains(err.Error(), "set tls.client: terminate") {
 			t.Fatalf("HandleConn: %v", err)
 		}
 		if h.dials.Load() != 0 {
@@ -1766,5 +1769,35 @@ func TestNonceNeverRelayedRaw(t *testing.T) {
 				t.Fatalf("HandleConn: %v", err)
 			}
 		})
+	}
+}
+
+// TestTLSStreamErrors: on a terminated client connection, every TLS
+// failure gets the fixed text, while an end of stream, a deadline, a
+// closed connection or a transport error, read or write, is passed on
+// unchanged.
+func TestTLSStreamErrors(t *testing.T) {
+	deadline := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	timedOut := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}
+	broken := &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}
+	for _, c := range []struct {
+		in, want error
+	}{
+		{io.EOF, io.EOF},
+		{deadline, deadline},
+		{timedOut, timedOut},
+		{l4.ErrReset, l4.ErrReset},
+		{l4.ErrLimit, l4.ErrLimit},
+		{l4.ErrStallTimeout, l4.ErrStallTimeout},
+		{net.ErrClosed, net.ErrClosed},
+		{broken, broken},
+		{&net.OpError{Op: "local error", Err: errors.New("tls: bad record MAC")}, errClientTLSStream},
+		{&net.OpError{Op: "remote error", Err: errors.New("tls: internal error")}, errClientTLSStream},
+		{tls.RecordHeaderError{Msg: "tls: oversized record received"}, errClientTLSStream},
+		{errors.New("tls: too many ignored records"), errClientTLSStream},
+	} {
+		if err := tlsStreamErr(c.in); err != c.want {
+			t.Errorf("%v: got %v, want %v", c.in, err, c.want)
+		}
 	}
 }

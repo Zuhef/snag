@@ -144,7 +144,7 @@ http proxy with --mock: that proxy gets an empty mock block (add routes with
 	f.StringVar(&o.tlsServerName, "tls-server-name", "", "server name to verify on the upstream certificate")
 	f.StringVar(&o.tlsCAFile, "tls-ca-file", "", "PEM file of CA certificates for the upstream")
 	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
-	f.StringVar(&o.tlsClient, "tls-client", "", "terminate: snag terminates the clients' TLS with a certificate from the local CA (http and grpc)")
+	f.StringVar(&o.tlsClient, "tls-client", "", "terminate: snag terminates the clients' TLS with a certificate from the local CA (http, grpc and redis)")
 	f.StringArrayVar(&o.tlsCertNames, "tls-cert-name", nil, "DNS name or IP address of the certificate served to clients (repeatable; required with --tls-client terminate)")
 	f.StringVar(&o.tlsClientAuth, "tls-client-auth", "", "client certificate check: none (optional and require are not supported yet)")
 	f.StringVar(&o.tlsClientCAFile, "tls-client-ca-file", "", "PEM file of the CAs that sign client certificates (not supported yet)")

@@ -40,7 +40,8 @@ const (
 	PhaseStatement Phase = "statement"
 	// PhaseStartup is evaluated once per Postgres startup, before
 	// AuthenticationOk, and once per accepted Redis or MySQL connection,
-	// before anything is read or dialed.
+	// before anything is read or dialed (after the TLS handshake on a
+	// redis proxy with tls.client: terminate).
 	PhaseStartup Phase = "startup"
 	// PhaseCommand is evaluated once per inspected Redis command.
 	PhaseCommand Phase = "command"
@@ -296,7 +297,7 @@ type TLSSpec struct {
 	ServerName         string `yaml:"server_name,omitempty" json:"server_name,omitempty"`
 	CAFile             string `yaml:"ca_file,omitempty" json:"ca_file,omitempty"`
 	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
-	// Client is "" or ClientTLSTerminate (http and grpc proxies).
+	// Client is "" or ClientTLSTerminate (http, grpc and redis proxies).
 	Client string `yaml:"client,omitempty" json:"client,omitempty"`
 	// CertNames are the DNS names and IP addresses of the certificate snag
 	// presents to clients when it terminates their TLS.

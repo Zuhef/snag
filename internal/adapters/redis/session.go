@@ -723,13 +723,18 @@ func (s *session) delay(d time.Duration, tok Token) error {
 // drop or a protocol error are delivered. A client that stops sending is
 // treated as after its last request: the half-close goes to the server
 // and those replies still arrive, within the wait already armed. A client
-// reset, or the backend ending the session, ends it at once.
+// reset, or the backend ending the session, ends it at once; a broken
+// client TLS stream also ends it and is reported.
 func (s *session) discardClient() error {
 	if err := s.uw.Flush(); err != nil {
 		return err
 	}
-	if _, err := io.Copy(io.Discard, s.cr.Reader()); err == nil {
+	_, err := io.Copy(io.Discard, s.cr.Reader())
+	switch {
+	case err == nil:
 		return io.EOF
+	case errors.Is(err, errClientTLSStream):
+		s.fail(err)
 	}
 	return errEnded
 }

@@ -3,6 +3,7 @@ package redis
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -42,7 +43,7 @@ type testInjector struct {
 	doneCh      chan *testTok // receives each settled token when set
 }
 
-func (t *testInjector) Startup(id uint64) *Fault {
+func (t *testInjector) Startup(id uint64, _ *tls.ConnectionState) *Fault {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.startup == nil {

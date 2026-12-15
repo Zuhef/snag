@@ -570,7 +570,7 @@ request itself (404 until a route matches).
 | `--tls-server-name` | Server name to verify on the upstream certificate. |
 | `--tls-ca-file` | PEM file of CA certificates for the upstream. |
 | `--tls-insecure-skip-verify` | Do not verify the upstream certificate (dangerous). |
-| `--tls-client` | `terminate`: snag terminates the clients' TLS with a certificate from the local CA (`http` and `grpc`). |
+| `--tls-client` | `terminate`: snag terminates the clients' TLS with a certificate from the local CA (`http`, `grpc` and `redis`). |
 | `--tls-cert-name NAME` | A DNS name or IP address of that certificate (repeatable, at most 16; required with `--tls-client terminate`). |
 | `--tls-client-auth` | Client certificate check: `none`. `optional` and `require` are not supported yet and are refused. |
 | `--tls-client-ca-file` | PEM file of the CAs that sign client certificates; not supported yet and refused. |
