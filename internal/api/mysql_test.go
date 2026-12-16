@@ -43,7 +43,9 @@ func TestConfigRoundTripMySQL(t *testing.T) {
 	cfg.Rules = append(cfg.Rules, extra...)
 	cfg.Log.MySQLStatements = true
 	cfg.Proxies = append(cfg.Proxies, rules.ProxySpec{Name: "sql", Protocol: rules.ProtocolMySQL, Listen: "127.0.0.1:0",
-		Upstream: "127.0.0.1:1", MySQL: &rules.MySQLOptions{ClientTLS: rules.ClientTLSPassthrough}})
+		Upstream: "127.0.0.1:1", MySQL: &rules.MySQLOptions{ClientTLS: rules.ClientTLSPassthrough}},
+		rules.ProxySpec{Name: "sqlt", Protocol: rules.ProtocolMySQL, Listen: "127.0.0.1:0", Upstream: "127.0.0.1:1",
+			MySQL: &rules.MySQLOptions{ClientTLS: rules.ClientTLSTerminate}, TLS: &rules.TLSSpec{Upstream: true, CertNames: []string{"DB.Localhost"}}})
 	doc, err := json.Marshal(&cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +53,7 @@ func TestConfigRoundTripMySQL(t *testing.T) {
 	expect(t, h.do(http.MethodPut, "/v1/config", doc), http.StatusOK)
 	jsonDoc := h.do(http.MethodGet, "/v1/config", nil).body
 	for _, s := range []string{`"mysql_statements":true`, `"mysql":{"client_tls":"passthrough"}`,
+		`"tls":{"upstream":true,"cert_names":["db.localhost"],"client_auth":"none"},"mysql":{"client_tls":"terminate"}`,
 		`{"name":"munset","proxy":"*","enabled":true,"scope":"rule","actions":[{"mysql_error":{"preset":"mysql_deadlock"}}]}`,
 		`{"mysql_error":{"rollback":false,"close":false,"preset":"mysql_deadlock"}}`,
 		`{"mysql_error":{"preset":"mysql_too_many_connections"}}`, `{"mysql_terminate":{}}`, `{"mysql_delay":{"ms":0}}`,

@@ -18,6 +18,12 @@
 //              containing "snag_batch"
 //   sha2       none; the account uses caching_sha2_password and has never
 //              logged in (MySQL Connector/J only)
+//   tls        none; the relay terminates client TLS with a certificate
+//              for 127.0.0.1 issued by the root in the file named by the
+//              properties ca (PEM, for MariaDB Connector/J) and truststore
+//              (PKCS12 with password truststorepass, for MySQL Connector/J).
+//              With MySQL Connector/J on mysqld the account uses
+//              caching_sha2_password and has never logged in.
 //
 // The table snag_cj (k INT PRIMARY KEY, v VARCHAR(32)) exists and is empty.
 // Exits 0 when every check passes.
@@ -223,6 +229,30 @@ public class ConnectorJ {
         System.out.println("sha2 ok");
     }
 
+    static void tls() throws SQLException {
+        boolean mysql = conf.getProperty("scheme").equals("mysql");
+        String[] verify = mysql
+                ? new String[] {"sslMode", "VERIFY_IDENTITY", "trustCertificateKeyStoreUrl", "file:" + conf.getProperty("truststore"),
+                        "trustCertificateKeyStoreType", "PKCS12", "trustCertificateKeyStorePassword", conf.getProperty("truststorepass")}
+                : new String[] {"sslMode", "verify-full", "serverSslCert", conf.getProperty("ca")};
+        // Without the root the driver refuses the certificate.
+        try (Connection c = connect("sslMode", mysql ? "VERIFY_CA" : "verify-ca")) {
+            throw new AssertionError("TLS without the root: got success");
+        } catch (SQLException e) {
+            System.out.println("untrusted: " + e.getClass().getName() + ": " + e.getMessage());
+        }
+        try (Connection c = connect(verify)) {
+            System.out.println("tls: " + scalar(c, "SELECT CURRENT_USER()"));
+            try (PreparedStatement sel = c.prepareStatement("SELECT ? + 1")) {
+                sel.setInt(1, 41);
+                try (ResultSet rs = sel.executeQuery()) {
+                    check(rs.next() && rs.getInt(1) == 42, "prepared select over TLS");
+                }
+            }
+        }
+        System.out.println("tls ok");
+    }
+
     public static void main(String[] args) throws IOException, SQLException {
         try (FileInputStream in = new FileInputStream(args[0])) {
             conf.load(in);
@@ -238,6 +268,7 @@ public class ConnectorJ {
             case "terminate" -> terminate();
             case "batch" -> batch();
             case "sha2" -> sha2();
+            case "tls" -> tls();
             default -> throw new IllegalArgumentException("unknown case " + args[1]);
         }
     }

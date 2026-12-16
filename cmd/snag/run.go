@@ -60,8 +60,8 @@ func newRunCmd(g *globalFlags) *cobra.Command {
 COMMAND with SNAG_API and SNAG_TOKEN set (so tests can add faults with the Go
 client or the CLI), forward SIGINT and SIGTERM to it, and write a JSON report
 and/or a JUnit XML report when it exits. When a proxy of the config
-terminates client TLS (tls.client: terminate, or pg.client_tls: terminate;
-also a disabled one),
+terminates client TLS (tls.client: terminate, pg.client_tls: terminate or
+mysql.client_tls: terminate; also a disabled one),
 SNAG_CA_CERT names the local CA's root certificate (root.pem).
 
 --ephemeral-ca uses a new CA held in memory for this run instead of the

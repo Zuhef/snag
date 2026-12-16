@@ -2,9 +2,16 @@ package mysqltest
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"runtime"
 	"strings"
 	"testing"
@@ -373,4 +380,56 @@ func TestRespond(t *testing.T) {
 		}
 	}
 	cl.Close()
+}
+
+// testTLS returns a server config with a self-signed certificate for
+// 127.0.0.1 and a client config that trusts it.
+func testTLS(t *testing.T) (srv, cli *tls.Config) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}},
+		&tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}
+}
+
+// TestTLSLogin: SSLRequest at seq 1, the handshake response at seq 2 inside
+// TLS, the auth exchange one sequence id later, and a wrong password sent
+// in cleartext inside TLS after the full authentication request.
+func TestTLSLogin(t *testing.T) {
+	srvCfg, cliCfg := testTLS(t)
+	srv := start(t, &Server{Plugin: native, TLS: srvCfg, Users: map[string]User{
+		"n": {Password: "pw"}, "s": {Password: "pw", Plugin: sha2},
+	}, Respond: func([]byte) []byte { return Packets(1, OK(0, 0, StatusAutocommit, 0)) }})
+	for _, u := range []string{"n", "s"} {
+		cl := dial(t, srv.Addr(), Config{User: u, Password: "pw", TLS: cliCfg})
+		if _, ok := cl.conn.(*tls.Conn); !ok || cl.Caps&CapSSL == 0 || cl.FastAuth != (u == "s") {
+			t.Fatalf("%s: conn %T caps %#x fast %v", u, cl.conn, cl.Caps, cl.FastAuth)
+		}
+		if _, err := cl.Query("SELECT 1"); err != nil {
+			t.Fatalf("%s: %v", u, err)
+		}
+	}
+	_, err := Dial(srv.Addr(), Config{User: "s", Password: "nope", TLS: cliCfg})
+	var se *ServerError
+	if !errors.As(err, &se) || se.Code != 1045 {
+		t.Fatalf("wrong password over TLS: %v, want ERR 1045", err)
+	}
+	if _, err := Dial(srv.Addr(), Config{User: "n", Password: "pw", TLS: cliCfg, Caps: DefaultCaps}); err != nil {
+		t.Fatal(err)
+	}
+	plain := start(t, &Server{Caps: ServerCaps &^ CapSSL, Users: map[string]User{"n": {}}})
+	if _, err := Dial(plain.Addr(), Config{User: "n", TLS: cliCfg}); err == nil || !strings.Contains(err.Error(), "does not offer TLS") {
+		t.Fatalf("TLS to a server without it: %v", err)
+	}
 }

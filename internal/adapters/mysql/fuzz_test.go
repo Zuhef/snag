@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 )
 
@@ -259,44 +261,61 @@ func FuzzFrameChain(f *testing.F) {
 // against a model of what they must change, then runs the whole connection
 // phase with the inputs on real sockets: no panic, an end within the
 // timeouts, memory that follows the input, and the client always getting
-// exactly the masked greeting first.
+// exactly the masked greeting first. With terminate set the relay
+// terminates client TLS (and uses TLS upstream): it offers CLIENT_SSL, and
+// what follows an SSLRequest is the client's TLS handshake.
 func FuzzHandshake(f *testing.F) {
 	for _, s := range recordedSeeds(f) {
 		g := s[4 : 4+(int(s[0])|int(s[1])<<8)]
-		if _, err := maskGreeting(bytes.Clone(g)); err != nil {
+		if _, err := maskGreeting(bytes.Clone(g), capAllow); err != nil {
 			f.Fatalf("recorded greeting: %v", err)
 		}
-		f.Add(g, testResponse(cliCaps, 0), s[4+len(g):])
-		f.Add(g, testResponse(0x001aa284, 0x8|0x1), s[4+len(g):])
+		f.Add(g, testResponse(cliCaps, 0), s[4+len(g):], false)
+		f.Add(g, testResponse(0x001aa284, 0x8|0x1), s[4+len(g):], false)
+		f.Add(g, testResponse(cliCaps, 0), s[4+len(g):], true)
 	}
-	f.Add(testGreeting(mariadbCaps, mariadbExt), testResponse(cliCaps|capSSL, 0)[:32], []byte{})
-	f.Add(testGreeting(mysqldCaps, 0), testResponse(cliCaps, 0), mysqltest.Packets(2, []byte{1, 4}, mysqltest.Err(1045, "28000", "x")))
+	f.Add(testGreeting(mariadbCaps, mariadbExt), testResponse(cliCaps|capSSL, 0)[:32], []byte{}, false)
+	f.Add(testGreeting(mysqldCaps, 0), testResponse(cliCaps, 0), mysqltest.Packets(2, []byte{1, 4}, mysqltest.Err(1045, "28000", "x")), false)
+	// Terminate: an SSLRequest with a ClientHello in the same write, one
+	// with plaintext after it, a long one, and an SSLRequest alone.
+	hello := clientHello(f, &tls.Config{ServerName: "db.localhost"})
+	sslReq := testResponse(cliCaps|capSSL, 0)[:32]
+	f.Add(testGreeting(mysqldCaps, 0), sslReq, hello, true)
+	f.Add(testGreeting(mariadbCaps, mariadbExt), sslReq, hello, true)
+	f.Add(testGreeting(mysqldCaps, 0), sslReq, mysqltest.Packets(2, testResponse(cliCaps|capSSL, 0)), true)
+	f.Add(testGreeting(mysqldCaps, 0), testResponse(cliCaps|capSSL, 0), []byte{}, true)
+	f.Add(testGreeting(mysqldCaps, 0), sslReq, []byte{}, true)
+	srvCfg, cliCfg := testTLS(f)
 	ln, err := net.Listen("unix", filepath.Join(f.TempDir(), "s"))
 	if err != nil {
 		f.Fatal(err)
 	}
 	f.Cleanup(func() { ln.Close() })
-	f.Fuzz(func(t *testing.T, greet, resp, srv []byte) {
+	f.Fuzz(func(t *testing.T, greet, resp, srv []byte, terminate bool) {
+		allow, opts := capAllow, Options{}
+		if terminate {
+			allow, opts = capAllow|capSSL, Options{ClientTLS: ClientTLSTerminate, ClientTLSConfig: srvCfg, UpstreamTLS: cliCfg}
+		}
 		buf := make([]byte, max(len(greet), len(resp)))
 		p := buf[:len(greet)]
 		copy(p, greet)
-		g, err := maskGreeting(p)
+		g, err := maskGreeting(p, allow)
 		if err == nil {
 			at := bytes.IndexByte(greet[1:], 0) + 1 + 1 + 4 + 8 + 1
 			caps := uint32(binary.LittleEndian.Uint16(greet[at:])) | uint32(binary.LittleEndian.Uint16(greet[at+5:]))<<16
 			want := bytes.Clone(greet)
-			binary.LittleEndian.PutUint16(want[at:], uint16(caps&capAllow))
-			binary.LittleEndian.PutUint16(want[at+5:], uint16((caps&capAllow)>>16))
+			binary.LittleEndian.PutUint16(want[at:], uint16(caps&allow))
+			binary.LittleEndian.PutUint16(want[at+5:], uint16((caps&allow)>>16))
 			if caps&capLongPassword == 0 {
 				binary.LittleEndian.PutUint32(want[at+14:], binary.LittleEndian.Uint32(greet[at+14:])&extExtendedMetadata)
 			}
-			if g.caps != caps || g.offered != caps&capAllow || g.offered&^capAllow != 0 || g.extOff&^extAllow != 0 || !bytes.Equal(p, want) {
+			if g.caps != caps || g.offered != caps&allow || g.offered&^allow != 0 || g.extOff&^extAllow != 0 || !bytes.Equal(p, want) {
 				t.Fatalf("masked %+v\n% x\nwant\n% x", g, p, want)
 			}
-			if g2, err := maskGreeting(bytes.Clone(p)); err != nil || g2.offered != g.offered || g2.extOff != g.extOff {
+			if g2, err := maskGreeting(bytes.Clone(p), allow); err != nil || g2.offered != g.offered || g2.extOff != g.extOff {
 				t.Fatalf("masking is not idempotent: %+v %v", g2, err)
 			}
-			if a := testing.AllocsPerRun(1, func() { copy(p, greet); _, _ = maskGreeting(p) }); a != 0 {
+			if a := testing.AllocsPerRun(1, func() { copy(p, greet); _, _ = maskGreeting(p, allow) }); a != 0 {
 				t.Fatalf("maskGreeting allocated %v times", a)
 			}
 		} else if !errors.Is(err, ErrProtocol) {
@@ -305,7 +324,7 @@ func FuzzHandshake(f *testing.F) {
 
 		rg := g
 		if err != nil {
-			rg = mustGreeting(testGreeting([]uint32{mysqldCaps, mariadbCaps}[len(resp)%2], mariadbExt))
+			rg, _ = maskGreeting(testGreeting([]uint32{mysqldCaps, mariadbCaps}[len(resp)%2], mariadbExt), allow)
 		}
 		q := buf[:len(resp)]
 		copy(q, resp)
@@ -315,7 +334,7 @@ func FuzzHandshake(f *testing.F) {
 		if !refuse {
 			client, cext = binary.LittleEndian.Uint32(resp), binary.LittleEndian.Uint32(resp[28:])
 			mysqlClient := client&capLongPassword != 0
-			refuse = client&capProtocol41 == 0 || client&capSSL != 0 || client&^rg.offered&capRefuse != 0 ||
+			refuse = client&capProtocol41 == 0 || client&capSSL != 0 && rg.offered&capSSL == 0 || client&^rg.offered&capRefuse != 0 ||
 				!rg.mariadb && cext != 0 || rg.mariadb && !mysqlClient && cext&^rg.extOff&extRefuse != 0
 		}
 		switch {
@@ -342,14 +361,14 @@ func FuzzHandshake(f *testing.F) {
 		runtime.ReadMemStats(&before)
 		upstreamBytes := append(mysqltest.Packets(0, greet), srv...)
 		clientBytes := append(mysqltest.Packets(1, resp), srv...)
-		got := fuzzConnPhase(t, ln, upstreamBytes, clientBytes)
+		got := fuzzConnPhase(t, ln, upstreamBytes, clientBytes, opts)
 		runtime.ReadMemStats(&after)
 		if d := after.TotalAlloc - before.TotalAlloc; d > uint64(8*(len(greet)+len(resp)+2*len(srv))+2<<20) {
 			t.Fatalf("allocated %d bytes for %d bytes of input", d, len(greet)+len(resp)+len(srv))
 		}
-		if _, err := maskGreeting(bytes.Clone(greet)); err == nil && len(greet) <= maxGreeting {
+		if g, err := maskGreeting(bytes.Clone(greet), allow); err == nil && len(greet) <= maxGreeting && (!terminate || g.caps&capSSL != 0) {
 			masked := bytes.Clone(greet)
-			_, _ = maskGreeting(masked)
+			_, _ = maskGreeting(masked, allow)
 			if !bytes.HasPrefix(got, mysqltest.Packets(0, masked)) {
 				t.Fatalf("client got % x, want the masked greeting first", got[:min(len(got), 64)])
 			}
@@ -358,7 +377,7 @@ func FuzzHandshake(f *testing.F) {
 }
 
 func mustGreeting(p []byte) greeting {
-	g, err := maskGreeting(p)
+	g, err := maskGreeting(p, capAllow)
 	if err != nil {
 		panic(err)
 	}
@@ -382,13 +401,13 @@ func fuzzPair(t *testing.T, ln net.Listener) (net.Conn, net.Conn) {
 // fuzzConnPhase runs HandleConn with an upstream that sends upstreamBytes
 // and a client that sends clientBytes, each then half-closing, and returns
 // what the client received.
-func fuzzConnPhase(t *testing.T, ln net.Listener, upstreamBytes, clientBytes []byte) []byte {
+func fuzzConnPhase(t *testing.T, ln net.Listener, upstreamBytes, clientBytes []byte, opts Options) []byte {
 	cl, relayClient := fuzzPair(t, ln)
 	up, relayUp := fuzzPair(t, ln)
 	defer cl.Close()
 	defer up.Close()
-	r := New(func(context.Context) (net.Conn, error) { return relayUp, nil }, nil,
-		Options{StartupTimeout: time.Second, ConnectTimeout: time.Second, UpstreamTLS: nil})
+	opts.StartupTimeout, opts.ConnectTimeout = time.Second, time.Second
+	r := New(func(context.Context) (net.Conn, error) { return relayUp, nil }, nil, opts)
 	done := make(chan error, 1)
 	go func() { done <- r.HandleConn(context.Background(), relayClient, 1) }()
 	go func() {
@@ -404,7 +423,8 @@ func fuzzConnPhase(t *testing.T, ln net.Listener, upstreamBytes, clientBytes []b
 	got, _ := io.ReadAll(io.LimitReader(cl, 4<<20))
 	select {
 	case err := <-done:
-		if err != nil && !errors.Is(err, ErrProtocol) && !errors.Is(err, ErrFullAuthTLS) && !strings.HasPrefix(err.Error(), "upstream ") {
+		if err != nil && !errors.Is(err, ErrProtocol) && !errors.Is(err, ErrFullAuthTLS) && !strings.HasPrefix(err.Error(), "upstream ") &&
+			!errors.As(err, new(*adapter.ClientHandshakeError)) && err != errClientTLSConn {
 			t.Fatalf("HandleConn: %v", err)
 		}
 	case <-time.After(5 * time.Second):

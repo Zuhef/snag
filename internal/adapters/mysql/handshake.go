@@ -11,6 +11,8 @@ import (
 	"os"
 	"sync/atomic"
 	"time"
+
+	"github.com/zuhef/snag/internal/adapter"
 )
 
 // Capability flags (mysql_com.h).
@@ -53,7 +55,8 @@ const (
 )
 
 // capAllow is what the relay lets the server offer. Everything else is
-// masked: SSL (the relay must see every packet), compression, optional
+// masked: SSL (the relay must see every packet; a terminating relay adds
+// it, as it reads the client's packets inside TLS), compression, optional
 // result-set metadata, query attributes, the capability extension,
 // CLIENT_RESERVED (bit 14) and unknown bits, because the relay follows
 // responses by their layout.
@@ -112,8 +115,9 @@ type greeting struct {
 var errPre41 = fmt.Errorf("%w: upstream speaks a pre-4.1 protocol; use protocol tcp", ErrProtocol)
 
 // maskGreeting checks a HandshakeV10 payload and masks its capability
-// fields in place to what the relay allows. No other byte changes.
-func maskGreeting(p []byte) (g greeting, err error) {
+// fields in place to allow (capAllow, with capSSL when the relay
+// terminates client TLS). No other byte changes.
+func maskGreeting(p []byte, allow uint32) (g greeting, err error) {
 	if len(p) == 0 || p[0] != 10 {
 		return g, errPre41
 	}
@@ -138,7 +142,7 @@ func maskGreeting(p []byte) (g greeting, err error) {
 		return g, fmt.Errorf("%w: malformed upstream greeting", ErrProtocol)
 	}
 	g.caps = uint32(binary.LittleEndian.Uint16(p[at:])) | uint32(binary.LittleEndian.Uint16(p[at+5:]))<<16
-	g.offered = g.caps & capAllow
+	g.offered = g.caps & allow
 	binary.LittleEndian.PutUint16(p[at:], uint16(g.offered))
 	binary.LittleEndian.PutUint16(p[at+5:], uint16(g.offered>>16))
 	if g.mariadb = g.caps&capLongPassword == 0; g.mariadb {
@@ -149,7 +153,11 @@ func maskGreeting(p []byte) (g greeting, err error) {
 	return g, nil
 }
 
-var errClientTLS = fmt.Errorf("%w: client requested TLS; this mysql proxy has client_tls: deny (use client_tls: passthrough to relay TLS end to end)", ErrProtocol)
+var (
+	errClientTLS     = fmt.Errorf("%w: client requested TLS; this mysql proxy has client_tls: deny (use client_tls: terminate, with tls.upstream and tls.cert_names, to terminate it with the local CA, or client_tls: passthrough to relay TLS end to end)", ErrProtocol)
+	errDataBeforeTLS = fmt.Errorf("%w: client sent data with its TLS request; nothing may come before TLS", ErrProtocol)
+	errSecondTLS     = fmt.Errorf("%w: client requested TLS inside TLS", ErrProtocol)
+)
 
 // refusal is a client error answered with an ERR packet before closing.
 type refusal struct{ error }
@@ -166,7 +174,7 @@ func checkResponse(p []byte, g greeting) (eff, ext uint32, err error) {
 	if client&capProtocol41 == 0 {
 		return 0, 0, fmt.Errorf("%w: client does not speak protocol 4.1", ErrProtocol)
 	}
-	if client&capSSL != 0 {
+	if client&capSSL != 0 && g.offered&capSSL == 0 {
 		return 0, 0, refusal{errClientTLS}
 	}
 	if bad := client &^ g.offered & capRefuse; bad != 0 {
@@ -197,7 +205,7 @@ func checkResponse(p []byte, g greeting) (eff, ext uint32, err error) {
 // response and, with UpstreamTLS, starts TLS. The returned session
 // relays the rest. A nil session means the connection is over and err is
 // what HandleConn returns.
-func (r *Relay) connect(ctx context.Context, client net.Conn) (s *session, err error) {
+func (r *Relay) connect(ctx context.Context, client net.Conn, id uint64) (s *session, err error) {
 	deadline := time.Now().Add(r.opts.StartupTimeout)
 	_ = client.SetReadDeadline(deadline)
 	refuse := func(err error) (*session, error) {
@@ -245,7 +253,11 @@ func (r *Relay) connect(ctx context.Context, client net.Conn) (s *session, err e
 	case seq != 0:
 		return refuse(fmt.Errorf("%w: upstream greeting with sequence id %d", ErrProtocol, seq))
 	}
-	g, err := maskGreeting(p)
+	allow := capAllow
+	if r.opts.ClientTLS == ClientTLSTerminate {
+		allow |= capSSL
+	}
+	g, err := maskGreeting(p, allow)
 	if err != nil {
 		return refuse(err)
 	}
@@ -273,70 +285,171 @@ func (r *Relay) connect(ctx context.Context, client net.Conn) (s *session, err e
 			_ = client.SetReadDeadline(time.Unix(1, 0))
 		}
 	}()
-	resp, eff, ext, cerr := readResponse(newFrameReader(cbr), g)
+	// leg is the client as the relay reads and writes it, the TLS conn
+	// once a client's TLS was terminated; seq is the sequence id of the
+	// client's handshake response, 2 after an SSLRequest.
+	leg, seq := client, byte(1)
+	var handshaking bool // the client's TLS handshake started and did not complete
+	resp, eff, ext, ssl, cerr := readResponse(newFrameReader(cbr), g, seq)
+	if cerr == nil && ssl {
+		handshaking = true
+		var tc *tls.Conn
+		if tc, cerr = r.terminateTLS(ctx, id, client, cbr); cerr == nil {
+			handshaking, leg, seq = false, tlsClientConn{tc}, 2
+			cfr = &flushReader{r: leg}
+			cbr = bufio.NewReaderSize(cfr, bufSize)
+			resp, eff, ext, ssl, cerr = readResponse(newFrameReader(cbr), g, seq)
+		}
+	}
 	stopped.Store(true)
 	_ = upstream.SetReadDeadline(time.Unix(1, 0))
 	<-wdone
 	_ = upstream.SetReadDeadline(deadline)
+	var he *adapter.ClientHandshakeError
 	switch {
-	case ubr.Buffered() > 0:
-		return nil, r.upstreamFirst(client, ur)
-	case watchErr != nil && !errors.Is(watchErr, os.ErrDeadlineExceeded):
-		// The server closed while waiting for the client.
+	case handshaking && errors.As(cerr, &he):
+		// The handshake failed, or the server gave up during it (a
+		// timeout): no plaintext may be written into it.
+		client.Close()
+		return nil, cerr
+	case ubr.Buffered() > 0 && handshaking:
+		// The server gave up while a refusal was due.
 		client.Close()
 		return nil, nil
+	case ubr.Buffered() > 0:
+		return nil, r.upstreamFirst(leg, ur)
+	case watchErr != nil && !errors.Is(watchErr, os.ErrDeadlineExceeded):
+		// The server closed while waiting for the client.
+		leg.Close()
+		return nil, nil
 	case fired.Load() || cerr != nil && benign(cerr):
-		client.Close()
+		leg.Close()
 		return nil, nil
 	case cerr != nil:
 		var rf refusal
 		if errors.As(cerr, &rf) {
-			_, _ = writePacket(client, 2, errPacket(errHandshake, "08S01", "snag: "+rf.Error()))
-			lingerClose(client)
+			_, _ = writePacket(leg, seq+1, errPacket(errHandshake, "08S01", "snag: "+rf.Error()))
+			lingerClose(leg)
 			return nil, rf.error
 		}
-		client.Close()
+		leg.Close()
 		return nil, cerr
 	}
 
+	// shift is 1 for a plaintext client whose server leg took a sequence
+	// id for snag's SSLRequest, 0 for a TLS client, whose own SSLRequest
+	// took the same one.
 	var shift byte
 	if r.opts.UpstreamTLS != nil {
 		tc, err := r.startTLS(ctx, upstream, resp, eff, ext, g)
 		if err != nil {
-			_, _ = writePacket(client, 2, errPacket(errHandshake, "08S01", "snag: "+err.Error()))
-			lingerClose(client)
+			_, _ = writePacket(leg, seq+1, errPacket(errHandshake, "08S01", "snag: "+err.Error()))
+			lingerClose(leg)
 			return nil, err
 		}
-		upstream, shift = tc, 1
+		upstream, shift = tc, 2-seq
 		binary.LittleEndian.PutUint32(resp, eff|capSSL)
 	}
-	s = newSession(ctx, r, client, cbr, cfr, upstream, stopU, shift, eff, g.mariadb, deadline)
-	if _, err := writePacket(s.uw, 1+shift, resp); err != nil || s.uw.Flush() != nil {
-		client.Close()
+	s = newSession(ctx, r, leg, cbr, cfr, upstream, stopU, shift, eff, g.mariadb, deadline)
+	if _, err := writePacket(s.uw, seq+shift, resp); err != nil || s.uw.Flush() != nil {
+		leg.Close()
 		return nil, nil
 	}
 	return s, nil
 }
 
-// readResponse reads the client's first packet. A packet that cannot be a
+// terminateTLS runs the server side of the client's TLS handshake after
+// its SSLRequest. Bytes the client sent with the SSLRequest can only be
+// the start of its ClientHello (a TLS handshake record); anything else
+// was sent in plaintext before TLS and is refused, so it is never read as
+// a packet inside TLS. A failed handshake is returned as an
+// *adapter.ClientHandshakeError naming its class only.
+func (r *Relay) terminateTLS(ctx context.Context, id uint64, raw net.Conn, cbr *bufio.Reader) (*tls.Conn, error) {
+	if b, _ := cbr.Peek(min(cbr.Buffered(), 1)); len(b) == 1 && b[0] != 0x16 {
+		return nil, refusal{errDataBeforeTLS}
+	}
+	if r.opts.OnClientHandshake != nil {
+		r.opts.OnClientHandshake(id)
+	}
+	// The handshake reads through cbr, which may hold the ClientHello.
+	tc, hc, err := adapter.ServerHandshake(ctx, bufConn{cbr, raw}, r.opts.ClientTLSConfig)
+	if err != nil {
+		return nil, &adapter.ClientHandshakeError{Class: adapter.ClassifyClientHandshake(err, raw, hc), SNI: hc.SNI()}
+	}
+	if r.opts.OnClientTLS != nil {
+		r.opts.OnClientTLS(id, tc.ConnectionState())
+	}
+	return tc, nil
+}
+
+// bufConn is a connection read through a bufio.Reader that may already
+// hold bytes of it.
+type bufConn struct {
+	r *bufio.Reader
+	net.Conn
+}
+
+func (c bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// errClientTLSConn stands for a TLS failure on the client leg after the
+// handshake; the TLS library's text must not reach events or logs.
+var errClientTLSConn = errors.New("mysql: client TLS error")
+
+// tlsClientConn is a terminated client connection whose read and write
+// errors, other than the ordinary ends of a connection, are
+// errClientTLSConn.
+type tlsClientConn struct{ *tls.Conn }
+
+func (c tlsClientConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, cleanTLSErr(err)
+}
+
+func (c tlsClientConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, cleanTLSErr(err)
+}
+
+func cleanTLSErr(err error) error {
+	if benign(err) {
+		return err
+	}
+	return errClientTLSConn
+}
+
+// readResponse reads the client's handshake response, which must have
+// sequence id want: 1, or 2 inside TLS. A packet that cannot be a
 // handshake response (an HTTP request, a TLS ClientHello) is refused from
-// its header or its first 32 bytes, before anything else is read.
-func readResponse(cr *frameReader, g greeting) (p []byte, eff, ext uint32, err error) {
+// its header or its first 32 bytes, before anything else is read. On a
+// relay that offers TLS, a 32-byte packet with CLIENT_SSL at sequence id
+// 1 is an SSLRequest: it is returned with ssl set, and nothing after it
+// is read.
+func readResponse(cr *frameReader, g greeting, want byte) (p []byte, eff, ext uint32, ssl bool, err error) {
 	n, seq, err := cr.readHeader()
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
 	}
-	if seq != 1 || n > maxAuthPacket || n < 32 {
-		return nil, 0, 0, fmt.Errorf("%w: client's first packet has sequence id %d and %d bytes; not a MySQL client", ErrProtocol, seq, n)
+	if seq != want || n > maxAuthPacket || n < 32 {
+		return nil, 0, 0, false, fmt.Errorf("%w: client's first packet has sequence id %d and %d bytes; not a MySQL client", ErrProtocol, seq, n)
 	}
 	if p, err = cr.readBody(32); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
+	}
+	if g.offered&capSSL != 0 && binary.LittleEndian.Uint32(p)&capSSL != 0 {
+		switch {
+		case want == 1 && n == 32:
+			return p, 0, 0, true, nil
+		case want == 1:
+			return nil, 0, 0, false, refusal{errDataBeforeTLS}
+		case n == 32:
+			return nil, 0, 0, false, refusal{errSecondTLS}
+		}
 	}
 	if eff, ext, err = checkResponse(p, g); err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
 	}
 	rest, err := cr.readBody(n - 32)
-	return append(p, rest...), eff, ext, err
+	return append(p, rest...), eff, ext, false, err
 }
 
 // upstreamFirst handles a server packet that arrived before the client's

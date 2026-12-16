@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
@@ -39,7 +40,12 @@ const mysqlStatementDetailLen = 200
 // empty, and MySQL.Rollback stays set when the requested ROLLBACK ran
 // before the server failed the SIGNAL. A startup fault produces one fault
 // event without ReqID; a startup that passes produces none. Events hold
-// statement text only with log.mysql_statements, normalized.
+// statement text only with log.mysql_statements, normalized. On a
+// connection whose client TLS snag terminated, the statement and error
+// events this handler emits carry event.tls (the startup fault is decided
+// before the greeting, so before any TLS, and the proxy's connection
+// events do not); a failed client handshake produces one error event with
+// its class only, or none for a probe.
 type mysqlHandler struct {
 	env    *adapter.Env
 	relay  *mysql.Relay
@@ -57,6 +63,11 @@ type mysqlConn struct {
 
 	mu  sync.Mutex
 	rng *rand.Rand // jitter, seeded fnv64a(seed || connID)
+	// tls describes the client's terminated TLS, nil on a plaintext
+	// session. Set before the handshake response, never written again.
+	tls *events.TLSInfo
+	// handshake is set while the client's TLS handshake runs.
+	handshake bool
 }
 
 // mysqlToken is the pending terminal event of one statement.
@@ -84,8 +95,16 @@ func newMySQLHandler(env *adapter.Env) (adapter.Handler, error) {
 	if env == nil || env.RuleSet == nil || env.Emit == nil || env.Dial == nil || env.NextReqID == nil {
 		return nil, errors.New("mysql adapter: env must set RuleSet, Emit, Dial and NextReqID")
 	}
-	if env.ClientTLS != nil {
+	terminate := env.Spec.TerminatesClientTLS()
+	switch {
+	case terminate && env.ClientTLS == nil:
+		return nil, errors.New("mysql adapter: mysql.client_tls: terminate needs a server TLS config")
+	case !terminate && env.ClientTLS != nil:
 		return nil, errors.New("mysql adapter: this proxy relays plaintext and cannot terminate client TLS")
+	case env.ClientTLS != nil && env.ClientTLS.ClientAuth != tls.NoClientCert:
+		// Validation refuses client_auth on mysql; a plaintext client would
+		// skip the check, so a config that asks for certificates fails closed.
+		return nil, errors.New("mysql adapter: mysql proxies do not check client certificates")
 	}
 	h := &mysqlHandler{env: env, logger: env.Logger, conns: map[uint64]*mysqlConn{}}
 	if h.logger == nil {
@@ -95,13 +114,21 @@ func newMySQLHandler(env *adapter.Env) (adapter.Handler, error) {
 		h.env.Log = func() rules.LogConfig { return rules.LogConfig{} }
 	}
 	opts := mysql.Options{ClientTLS: mysql.ClientTLSDeny, UpstreamTLS: env.UpstreamTLS, Logger: h.logger}
-	if env.Spec.MySQL != nil && env.Spec.MySQL.ClientTLS == rules.ClientTLSPassthrough {
+	switch {
+	case env.Spec.MySQL != nil && env.Spec.MySQL.ClientTLS == rules.ClientTLSPassthrough:
 		opts.ClientTLS = mysql.ClientTLSPassthrough
-	} else {
-		h.logger.Info("client TLS is denied: clients that prefer TLS continue in plaintext, clients that require it fail (client_tls: passthrough relays TLS untouched)")
-		if env.UpstreamTLS != nil {
-			h.logger.Warn("caching_sha2_password full authentication cannot work over tls.upstream from a plaintext client; warm the server's auth cache with one login over TLS or a socket, or use client_tls: passthrough")
+	case terminate:
+		opts.ClientTLS, opts.ClientTLSConfig, opts.OnClientTLS = mysql.ClientTLSTerminate, env.ClientTLS, h.clientTLS
+		opts.OnClientHandshake = h.clientHandshake
+	default:
+		h.logger.Info("client TLS is denied: clients that prefer TLS continue in plaintext, clients that require it fail (use client_tls: terminate (with tls.upstream and tls.cert_names) to terminate it with the local CA, or client_tls: passthrough to relay TLS untouched)")
+	}
+	if opts.ClientTLS != mysql.ClientTLSPassthrough && env.UpstreamTLS != nil {
+		fix := "warm the server's auth cache with one login over TLS or a socket, or use client_tls: passthrough"
+		if terminate {
+			fix = "connect the client with TLS, " + fix
 		}
+		h.logger.Warn("caching_sha2_password full authentication cannot work over tls.upstream from a plaintext client; " + fix)
 	}
 	h.relay = mysql.New(mysql.DialFunc(env.Dial), h, opts)
 	return h, nil
@@ -117,7 +144,8 @@ func (h *mysqlHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	s := connSeed(h.env.RuleSet().Seed(), connID)
-	h.conns[connID] = &mysqlConn{cancel: cancel, rng: rand.New(rand.NewPCG(s, s^0x9e3779b97f4a7c15))}
+	pc := &mysqlConn{cancel: cancel, rng: rand.New(rand.NewPCG(s, s^0x9e3779b97f4a7c15))}
+	h.conns[connID] = pc
 	h.wg.Add(1)
 	h.mu.Unlock()
 	defer func() {
@@ -135,15 +163,68 @@ func (h *mysqlHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64)
 	if err == nil || cctx.Err() != nil || adapter.L4FaultEnded(c) {
 		return
 	}
+	var he *adapter.ClientHandshakeError
+	if errors.As(err, &he) {
+		// Only the class is published; an empty one is a probe.
+		if he.Class != "" {
+			h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: he.Error()})
+		}
+		return
+	}
 	h.logger.Debug("mysql connection ended", "conn_id", connID, "err", err)
-	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: err.Error()})
+	h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: err.Error(), TLS: pc.tlsInfo()})
+}
+
+// clientHandshake marks a connection whose client TLS handshake starts
+// (mysql.Options.OnClientHandshake); after Shutdown it is ended at once.
+func (h *mysqlHandler) clientHandshake(connID uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if pc := h.conns[connID]; pc != nil {
+		pc.mu.Lock()
+		pc.handshake = true
+		pc.mu.Unlock()
+		if h.closed {
+			pc.cancel()
+		}
+	}
+}
+
+// clientTLS records the terminated TLS of a connection
+// (mysql.Options.OnClientTLS).
+func (h *mysqlHandler) clientTLS(connID uint64, cs tls.ConnectionState) {
+	if pc := h.conn(connID); pc != nil {
+		pc.mu.Lock()
+		pc.tls, pc.handshake = adapter.TLSInfoFrom(cs), false
+		pc.mu.Unlock()
+	}
+}
+
+// tlsInfo is the event.tls of connection pc, nil on a plaintext session.
+func (pc *mysqlConn) tlsInfo() *events.TLSInfo {
+	if pc == nil {
+		return nil
+	}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.tls
 }
 
 // Shutdown implements adapter.Handler: no new connections are served,
-// running sessions get until ctx is done, then they are closed.
+// connections in their client TLS handshake are closed, running sessions
+// get until ctx is done, then they are closed.
 func (h *mysqlHandler) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closed = true
+	// A connection still in its TLS handshake holds no session: end it now
+	// instead of waiting for a stalled client.
+	for _, pc := range h.conns {
+		pc.mu.Lock()
+		if pc.handshake {
+			pc.cancel()
+		}
+		pc.mu.Unlock()
+	}
 	h.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
@@ -278,7 +359,7 @@ func (h *mysqlHandler) Statement(connID uint64, st mysql.StatementInfo) (*mysql.
 	spec := &h.env.Spec
 	tok := &mysqlToken{term: -1, ev: events.Event{
 		Kind: events.KindPass, ConnID: connID, ReqID: h.env.NextReqID(),
-		MySQL: &events.MySQLInfo{Command: st.Command},
+		MySQL: &events.MySQLInfo{Command: st.Command}, TLS: h.conn(connID).tlsInfo(),
 	}}
 	if h.env.Log().MySQLStatements {
 		tok.ev.Detail = events.NormalizeMySQL(st.SQL, mysqlStatementDetailLen)

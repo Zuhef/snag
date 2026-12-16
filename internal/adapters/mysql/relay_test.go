@@ -244,7 +244,7 @@ func TestMaskGreeting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := testGreeting(tc.caps, tc.ext)
 			p := bytes.Clone(orig)
-			g, err := maskGreeting(p)
+			g, err := maskGreeting(p, capAllow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,12 +268,12 @@ func TestMaskGreetingRefusals(t *testing.T) {
 		"empty": {}, "version 9": v9, "no protocol 4.1": no41,
 		"no version end": good[:8], "short lower flags": good[:at+1], "short fixed part": good[:at+17],
 	} {
-		if _, err := maskGreeting(p); !errors.Is(err, ErrProtocol) {
+		if _, err := maskGreeting(p, capAllow); !errors.Is(err, ErrProtocol) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	for _, p := range [][]byte{v9, no41} {
-		if _, err := maskGreeting(p); err != errPre41 {
+		if _, err := maskGreeting(p, capAllow); err != errPre41 {
 			t.Errorf("% x: %v, want the pre-4.1 error", p[:2], err)
 		}
 	}
@@ -281,7 +281,7 @@ func TestMaskGreetingRefusals(t *testing.T) {
 
 func mustMask(t *testing.T, caps, ext uint32) greeting {
 	t.Helper()
-	g, err := maskGreeting(testGreeting(caps, ext))
+	g, err := maskGreeting(testGreeting(caps, ext), capAllow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestRelayRewritesResponse(t *testing.T) {
 			greet := testGreeting(tc.caps, tc.ext)
 			writePkt(t, up, 0, greet)
 			masked := bytes.Clone(greet)
-			if _, err := maskGreeting(masked); err != nil {
+			if _, err := maskGreeting(masked, capAllow); err != nil {
 				t.Fatal(err)
 			}
 			if seq, p := readPkt(t, cl); seq != 0 || !bytes.Equal(p, masked) {
@@ -493,7 +493,7 @@ func TestRelayRefusesClient(t *testing.T) {
 		raw    []byte // client bytes after reading the greeting
 		answer string // expected in the ERR; "" for a bare close
 	}{
-		{"SSLRequest", mysqltest.Packets(1, sslReq), "client_tls: passthrough"},
+		{"SSLRequest", mysqltest.Packets(1, sslReq), "use client_tls: terminate, with tls.upstream and tls.cert_names, to terminate it with the local CA, or client_tls: passthrough"},
 		{"compress", mysqltest.Packets(1, testResponse(cliCaps|capCompress, 0)), "CLIENT_COMPRESS"},
 		{"layout", mysqltest.Packets(1, testResponse(cliCaps|capConnectWithDB, 0)), "CLIENT_CONNECT_WITH_DB"},
 		{"HTTP", []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), ""},
@@ -534,7 +534,7 @@ func TestRelayRefusesClient(t *testing.T) {
 }
 
 // clientHello returns the first TLS record a client sends with cfg.
-func clientHello(t *testing.T, cfg *tls.Config) []byte {
+func clientHello(t testing.TB, cfg *tls.Config) []byte {
 	t.Helper()
 	a, b := net.Pipe()
 	defer a.Close()
@@ -919,7 +919,7 @@ func TestRelayCommandBeforeFailedLogin(t *testing.T) {
 
 // testTLS returns a server certificate for 127.0.0.1 and a client config
 // that trusts it.
-func testTLS(t *testing.T) (*tls.Config, *tls.Config) {
+func testTLS(t testing.TB) (*tls.Config, *tls.Config) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

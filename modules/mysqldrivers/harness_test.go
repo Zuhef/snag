@@ -128,6 +128,13 @@ func (s *syncBuffer) String() string {
 // block, or ""). Everything is dropped or stopped when the test ends.
 func start(t *testing.T, srv server, rules string) *env {
 	t.Helper()
+	return startProxy(t, srv, "", rules)
+}
+
+// startProxy is start with proxyExtra appended to the proxy's flow
+// mapping (", key: value...") and args appended to snag up's arguments.
+func startProxy(t *testing.T, srv server, proxyExtra, rules string, args ...string) *env {
+	t.Helper()
 	e := &env{srv: srv, db: "snag_dr_" + strings.ToLower(rand.Text()[:10]),
 		user: "snag_dr_" + strings.ToLower(rand.Text()[:12]), pass: rand.Text(), stderr: &syncBuffer{}}
 	e.secrets = []string{srv.pass, e.pass}
@@ -152,11 +159,11 @@ func start(t *testing.T, srv server, rules string) *env {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "snag.yaml")
-	yaml := fmt.Sprintf("version: 1\nlog: {mysql_statements: true}\nproxies:\n  - {name: db, protocol: mysql, listen: 127.0.0.1:0, upstream: %s}\n%s", srv.addr, rules)
+	yaml := fmt.Sprintf("version: 1\nlog: {mysql_statements: true}\nproxies:\n  - {name: db, protocol: mysql, listen: 127.0.0.1:0, upstream: %s%s}\n%s", srv.addr, proxyExtra, rules)
 	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(snagBin, "up", "-c", path, "--api", "127.0.0.1:0", "--no-ui")
+	cmd := exec.Command(snagBin, append([]string{"up", "-c", path, "--api", "127.0.0.1:0", "--no-ui"}, args...)...)
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(k, "SNAG_") && k != "HOME" && k != "XDG_STATE_HOME" {
 			cmd.Env = append(cmd.Env, kv)

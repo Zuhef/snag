@@ -64,8 +64,9 @@
 //
 // # HTTPS proxies
 //
-// An http, grpc or redis proxy whose TLS.Client is ClientTLSTerminate, or
-// a pg proxy whose PG.ClientTLS is ClientTLSTerminate, presents its
+// An http, grpc or redis proxy whose TLS.Client is ClientTLSTerminate, a
+// pg proxy whose PG.ClientTLS is ClientTLSTerminate, or a mysql proxy
+// whose MySQL.ClientTLS is ClientTLSTerminate, presents its
 // clients a certificate for TLS.CertNames, issued by snag's local CA: a
 // persistent one the user creates once with snag cert init (snag never
 // creates one by itself), or an in-memory one for a single process when
@@ -106,8 +107,9 @@
 // Under snag run, SNAG_CA_CERT also names a file holding the root: with
 // --ephemeral-ca always (a temporary file removed when the run ends),
 // otherwise when the run's config file has a proxy that terminates client
-// TLS (tls.client: terminate, or pg.client_tls: terminate; a disabled one
-// is enough), and it is empty when neither applies. Without
+// TLS (tls.client: terminate, pg.client_tls: terminate or
+// mysql.client_tls: terminate; a disabled one is enough), and it is
+// empty when neither applies. Without
 // --ephemeral-ca the root is snag/ca/root.pem under $XDG_STATE_HOME (or
 // ~/.local/state):
 //

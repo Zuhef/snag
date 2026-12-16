@@ -3,6 +3,7 @@ package mysqltest
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,8 +22,9 @@ const (
 )
 
 // ErrFullAuth reports that the server asked for caching_sha2_password full
-// authentication, which the Client does not perform. A login over TLS or a
-// socket (for example with the mysql client) fills the server's cache.
+// authentication, which the Client performs only over TLS. A login over
+// TLS or a socket (for example with the mysql client) fills the server's
+// cache.
 var ErrFullAuth = errors.New("mysqltest: caching_sha2_password full authentication required; warm the server's auth cache first")
 
 // Config configures a Client.
@@ -37,6 +39,10 @@ type Config struct {
 	ExtCaps uint32
 	// Timeout bounds the dial and each call; 0 means 10 s.
 	Timeout time.Duration
+	// TLS, when set, makes the client send an SSLRequest and log in over
+	// TLS; caching_sha2_password full authentication then sends the
+	// password in cleartext, as real clients do on a secure connection.
+	TLS *tls.Config
 }
 
 // Greeting is the server's initial handshake packet.
@@ -130,6 +136,12 @@ func (c *Client) handshake(cfg Config) error {
 	if !cfg.Force {
 		c.Caps &= g.Caps
 	}
+	if cfg.TLS != nil {
+		if g.Caps&CapSSL == 0 && !cfg.Force {
+			return errors.New("mysqltest: the server does not offer TLS")
+		}
+		c.Caps |= CapSSL
+	}
 	c.Plugin = g.Plugin
 	auth, ok := scramble(c.Plugin, cfg.Password, g.Nonce)
 	if !ok {
@@ -163,6 +175,16 @@ func (c *Client) handshake(cfg Config) error {
 	if c.Caps&CapConnectAttrs != 0 {
 		b = append(b, 0) // no connection attributes
 	}
+	if cfg.TLS != nil {
+		if err := c.write(b[:32]); err != nil {
+			return err
+		}
+		tc := tls.Client(c.conn, cfg.TLS)
+		if err := tc.Handshake(); err != nil {
+			return err
+		}
+		c.conn, c.br = tc, bufio.NewReader(tc)
+	}
 	if err := c.write(b); err != nil {
 		return err
 	}
@@ -191,6 +213,10 @@ func (c *Client) handshake(cfg Config) error {
 			}
 		case p[0] == 0x01 && c.Plugin == sha2Plugin && len(p) == 2 && p[1] == 3:
 			c.FastAuth = true
+		case p[0] == 0x01 && c.Plugin == sha2Plugin && len(p) == 2 && p[1] == 4 && cfg.TLS != nil:
+			if err := c.write([]byte(cfg.Password + "\x00")); err != nil {
+				return err
+			}
 		case p[0] == 0x01 && c.Plugin == sha2Plugin && len(p) == 2 && p[1] == 4:
 			return ErrFullAuth
 		default:
@@ -261,7 +287,9 @@ func (c *Client) Close() error {
 
 // CloseWrite half-closes the connection: the server reads EOF after what
 // was sent and may still answer it.
-func (c *Client) CloseWrite() error { return c.conn.(*net.TCPConn).CloseWrite() }
+func (c *Client) CloseWrite() error {
+	return c.conn.(interface{ CloseWrite() error }).CloseWrite()
+}
 
 // write sends p with the next sequence id of the exchange.
 func (c *Client) write(p []byte) error {

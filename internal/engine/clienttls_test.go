@@ -1,17 +1,11 @@
 package engine
 
 import (
-	"context"
-	"crypto/tls"
-	"errors"
-	"net"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/zuhef/snag/internal/adapter"
-	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/localca"
 	"github.com/zuhef/snag/internal/rules"
 )
@@ -141,26 +135,5 @@ func TestClientTLSWithoutCA(t *testing.T) {
 	if after := status(t, e, "plain"); !after.Listening || after.Addr != before.Addr || e.Version() != v ||
 		len(e.Config().Proxies) != 1 || e.Config().Proxies[0].Upstream != "127.0.0.1:1" {
 		t.Fatalf("failed Apply touched the running state: %+v, version %d (was %d)", after, e.Version(), v)
-	}
-}
-
-// TestRelayHandlersRefuseClientTLS: the mysql handler relays
-// plaintext, so a client TLS config handed to it fails the build instead
-// of being dropped.
-func TestRelayHandlersRefuseClientTLS(t *testing.T) {
-	for proto, f := range map[rules.Protocol]adapter.Factory{
-		rules.ProtocolMySQL: newMySQLHandler,
-	} {
-		_, err := f(&adapter.Env{
-			Spec:      rules.ProxySpec{Name: "db", Protocol: proto},
-			RuleSet:   func() *rules.RuleSet { return nil },
-			Emit:      func(events.Event) {},
-			Dial:      func(context.Context) (net.Conn, error) { return nil, errors.New("no") },
-			NextReqID: func() uint64 { return 1 },
-			ClientTLS: &tls.Config{},
-		})
-		if err == nil || !strings.Contains(err.Error(), "cannot terminate client TLS") {
-			t.Errorf("%s: err %v", proto, err)
-		}
 	}
 }

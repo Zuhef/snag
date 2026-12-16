@@ -29,6 +29,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
+	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 	"github.com/zuhef/snag/internal/clock"
 	"github.com/zuhef/snag/internal/localca"
 )
@@ -156,6 +157,26 @@ func TestTrustCommands(t *testing.T) {
 			_, out := command("", psql, conn, "-c", "select 1")(ca)
 			return strings.Contains(out, pgMarker), out
 		})
+	})
+
+	t.Run("mysql --ssl-ca", func(t *testing.T) {
+		mysql, _ := interopTool(t, "mysql", "--version")
+		srv := &mysqltest.Server{TLS: &tls.Config{GetCertificate: leaves.GetCertificate}}
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { srv.Close() })
+		_, myPort, _ := net.SplitHostPort(srv.Addr())
+		// The fake server knows no account: Access denied proves the
+		// client verified the certificate and logged in over TLS.
+		check(t, `ERROR 2026`, func(ca string) (bool, string) {
+			_, out := command("", mysql, "--no-defaults", "--host=localhost", "--protocol=TCP", "--port="+myPort,
+				"--ssl-mode=VERIFY_IDENTITY", "--ssl-ca="+ca, "--user=nobody", "--connect-timeout=20", "-e", "SELECT 1")(ca)
+			return strings.Contains(out, "ERROR 1045"), out
+		})
+		if err := srv.Err(); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	t.Run("java keytool truststore", func(t *testing.T) {

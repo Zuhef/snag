@@ -52,7 +52,7 @@ upstream):
 | `grpc` | HTTP/2 cleartext (h2c, prior knowledge), or HTTP/2 over TLS with the local CA | h2c, or HTTP/2 over TLS |
 | `pg` | Postgres wire protocol, plaintext (`client_tls: deny`), TLS terminated with the local CA after the client's SSL request or when the client starts with TLS (`client_tls: terminate`), or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `redis` | RESP2 and RESP3, plaintext or TLS with the local CA (`tls.client: terminate`) | plaintext or TLS |
-| `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`) or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
+| `mysql` | MySQL and MariaDB client/server protocol, plaintext (`client_tls: deny`), TLS terminated with the local CA after the client's SSL request (`client_tls: terminate`, with TLS to the server), or TLS relayed untouched (`client_tls: passthrough`) | plaintext or TLS |
 | `tcp` | any TCP stream | plaintext or TLS |
 
 **Faults.** Every action is listed with all its parameters in
@@ -297,8 +297,8 @@ tests) against the same MySQL and MariaDB, then the Docker tests of
 The MySQL driver tests (`go test -tags drivers
 ./internal/adapters/mysql/`) run MySQL Connector/J 26.10.0 (GPLv2 with
 the Universal FOSS Exception) against mysqld and MariaDB, and MariaDB
-Connector/J 4.0.0 (LGPL-2.1-or-later) against MariaDB, with `javac` and
-`java` from `PATH` (tested with OpenJDK 21). They need
+Connector/J 4.0.0 (LGPL-2.1-or-later) against MariaDB, with `javac`,
+`java` and `keytool` from `PATH` (tested with OpenJDK 21). They need
 `SNAG_TEST_MYSQL_DSN` (and skip the MariaDB cases without
 `SNAG_TEST_MARIADB_DSN`), and read the jars from `SNAG_MYSQL_JDBC_JAR`
 and `SNAG_MARIADB_JDBC_JAR`, by default `snag/jdbc/mysql-connector-j.jar`
@@ -853,6 +853,47 @@ byte for byte to the server. Only connection-level actions can apply
 then, and rules with MySQL actions on such a proxy are rejected.
 `passthrough` cannot be combined with `tls.upstream`.
 
+**TLS from MySQL clients.** With `mysql: { client_tls: terminate }`,
+`tls: { upstream: true, cert_names: [...] }` and a local CA (see [HTTPS
+and TLS from clients](#https-and-tls-from-clients)), snag offers TLS in
+the greeting, ends the client's TLS after its SSL request with a
+certificate from the CA, and reads the statements decrypted, so every
+rule applies; a client that does not ask for TLS continues in plaintext
+on the same proxy. TLS to the server is required: a TLS client answers
+`caching_sha2_password` full authentication with its password in
+cleartext, which must not cross a plaintext leg, so `terminate` without
+`tls.upstream: true` is refused (`tls.upstream: must be true with
+mysql.client_tls: terminate; ...`). Statement events of a TLS session
+carry `tls` (the version, and the SNI when the client sends one; the
+mysql 8.0 client sends none). Point the client at the root (`snag cert
+export -o snag-ca.pem`) and at a host in `cert_names`:
+
+```sh
+mysql --host=localhost --protocol=TCP --port=13306 --ssl-mode=VERIFY_IDENTITY --ssl-ca=snag-ca.pem
+mariadb --host=localhost --protocol=TCP --port=13306 --ssl --ssl-ca=snag-ca.pem --ssl-verify-server-cert
+```
+
+The mysql client's default (`--ssl-mode=PREFERRED`) takes TLS without
+checking the certificate. The MariaDB 11.4 client checks it by default,
+except on a loopback address such as 127.0.0.1; without `--ssl-ca` it
+refuses snag's certificate for a host name: at once in front of mysqld,
+and after the login in front of MariaDB, whose fallback check of an
+untrusted certificate (through the password exchange) proves the
+server's own certificate, not snag's. MariaDB Connector/J with
+`sslMode=verify-ca` and no root likewise completes the handshake and the
+login and then refuses (`Self signed certificates. Either set
+sslMode=trust, ...`), also on 127.0.0.1: give it
+`sslMode=verify-full&serverSslCert=snag-ca.pem`. MySQL
+Connector/J needs a trust store: `keytool -importcert -noprompt -alias
+snag-ca -file snag-ca.pem -keystore snag-truststore.p12 -storetype PKCS12
+-storepass changeit`, then `sslMode=VERIFY_IDENTITY`,
+`trustCertificateKeyStoreUrl=file:/path/to/snag-truststore.p12`,
+`trustCertificateKeyStoreType=PKCS12` and
+`trustCertificateKeyStorePassword=changeit`. go-sql-driver/mysql takes a
+`tls.Config` whose `RootCAs` hold the root (`mysql.RegisterTLSConfig`, or
+`Config.TLS`). See [MySQL client
+TLS](docs/CONFIG.md#mysql-client-tls) for refusals, events and limits.
+
 Authentication is relayed untouched: the server's own accounts and
 plugins apply, and a client that asks for the server's RSA key gets the
 server's key, with the same trust as the leg between the client and snag:
@@ -865,6 +906,9 @@ server's key, with the same trust as the leg between the client and snag:
 | plaintext | TLS (`tls: { upstream: true }`) | `mysql_native_password`, or `caching_sha2_password` with fast authentication | works |
 | plaintext | TLS | `caching_sha2_password` with full authentication | fails: the server wants the password in clear over its TLS leg, which the plaintext client never sends. A client that does not ask for the server's RSA key (the mysql client's default) gets `ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.`, the mysql client with `--get-server-public-key` gets `ERROR 1045 (28000): Access denied`. snag logs a warning at start for every such proxy and an `error` event naming the cause. Log in once over TLS or a socket to fill the server's cache, or use `passthrough` |
 | TLS | TLS, relayed untouched (`client_tls: passthrough`) | any | works end to end; connection-level actions only |
+| TLS, terminated by snag (`client_tls: terminate`) | TLS (required) | any: `caching_sha2_password` full and fast authentication, `mysql_native_password`, MariaDB's `ed25519` | works; with full authentication the password crosses both legs in cleartext inside TLS |
+| plaintext, on a `client_tls: terminate` proxy | TLS (required) | as the plaintext-to-TLS rows above | the same as those rows: `caching_sha2_password` full authentication fails |
+| TLS, terminated by snag | plaintext | any | refused by validation: the password could cross the plaintext leg in clear |
 
 With `tls.upstream`, snag requires the server to accept TLS and verifies
 its certificate against a name in its Subject Alternative Names: the
@@ -876,8 +920,11 @@ the client with `ERROR 1043` naming the reason.
 Clients tested against the mysql proxy: the mysql 8.0 client, PHP's
 mysqli and PDO (mysqlnd), go-sql-driver/mysql, MySQL Connector/J and
 MariaDB Connector/J, with mysqld 8.0 and MariaDB 11.4. MariaDB's `ed25519`
-was tested with go-sql-driver/mysql only, since the mysql client and
-mysqlnd lack it. PHP's compression options (`MYSQLI_CLIENT_COMPRESS`,
+was tested with go-sql-driver/mysql and, over terminated TLS, the
+MariaDB 11.4 client, since the mysql client and mysqlnd lack it. Client
+TLS termination was tested with the mysql 8.0 and MariaDB 11.4 clients,
+go-sql-driver/mysql, MySQL Connector/J and MariaDB Connector/J; PHP was
+not tested over it. PHP's compression options (`MYSQLI_CLIENT_COMPRESS`,
 `PDO::MYSQL_ATTR_COMPRESS`) make mysqlnd compress although snag does not
 offer compression, so snag refuses such a client with `ERROR 1043`.
 
@@ -893,12 +940,16 @@ authority. A `pg` proxy does the same with
 `pg: { client_tls: terminate }` (and `tls: { cert_names: [...] }`) for
 clients that send Postgres's SSL request or start with TLS right away
 (PostgreSQL 17's `sslnegotiation=direct`); see [Pointing an application
-at snag](#pointing-an-application-at-snag). You create that CA once
+at snag](#pointing-an-application-at-snag). A `mysql` proxy does it with
+`mysql: { client_tls: terminate }` and `tls: { upstream: true,
+cert_names: [...] }` for clients that send MySQL's SSL request (see
+**TLS from MySQL clients** there). You create that CA once
 (see [Local CA](#local-ca)), or start snag with `--ephemeral-ca` for one
 that lives only in memory (see [Ephemeral CA](#ephemeral-ca)); snag
 never creates a persistent CA by itself and never installs one
 anywhere. Upstream TLS (`tls.upstream`) is independent: either leg,
-both or neither can use TLS. An `http`, `grpc` or `pg` proxy that
+both or neither can use TLS, except that a `mysql` proxy that
+terminates client TLS requires TLS to the server. An `http`, `grpc` or `pg` proxy that
 terminates TLS can also ask clients for certificates (mTLS); see [Client
 certificates](#client-certificates-mtls) below.
 
@@ -985,6 +1036,7 @@ protocol (ALPN) per proxy:
 | `grpc` | `h2` | gRPC clients with TLS credentials (grpc-go `credentials.NewClientTLSFromCert`). A client that does not speak HTTP/2 is refused. |
 | `pg` | `postgresql` | After the SSL request, psql 16 sends no ALPN and is accepted, and a client that offers ALPN must offer `postgresql`. A client that starts with TLS right away (PostgreSQL 17 `sslnegotiation=direct`) must offer `postgresql`; one that offers no ALPN is closed after the handshake with one `error` event. |
 | `redis` | none | `rediss://` URLs and `redis-cli --tls --cacert <root.pem>`, connecting with a name listed in `cert_names`. The ALPN a client offers is ignored. |
+| `mysql` | none | MySQL negotiates no ALPN; the ALPN a client offers is ignored. TLS starts after the client's SSL request. |
 
 WebSockets (`wss://`) and event streams work over HTTPS as over plaintext.
 On `http` proxies, `Strict-Transport-Security` and `Alt-Svc` are removed
@@ -1001,10 +1053,10 @@ rules:
       - set_headers: { request: { X-Forwarded-Proto: https } }
 ```
 
-**Events.** Every `pass` and `fault` event of a request, Redis command or
-Postgres statement over TLS carries `tls` (`version`, `alpn`, `sni`, and
-`client_cert` for a verified client certificate on `http`, `grpc` and
-`pg` proxies). A failed handshake is one `error` event with a fixed class
+**Events.** Every `pass` and `fault` event of a request, Redis command,
+Postgres statement or MySQL statement over TLS carries `tls` (`version`,
+`alpn`, `sni`, and `client_cert` for a verified client certificate on
+`http`, `grpc` and `pg` proxies). A failed handshake is one `error` event with a fixed class
 instead of the TLS library's text, for example `client TLS handshake
 failed: client rejected the certificate (does it trust the snag CA?)
 (sni=localhost)` for a client that does not trust the root; a connection
@@ -1018,7 +1070,9 @@ Request` (see [CONFIG.md](docs/CONFIG.md#proxies) for the exact rule).
 **Connection actions see ciphertext.** `latency`, `bandwidth`, `stall`
 and the other connection actions act below TLS, and the handshake runs
 through them within its 30 s limit: `latency: {ms: 6000}` still lets
-requests through (about 24 s for the first one), a `stall` fails the
+requests through (about 24 s for the first one; on a `mysql` proxy the
+server's `connect_timeout`, 10 s by default, ends the login first unless
+it is raised), a `stall` fails the
 handshake after 30 s (on a `redis` proxy only once the client's first
 byte got through: a stall that holds it keeps the connection open with
 no `timeout` event), and `corrupt_bytes` breaks the TLS session instead
@@ -2077,6 +2131,7 @@ with this setting and refused it with the root of another CA.
 | OpenSSL-based tools | `SSL_CERT_FILE=snag-ca.pem ...` | `openssl s_client`, OpenSSL 3.0 |
 | Go programs on Linux | `SSL_CERT_FILE=snag-ca.pem ./app` | Go 1.27 `net/http` |
 | libpq (psql and drivers built on it) | `psql "host=localhost port=5433 sslmode=verify-full sslrootcert=snag-ca.pem"` | psql 16 against snag's `pg` proxy with `client_tls: terminate` (verify-ca and verify-full) |
+| mysql and MariaDB clients | `mysql --host=localhost --protocol=TCP --port=13306 --ssl-mode=VERIFY_IDENTITY --ssl-ca=snag-ca.pem`; `mariadb --host=localhost --protocol=TCP --port=13306 --ssl --ssl-ca=snag-ca.pem --ssl-verify-server-cert` | mysql 8.0 and MariaDB 11.4 clients against snag's `mysql` proxy with `client_tls: terminate` |
 | Java | `keytool -importcert -noprompt -alias snag-ca -file snag-ca.pem -keystore snag-truststore.p12 -storepass changeit`, then `java -Djavax.net.ssl.trustStore=snag-truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit ...` | OpenJDK 21 |
 | grpc-go | `credentials.NewClientTLSFromFile("snag-ca.pem", "")` | grpc-go 1.85 |
 
@@ -2342,7 +2397,7 @@ hosts, so its control API is locked to the local user by default.
   browser has then checked the certificate for that name, and a
   rebinding page under another name gets a certificate that does not
   match it.
-- **Client TLS on http, grpc, pg and redis proxies.** Terminating TLS adds
+- **Client TLS on http, grpc, pg, redis and mysql proxies.** Terminating TLS adds
   a few points to the ones above:
   - A rebinding page that reaches an HTTPS proxy fails the handshake in
     the browser, because the proxy's certificate has no name of the
@@ -2359,13 +2414,15 @@ hosts, so its control API is locked to the local user by default.
     dashboard at `127.0.0.1` and the proxies at `api.localhost`.
   - The handshake runs on the connection's own goroutine and must finish
     within 30 s (on `redis` proxies, counted from the client's first
-    byte), connection actions included; a pending handshake holds
+    byte; on `mysql` proxies, from the SSL request, and the server's own
+    login timeout can end it first), connection actions included; a pending handshake holds
     at most about 64 KiB. Nothing limits the number of pending
     handshakes except `max_conns`, when it is set.
   - Only TLS 1.2 and 1.3 are accepted, TLS 1.2 only with ECDHE-ECDSA
     suites with AES-GCM or ChaCha20-Poly1305. Each protocol offers only
     its own application protocol (ALPN), and a client that offers only
-    other ones fails the handshake; `redis` proxies offer none. A `pg`
+    other ones fails the handshake; `redis` and `mysql` proxies offer none
+    (the ALPN a client offers is ignored). A `pg`
     client that offers no ALPN is accepted after the SSL request; with
     direct TLS it is closed after the handshake, as PostgreSQL does.
   - A `pg` proxy that terminates TLS refuses bytes that arrive together
@@ -2412,6 +2469,17 @@ hosts, so its control API is locked to the local user by default.
     the proxy is built.
   - Proxy certificates and their keys live in memory only and are valid
     for 7 days.
+  - A `mysql` proxy that terminates TLS refuses bytes that arrive
+    together with a client's SSL request unless their first byte is that
+    of a TLS handshake record (`ERROR 1043`, no handshake); bytes that do
+    start that way are read only by the TLS handshake, which fails unless
+    they are a ClientHello. It reads the session
+    after the handshake only through TLS, so plaintext injected ahead of
+    the handshake is never taken as encrypted data. It requires TLS to the
+    server (`tls.upstream: true`), so a password a TLS client sends in
+    cleartext (`caching_sha2_password` full authentication) never
+    crosses a plaintext leg; a relay without TLS to the server refuses
+    every client before connecting to it.
 - **Upstream TLS** verifies certificates by default (system roots, or
   `ca_file`). `insecure_skip_verify: true` must be set explicitly and logs a
   warning. `ca_file` must be a regular file (a symbolic link to one is
@@ -2504,7 +2572,8 @@ hosts, so its control API is locked to the local user by default.
   `caching_sha2_password` gets it over that plaintext leg, so it can
   trust the key only as far as it trusts the leg to snag: fine on
   loopback; for a proxy reached from other hosts (`allow_remote: true`)
-  use `client_tls: passthrough`.
+  use `client_tls: passthrough`, or `terminate` with a client that checks
+  snag's certificate.
 - **Event-stream cost.** The upstream decides what an event stream
   holds, so the `sse_*` actions parse it incrementally, inspecting each
   byte once however the stream is split into reads, and buffer at most
@@ -2893,7 +2962,8 @@ loopback API instead.
   the server and produce no event.
 
 **HTTPS and TLS from clients** (`http`, `grpc` and `redis` proxies with
-`tls.client: terminate`, and `pg` proxies with `pg.client_tls: terminate`)
+`tls.client: terminate`, `pg` proxies with `pg.client_tls: terminate` and
+`mysql` proxies with `mysql.client_tls: terminate`)
 
 - Certificates cover exactly the names listed in `cert_names`, and only
   names the local CA permits: no wildcard certificates, and no
@@ -2921,7 +2991,8 @@ loopback API instead.
   (`latency`, `bandwidth`, `stall`) count towards that limit. A client
   stalled in its handshake holds a `max_conns` slot for up to 30 s. On
   `redis` proxies the 30 s count from the client's first byte (see
-  **Redis** below).
+  **Redis** below); on `mysql` proxies the server's own login timeout
+  can end the handshake first (see **MySQL** below).
 - Which names a CA permits beyond the defaults is checked only by the
   `--allow-real-names` gate of `snag cert init`; there is no public
   suffix check.
@@ -3165,11 +3236,29 @@ loopback API instead.
 
 **MySQL**
 
-- Tested with mysqld 8.0 and MariaDB 11.4 only. Clients must speak
-  plaintext to snag unless the proxy relays TLS untouched
+- Tested with mysqld 8.0 and MariaDB 11.4 only. Clients speak plaintext
+  to snag, TLS that snag terminates (`client_tls: terminate`, which needs
+  TLS to the server), or TLS that snag relays untouched
   (`client_tls: passthrough`, connection-level actions only); see
   [Pointing an application at snag](#pointing-an-application-at-snag)
   for TLS and authentication.
+- With `client_tls: terminate`: a startup fault replaces the server's
+  greeting, before any TLS, so the client gets it in plaintext and its
+  event has no `tls`; snag opens the server connection at accept, so a
+  client stalled in its TLS handshake holds one until the server's
+  `connect_timeout` (10 s by default) or 30 s end it, whichever comes
+  first, and that server timeout also bounds the handshake, so L4
+  `latency` or `bandwidth` of a few seconds can make the server end the
+  login (with no `error` event when it ends before the SSL request
+  reaches snag); a
+  plaintext client on the same proxy cannot complete
+  `caching_sha2_password` full authentication (TLS to the server is
+  required); without snag's root, the MariaDB client refuses its
+  certificate for a host name and MariaDB Connector/J with
+  `sslMode=verify-ca` refuses it on any address, 127.0.0.1 included, as
+  no fallback check of an untrusted certificate applies (mysqld) or it
+  cannot match (MariaDB); PHP's mysqlnd was not
+  tested over it.
 - snag never fakes transaction state. To inject an error it sends the
   server, in the statement's place, `SIGNAL SQLSTATE '...' SET
   MYSQL_ERRNO = ..., MESSAGE_TEXT = ... /* snag <n> */`, so the server
@@ -3390,9 +3479,8 @@ is not supported.
 `TERM=xterm-256color` only.
 
 **Not implemented.** snag terminates client TLS only on `http`, `grpc`,
-`pg` and `redis` proxies (no HTTPS interception of arbitrary hosts, and
-TLS from MySQL clients only relayed untouched with `client_tls:
-passthrough`), has no ramps that move a fault parameter step by step
+`pg`, `redis` and `mysql` proxies (no HTTPS interception of arbitrary
+hosts), has no ramps that move a fault parameter step by step
 within a scenario phase, no scenario views in the terminal UI or the
 dashboard (use `snag scenario`), HAR capture but no HAR replay, spy or
 diff modes, no capture views in the terminal UI or the dashboard (use

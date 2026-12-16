@@ -7,8 +7,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +26,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/adapters/mysql/mysqltest"
 )
 
@@ -352,6 +356,70 @@ func testConnectorJ(t *testing.T, d jdbcDriver, cp, java string, s *liveSrv, adm
 			} else {
 				replied(t, r)
 			}
+		}
+	})
+	t.Run("tls", func(t *testing.T) {
+		// The relay terminates TLS; the driver checks the certificate
+		// against its root, given as PEM and as a PKCS12 trust store.
+		srvCfg, _ := testTLS(t)
+		dir := t.TempDir()
+		ca := filepath.Join(dir, "root.pem")
+		if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvCfg.Certificates[0].Certificate[0]}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const storePass = "snag-trust" // guards nothing: the store holds a public certificate
+		store := filepath.Join(dir, "trust.p12")
+		if out, err := javaCmd(lookPath(t, "keytool"), "-importcert", "-noprompt", "-alias", "snag", "-file", ca,
+			"-keystore", store, "-storetype", "PKCS12", "-storepass", storePass); err != nil {
+			t.Fatalf("keytool: %v\n%s", err, out)
+		}
+		user, pass := s.user, s.pass
+		if d.name == connectorJ.name && s.name == "mysqld" {
+			// A cold cache: full authentication, the password inside TLS
+			// on both legs, with no key retrieval.
+			user, pass = "snag_cj_"+strings.ToLower(rand.Text()[:8]), rand.Text()
+			liveQuery(t, admin, "CREATE USER '"+user+"'@'%' IDENTIFIED WITH caching_sha2_password BY '"+pass+"'")
+			t.Cleanup(func() { admin.Query("DROP USER '" + user + "'@'%'") })
+			liveQuery(t, admin, "GRANT SELECT ON "+s.db+".* TO '"+user+"'@'%'")
+		}
+		var handshakes atomic.Int32
+		addr, res := startRelay(t, dialAddr(s.addr), nil, Options{
+			ClientTLS: ClientTLSTerminate, ClientTLSConfig: srvCfg, UpstreamTLS: &tls.Config{InsecureSkipVerify: true},
+			OnClientTLS: func(uint64, tls.ConnectionState) { handshakes.Add(1) },
+		})
+		props := jdbcProps(t, d.scheme, addr, user, pass, s.db)
+		f, err := os.OpenFile(props, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(f, "ca=%s\ntruststore=%s\ntruststorepass=%s\n", ca, store, storePass)
+		f.Close()
+		out, err := javaCmd(java, "-cp", cp, "ConnectorJ", props, "tls")
+		t.Logf("ConnectorJ tls:\n%s", strings.ReplaceAll(out, pass, "<password>"))
+		if err != nil || !strings.Contains(out, "tls: "+user+"@") {
+			t.Fatalf("ConnectorJ tls: %v", err)
+		}
+		if strings.Contains(out, pass) {
+			t.Error("a password appears in the driver's output")
+		}
+		// The refused connection, then the TLS session. MySQL Connector/J
+		// refuses inside the handshake. MariaDB Connector/J completes it,
+		// logs in and then refuses the certificate: its check of an
+		// unverified certificate through the password exchange cannot
+		// match, as the relay presents its own.
+		err = result(t, res)
+		want := int32(1)
+		if d.name == mariadbJ.name {
+			want = 2
+			if err != nil {
+				t.Errorf("untrusted connection: HandleConn: %v", err)
+			}
+		} else if he := (*adapter.ClientHandshakeError)(nil); !errors.As(err, &he) {
+			t.Errorf("untrusted connection: HandleConn: %v", err)
+		}
+		liveResults(t, res, 1, "tls")
+		if n := handshakes.Load(); n != want {
+			t.Errorf("%d client TLS handshakes completed, want %d", n, want)
 		}
 	})
 	if d.name != connectorJ.name || s.name != "mysqld" {

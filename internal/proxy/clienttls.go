@@ -22,7 +22,7 @@ import (
 // The config allows TLS 1.2 and 1.3, offers only the ECDHE-ECDSA AEAD
 // suites for TLS 1.2 (the leaf is ECDSA), and negotiates the protocol's
 // own ALPN value: http/1.1 for http, h2 for grpc, postgresql for pg, and
-// none for redis.
+// none for redis and mysql.
 //
 // With tls.client_auth optional or require, Go verifies client
 // certificates (VerifyClientCertIfGiven, RequireAndVerifyClientCert)

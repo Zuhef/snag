@@ -42,6 +42,7 @@ const trustSteps = `Per application (no other program changes), with a copy of t
   SSL_CERT_FILE=snag-ca.pem ...                     (OpenSSL-based tools, and Go programs on Linux;
                                                      it replaces their default CA bundle file)
   psql "host=localhost port=5433 sslmode=verify-full sslrootcert=snag-ca.pem"   (libpq)
+  mysql --host=localhost --protocol=TCP --port=13306 --ssl-mode=VERIFY_IDENTITY --ssl-ca=snag-ca.pem
   keytool -importcert -noprompt -alias snag-ca -file snag-ca.pem -keystore snag-truststore.p12 -storepass changeit
   java -Djavax.net.ssl.trustStore=snag-truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit ...
   grpc-go: credentials.NewClientTLSFromFile("snag-ca.pem", "")

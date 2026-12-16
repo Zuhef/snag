@@ -35,15 +35,33 @@
 // that case as ErrFullAuthTLS. With ClientTLSPassthrough the connection is
 // relayed byte for byte, greeting included (L4 faults only).
 //
+// With ClientTLSTerminate (which requires UpstreamTLS and ClientTLSConfig;
+// without them every connection is refused before dialing) the greeting
+// also offers TLS. A client's SSLRequest (sequence id 1, 32 bytes) is
+// followed by a server TLS handshake with Options.ClientTLSConfig, bounded
+// by adapter.ClientHandshakeLimit, and the handshake response is then read
+// inside TLS at sequence id 2; snag's own SSLRequest to the server takes
+// the same sequence id, so the two legs are not renumbered and
+// caching_sha2_password full authentication works, the password crossing
+// both legs inside TLS. Bytes sent with the SSLRequest that do not start a
+// TLS handshake record, a longer SSLRequest and a second SSLRequest inside
+// TLS are refused; a failed handshake ends the connection with an
+// *adapter.ClientHandshakeError and nothing is sent to the server after
+// its greeting. A client that does not ask for TLS continues in plaintext,
+// as with ClientTLSDeny and UpstreamTLS.
+//
 // snag's own refusals before the greeting (upstream unreachable, no
 // greeting in time, an upstream without TLS) reach the client as an error
 // packet in the format servers use for "Too many connections": sequence id
 // 0, error 1043, no SQLSTATE, text "snag: <reason>". Its refusals after
 // the greeting (a client TLS request, an unoffered capability the response
 // depends on, a failed upstream TLS handshake) go out at sequence id 2 as
-// error 1043 with SQLSTATE 08S01 and the same text. Errors the server
+// error 1043 with SQLSTATE 08S01 and the same text, in plaintext, also for
+// data sent with an SSLRequest; once the client's TLS handshake has
+// completed they go out at sequence id 3, inside TLS. Errors the server
 // sends while the client logs in, including the one it sends a client too
-// slow to answer the greeting, are passed on unchanged.
+// slow to answer the greeting, are passed on unchanged, except during a
+// client's TLS handshake, which is closed instead.
 //
 // # Framing
 //

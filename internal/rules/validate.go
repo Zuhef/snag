@@ -252,9 +252,11 @@ func validateProxy(path string, p *ProxySpec, errs *ValidationErrors) {
 		switch p.MySQL.ClientTLS {
 		case "", ClientTLSDeny, ClientTLSPassthrough:
 		case ClientTLSTerminate:
-			errs.add(path+".mysql.client_tls", "terminate is not supported yet (use deny or passthrough)")
+			if p.TLS == nil || !p.TLS.Upstream {
+				errs.add(path+".tls.upstream", "must be true with mysql.client_tls: terminate; a TLS client would send its password in cleartext over the plaintext upstream")
+			}
 		default:
-			errs.addf(path+".mysql.client_tls", "must be deny or passthrough (got %q)", p.MySQL.ClientTLS)
+			errs.addf(path+".mysql.client_tls", "must be deny, passthrough or terminate (got %q)", p.MySQL.ClientTLS)
 		}
 		if p.MySQL.ClientTLS == ClientTLSPassthrough && p.TLS != nil && p.TLS.Upstream {
 			errs.add(path+".tls.upstream", "cannot be combined with mysql.client_tls: passthrough")

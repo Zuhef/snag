@@ -120,6 +120,9 @@ func TestClientTLSConfigSettings(t *testing.T) {
 	pg := terminating(rules.ProtocolPG, "localhost")
 	pg.TLS.Client = ""
 	pg.PG = &rules.PGOptions{ClientTLS: rules.ClientTLSTerminate}
+	my := terminating(rules.ProtocolMySQL, "localhost")
+	my.TLS.Client, my.TLS.Upstream = "", true
+	my.MySQL = &rules.MySQLOptions{ClientTLS: rules.ClientTLSTerminate}
 	for _, c := range []struct {
 		spec rules.ProxySpec
 		alpn []string
@@ -128,6 +131,7 @@ func TestClientTLSConfigSettings(t *testing.T) {
 		{terminating(rules.ProtocolGRPC, "localhost"), []string{"h2"}},
 		{pg, []string{"postgresql"}},
 		{terminating(rules.ProtocolRedis, "localhost"), nil},
+		{my, nil},
 	} {
 		cfg, leaf, err := ClientTLSConfig(c.spec, src, nil)
 		if err != nil {

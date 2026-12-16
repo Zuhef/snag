@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -55,6 +56,8 @@ type Server struct {
 	// Respond, when set, answers every command after the Script with the
 	// wire bytes it returns.
 	Respond func(cmd []byte) []byte
+	// TLS, when set, lets a client switch to TLS with an SSLRequest.
+	TLS *tls.Config
 
 	ln     net.Listener
 	wg     sync.WaitGroup
@@ -184,15 +187,28 @@ func (s *Server) serve(c net.Conn, id uint32) {
 	if err != nil {
 		return
 	}
+	// shift is 1 after an SSLRequest, which takes sequence id 1.
+	shift := byte(0)
+	if s.TLS != nil && seq == 1 && len(p) == 32 && binary.LittleEndian.Uint32(p)&CapSSL != 0 {
+		// The ClientHello may already sit in br.
+		tc := tls.Server(bufConn{br, c}, s.TLS)
+		if tc.Handshake() != nil {
+			return
+		}
+		br, bw, shift = bufio.NewReader(tc), bufio.NewWriter(tc), 1
+		if seq, p, err = readPacket(br, maxAuthPacket); err != nil {
+			return
+		}
+	}
 	r, ok := parseResponse(p)
 	switch {
-	case seq != 1:
-		s.fail("connection %d: handshake response seq %d, want 1", id, seq)
+	case seq != 1+shift:
+		s.fail("connection %d: handshake response seq %d, want %d", id, seq, 1+shift)
 		return
 	case !ok:
 		s.fail("connection %d: malformed handshake response % x", id, p)
 		return
-	case r.caps&CapSSL != 0:
+	case r.caps&CapSSL != 0 && shift == 0:
 		s.fail("connection %d: SSLRequest, but the fake server has no TLS", id)
 		return
 	}
@@ -204,20 +220,20 @@ func (s *Server) serve(c net.Conn, id uint32) {
 	if r.plugin == "" {
 		r.plugin = plugin
 	}
-	next := byte(2)
+	next := 2 + shift
 	if r.plugin != want {
 		nonce = newNonce()
-		if !send(2, append(append(append([]byte{0xFE}, want+"\x00"...), nonce...), 0)) {
+		if !send(next, append(append(append([]byte{0xFE}, want+"\x00"...), nonce...), 0)) {
 			return
 		}
 		if seq, r.auth, err = readPacket(br, maxAuthPacket); err != nil {
 			return
 		}
-		if seq != 3 {
-			s.fail("connection %d: auth switch reply seq %d, want 3", id, seq)
+		if seq != 3+shift {
+			s.fail("connection %d: auth switch reply seq %d, want %d", id, seq, 3+shift)
 			return
 		}
-		next = 4
+		next = 4 + shift
 	}
 	expect, ok := scramble(want, u.Password, nonce)
 	if !ok {
@@ -286,6 +302,15 @@ func (s *Server) serve(c net.Conn, id uint32) {
 		}
 	}
 }
+
+// bufConn is a connection read through a bufio.Reader that may hold
+// bytes of it already.
+type bufConn struct {
+	r *bufio.Reader
+	net.Conn
+}
+
+func (c bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // response is the part of a HandshakeResponse41 the fake server needs.
 type response struct {

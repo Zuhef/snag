@@ -72,12 +72,12 @@ var clientCertProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG}
 // validateClientTLS checks the client TLS fields of p's tls block, and
 // requires a tls block with cert_names when p terminates client TLS.
 func validateClientTLS(path string, p *ProxySpec, errs *ValidationErrors) {
-	// A refused termination makes the cert_names checks meaningless; the
+	// A refused tls.client makes the cert_names checks meaningless; the
 	// client_auth and client_ca_file checks below stand on their own.
-	names := !(p.MySQL != nil && p.MySQL.ClientTLS == ClientTLSTerminate)
+	names := true
 	t := p.TLS
 	if t == nil {
-		if names && p.TerminatesClientTLS() {
+		if p.TerminatesClientTLS() {
 			errs.add(path+".tls.cert_names", "required when snag terminates client TLS")
 		}
 		return

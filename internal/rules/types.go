@@ -318,7 +318,8 @@ type PGOptions struct {
 
 // MySQLOptions holds MySQL-specific proxy options.
 type MySQLOptions struct {
-	// ClientTLS is ClientTLSDeny (default) or ClientTLSPassthrough.
+	// ClientTLS is ClientTLSDeny (default), ClientTLSPassthrough or
+	// ClientTLSTerminate (which requires tls.upstream).
 	ClientTLS string `yaml:"client_tls,omitempty" json:"client_tls,omitempty"`
 }
 

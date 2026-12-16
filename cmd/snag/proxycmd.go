@@ -145,11 +145,11 @@ http proxy with --mock: that proxy gets an empty mock block (add routes with
 	f.StringVar(&o.tlsCAFile, "tls-ca-file", "", "PEM file of CA certificates for the upstream")
 	f.BoolVar(&o.tlsInsecure, "tls-insecure-skip-verify", false, "do not verify the upstream certificate (dangerous)")
 	f.StringVar(&o.tlsClient, "tls-client", "", "terminate: snag terminates the clients' TLS with a certificate from the local CA (http, grpc and redis)")
-	f.StringArrayVar(&o.tlsCertNames, "tls-cert-name", nil, "DNS name or IP address of the certificate served to clients (repeatable; required with --tls-client terminate or --pg-client-tls terminate)")
+	f.StringArrayVar(&o.tlsCertNames, "tls-cert-name", nil, "DNS name or IP address of the certificate served to clients (repeatable; required with --tls-client terminate, --pg-client-tls terminate or --mysql-client-tls terminate)")
 	f.StringVar(&o.tlsClientAuth, "tls-client-auth", "", "client certificate check: none, optional or require (http, grpc and pg; optional and require need --tls-client-ca-file; on pg they also refuse plaintext clients)")
 	f.StringVar(&o.tlsClientCAFile, "tls-client-ca-file", "", "PEM file of the CAs that sign client certificates (http, grpc and pg; with --tls-client-auth optional or require)")
 	f.StringVar(&o.pgClientTLS, "pg-client-tls", "", "pg only: deny (default), passthrough or terminate (terminate needs --tls-cert-name)")
-	f.StringVar(&o.mysqlClientTLS, "mysql-client-tls", "", "mysql only: deny (default) or passthrough")
+	f.StringVar(&o.mysqlClientTLS, "mysql-client-tls", "", "mysql only: deny (default), passthrough or terminate (terminate needs --tls-cert-name and --tls-upstream)")
 	f.BoolVar(&o.mock, "mock", false, "http only: give the proxy an empty mock block")
 	for _, name := range []string{"name", "listen", "upstream"} {
 		_ = cmd.MarkFlagRequired(name)

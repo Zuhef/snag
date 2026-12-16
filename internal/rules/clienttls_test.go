@@ -45,6 +45,7 @@ func TestClientTLSValid(t *testing.T) {
 		"pg optional":    tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: optional, client_ca_file: ca.pem}"),
 		"pg require":     tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [localhost], client_auth: require, client_ca_file: /etc/client-ca.pem}"),
 		"mysql passthru": tlsProxy("mysql", ", mysql: {client_tls: passthrough}, tls: {client_auth: none}"),
+		"mysql term":     tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true, cert_names: [localhost, 127.0.0.1], client_auth: none}"),
 	} {
 		if _, err := Load([]byte(doc)); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -87,7 +88,13 @@ func TestClientTLSInvalid(t *testing.T) {
 		{"pg terminate wildcard", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: ['*.localhost']}"), cn0, "wildcard names are not supported"},
 		{"pg terminate and tls.client", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {client: terminate, cert_names: [localhost]}"), "proxies[0].tls.client", "use pg.client_tls: terminate on pg proxies"},
 		{"pg bad value", tlsProxy("pg", ", pg: {client_tls: on}"), "proxies[0].pg.client_tls", `must be deny, passthrough or terminate (got "on")`},
-		{"mysql terminate", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {cert_names: [localhost]}"), "proxies[0].mysql.client_tls", "terminate is not supported yet (use deny or passthrough)"},
+		{"mysql terminate no upstream tls", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {cert_names: [localhost]}"), "proxies[0].tls.upstream", "must be true with mysql.client_tls: terminate; a TLS client would send its password in cleartext over the plaintext upstream"},
+		{"mysql terminate no names", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true}"), cn, "required when snag terminates client TLS"},
+		{"mysql terminate wildcard", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true, cert_names: ['*.localhost']}"), cn0, "wildcard names are not supported"},
+		{"mysql terminate and tls.client", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true, client: terminate, cert_names: [localhost]}"), "proxies[0].tls.client", "use mysql.client_tls: terminate on mysql proxies"},
+		{"mysql bad value", tlsProxy("mysql", ", mysql: {client_tls: on}"), "proxies[0].mysql.client_tls", `must be deny, passthrough or terminate (got "on")`},
+		{"client_auth on mysql terminate", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true, cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on"},
+		{"file on mysql terminate", tlsProxy("mysql", ", mysql: {client_tls: terminate}, tls: {upstream: true, cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on"},
 		{"names required", tlsProxy("http", ", tls: {client: terminate}"), cn, "required when snag terminates client TLS"},
 		{"names empty list", tlsProxy("grpc", ", tls: {client: terminate, cert_names: []}"), cn, "required when snag terminates client TLS"},
 		{"names not terminating", tlsProxy("http", ", tls: {cert_names: [localhost]}"), cn, "only valid with tls.client: terminate"},
@@ -200,6 +207,8 @@ func TestClientTLSIndependentErrors(t *testing.T) {
 			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
 		"not terminating both": {tlsProxy("http", ", tls: {client_auth: optional, client_ca_file: ca.pem}"),
 			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
+		"mysql terminate no tls": {tlsProxy("mysql", ", mysql: {client_tls: terminate}"),
+			[]string{"proxies[0].tls.upstream", "proxies[0].tls.cert_names"}},
 		"redis terminate both": {tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: require, client_ca_file: ca.pem}"),
 			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
 	} {

@@ -56,7 +56,8 @@ type Env struct {
 	UpstreamTLS *tls.Config
 
 	// ClientTLS is the server TLS config when snag terminates client TLS
-	// (tls.client: terminate, or pg.client_tls: terminate), else nil.
+	// (tls.client: terminate, pg.client_tls: terminate or
+	// mysql.client_tls: terminate), else nil.
 	// Adapters must not mutate it.
 	ClientTLS *tls.Config
 

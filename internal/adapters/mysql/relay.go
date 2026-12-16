@@ -191,6 +191,13 @@ const (
 	// interpreting it, so the client can negotiate TLS end to end with the
 	// upstream. Only L4 faults are possible in this mode.
 	ClientTLSPassthrough
+	// ClientTLSTerminate offers TLS in the greeting and terminates the
+	// client's TLS after its SSLRequest with Options.ClientTLSConfig, so
+	// statements can still be inspected; clients that do not ask for TLS
+	// continue in plaintext. It needs Options.UpstreamTLS: a client on a
+	// TLS leg answers caching_sha2_password full authentication with its
+	// password in cleartext, which must not cross a plaintext upstream.
+	ClientTLSTerminate
 )
 
 // DialFunc opens a new connection to the upstream server. ctx bounds the
@@ -211,6 +218,16 @@ const (
 type Options struct {
 	// ClientTLS selects how a client's TLS request is handled.
 	ClientTLS ClientTLSMode
+	// ClientTLSConfig is the server TLS config presented to clients in
+	// ClientTLSTerminate mode; it is not modified.
+	ClientTLSConfig *tls.Config
+	// OnClientTLS, when set, is called with the connection ID once a
+	// client's TLS handshake completed, before its handshake response is
+	// read.
+	OnClientTLS func(connID uint64, cs tls.ConnectionState)
+	// OnClientHandshake, when set, is called with the connection ID just
+	// before a client TLS handshake starts.
+	OnClientHandshake func(connID uint64)
 	// UpstreamTLS, when non-nil, makes the relay start TLS with the
 	// upstream after the client's handshake response, which the upstream
 	// must then offer. It is cloned per connection. Ignored in
@@ -310,6 +327,10 @@ var ErrFullAuthTLS = errors.New("authentication failed after caching_sha2_passwo
 // end rolls the transaction back.
 var ErrRollbackRefused = errors.New("rollback refused by server; connection closed so snag never reports a rollback that did not happen")
 
+// errTerminateNoTLS refuses a connection to a terminating relay that lacks
+// a client TLS config or TLS to the upstream.
+var errTerminateNoTLS = errors.New("mysql.client_tls: terminate needs a client TLS config and TLS to the server (tls.upstream)")
+
 // errHandshake is the errno of snag's own refusals (ER_HANDSHAKE_ERROR).
 const errHandshake = 1043
 
@@ -320,10 +341,19 @@ const errHandshake = 1043
 // startup fault, a terminated statement, an Error with Close, a client
 // too slow to log in). Otherwise it returns an error whose text describes
 // the proxy error: ErrFullAuthTLS, ErrRollbackRefused, an error wrapping
-// ErrProtocol, or the reason the upstream could not be reached.
+// ErrProtocol, an *adapter.ClientHandshakeError for a failed client TLS
+// handshake (also one the server ended), errTerminateNoTLS for a
+// terminating relay without TLS on both legs, errClientTLSConn for a TLS
+// failure on the client leg after the handshake (without the TLS
+// library's text), or the reason the upstream could not be reached.
 func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) error {
-	if r.opts.ClientTLS == ClientTLSPassthrough {
+	switch {
+	case r.opts.ClientTLS == ClientTLSPassthrough:
 		return r.passthrough(ctx, client)
+	case r.opts.ClientTLS == ClientTLSTerminate && (r.opts.UpstreamTLS == nil || r.opts.ClientTLSConfig == nil):
+		_, _ = client.Write(firstErr(errHandshake, "snag: "+errTerminateNoTLS.Error()))
+		lingerClose(client)
+		return errTerminateNoTLS
 	}
 	stop := context.AfterFunc(ctx, func() { client.Close() })
 	defer stop()
@@ -339,7 +369,7 @@ func (r *Relay) HandleConn(ctx context.Context, client net.Conn, id uint64) erro
 		lingerClose(client)
 		return nil
 	}
-	s, err := r.connect(ctx, client)
+	s, err := r.connect(ctx, client, id)
 	if s == nil {
 		return err
 	}

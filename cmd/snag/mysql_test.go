@@ -282,11 +282,13 @@ func getConfigJSON(t *testing.T, in *instance) []byte {
 	return b
 }
 
-// proxy add --mysql-client-tls reaches the proxy's mysql options; the
-// server refuses it on another protocol.
+// proxy add --mysql-client-tls reaches the proxy's mysql options, terminate
+// with the cert names and upstream TLS it needs; the server refuses it on
+// another protocol, an unknown value and terminate without upstream TLS.
 func TestProxyAddMySQL(t *testing.T) {
 	isolateHome(t)
 	checkGoroutines(t)
+	createTestCA(t, 0)
 	in := startInstance(t, baseConfig)
 	out := mustCLI(t, "proxy", "add", "--name", "db", "--protocol", "mysql", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
 		"--mysql-client-tls", "passthrough")
@@ -318,6 +320,33 @@ func TestProxyAddMySQL(t *testing.T) {
 	if out := mustCLI(t, "proxy", "ls"); !hasRow(out, "db", "mysql") {
 		t.Fatalf("proxy ls: %s", out)
 	}
+	if out := mustCLI(t, "proxy", "add", "--name", "dbt", "--protocol", "mysql", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
+		"--mysql-client-tls", "terminate", "--tls-upstream", "--tls-cert-name", "localhost"); !strings.Contains(out, "added proxy dbt (mysql)") || !strings.Contains(out, "listening") {
+		t.Fatalf("proxy add dbt: %q", out)
+	}
+	for _, q := range in.eng.Config().Proxies {
+		if q.Name == "dbt" && (q.MySQL == nil || q.MySQL.ClientTLS != rules.ClientTLSTerminate || q.TLS == nil ||
+			!reflect.DeepEqual(*q.TLS, rules.TLSSpec{Upstream: true, CertNames: []string{"localhost"}, ClientAuth: rules.ClientAuthNone})) {
+			t.Fatalf("proxy dbt: mysql %+v tls %+v", q.MySQL, q.TLS)
+		}
+	}
+	if out := mustCLI(t, "proxy", "ls"); !hasRowField(out, "dbt", "client+upstream") {
+		t.Fatalf("proxy ls: %s", out)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--mysql-client-tls", "terminate", "--tls-cert-name", "localhost"}, "  tls.upstream: must be true with mysql.client_tls: terminate; a TLS client would send its password in cleartext over the plaintext upstream"},
+		{[]string{"--mysql-client-tls", "terminate", "--tls-upstream"}, "  tls.cert_names: required when snag terminates client TLS"},
+		{[]string{"--mysql-client-tls", "on"}, "  mysql.client_tls: must be deny, passthrough or terminate (got \"on\")"},
+		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost"}, "  tls.client: use mysql.client_tls: terminate on mysql proxies"},
+	} {
+		r := runCLI(t, append([]string{"proxy", "add", "--name", "x", "--protocol", "mysql", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1"}, c.args...)...)
+		if r.code != 1 || !strings.Contains(r.stderr, c.want) {
+			t.Errorf("%v: exit %d stderr %q, want %q", c.args, r.code, r.stderr, c.want)
+		}
+	}
 
 	r := runCLI(t, "proxy", "add", "--name", "pg2", "--protocol", "pg", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
 		"--mysql-client-tls", "deny")
@@ -325,7 +354,7 @@ func TestProxyAddMySQL(t *testing.T) {
 		t.Fatalf("--mysql-client-tls on pg: exit %d stderr %q", r.code, r.stderr)
 	}
 	help := mustCLI(t, "proxy", "add", "--help")
-	if !strings.Contains(help, "--mysql-client-tls string") || !strings.Contains(help, "mysql only: deny (default) or passthrough") {
+	if !strings.Contains(help, "--mysql-client-tls string") || !strings.Contains(strings.Join(strings.Fields(help), " "), "mysql only: deny (default), passthrough or terminate (terminate needs --tls-cert-name and --tls-upstream)") {
 		t.Fatalf("proxy add --help: %s", help)
 	}
 }

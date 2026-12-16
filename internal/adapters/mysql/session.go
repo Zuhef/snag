@@ -447,7 +447,11 @@ func (s *session) delay(d time.Duration, tok Token) error {
 func (s *session) terminate() {
 	_ = s.upstream.SetWriteDeadline(time.Now().Add(lingerTimeout))
 	_ = s.uw.Flush()
-	s.client.Close()
+	c := s.client
+	if tc, ok := c.(tlsClientConn); ok {
+		c = tc.NetConn() // tls.Conn.Close would send a close_notify
+	}
+	c.Close()
 	s.upstream.Close()
 }
 

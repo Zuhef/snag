@@ -101,8 +101,8 @@ func TestValidateMySQLBad(t *testing.T) {
 		{"bad protocol lists mysql", px("{name: a, protocol: mariadb, listen: '127.0.0.1:1', upstream: 'a:1'}"), "proxies[0].protocol", `must be one of tcp, http, grpc, pg, redis, mysql (got "mariadb")`},
 		{"mysql opts on pg", px("{name: a, protocol: pg, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: deny}}"), "proxies[0].mysql", "only valid for protocol mysql"},
 		{"pg opts on mysql", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', pg: {client_tls: deny}}"), "proxies[0].pg", "only valid for protocol pg"},
-		{"client tls terminate", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: terminate}}"), "proxies[0].mysql.client_tls", "terminate is not supported yet (use deny or passthrough)"},
-		{"client tls case", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: Deny}}"), "proxies[0].mysql.client_tls", `must be deny or passthrough (got "Deny")`},
+		{"client tls terminate plaintext upstream", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: terminate}, tls: {cert_names: [localhost]}}"), "proxies[0].tls.upstream", "must be true with mysql.client_tls: terminate; a TLS client would send its password in cleartext over the plaintext upstream"},
+		{"client tls case", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', mysql: {client_tls: Deny}}"), "proxies[0].mysql.client_tls", `must be deny, passthrough or terminate (got "Deny")`},
 		{"passthrough with upstream tls", px("{name: a, protocol: mysql, listen: '127.0.0.1:1', upstream: 'a:1', tls: {upstream: true}, mysql: {client_tls: passthrough}}"), "proxies[0].tls.upstream", "cannot be combined with mysql.client_tls: passthrough"},
 		{"passthrough statement rule", r("  - {name: r, proxy: sqltls, actions: [mysql_terminate]}"), "rules[0].actions", `proxy "sqltls" uses mysql.client_tls: passthrough; only connection-phase actions are allowed`},
 		{"passthrough startup rule", r("  - {name: r, proxy: sqltls, actions: [{mysql_error: {preset: mysql_too_many_connections}}]}"), "rules[0].actions", `proxy "sqltls" uses mysql.client_tls: passthrough`},
@@ -418,6 +418,7 @@ proxies:
     tls: {upstream: true, server_name: db.local}
     mysql: {client_tls: deny}
   - {name: sqltls, protocol: mysql, listen: 127.0.0.1:13307, upstream: 127.0.0.1:3307, mysql: {client_tls: passthrough}}
+  - {name: sqlterm, protocol: mysql, listen: 127.0.0.1:13308, upstream: 127.0.0.1:3306, mysql: {client_tls: terminate}, tls: {upstream: true, cert_names: [DB.localhost, 127.0.0.1]}}
 rules:
   - name: err
     proxy: sql
@@ -463,6 +464,7 @@ func TestMySQLConfigRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{`"mysql_statements":true`, `"mysql":{"client_tls":"deny"}`, `"mysql":{"client_tls":"passthrough"}`,
+		`"tls":{"upstream":true,"cert_names":["db.localhost","127.0.0.1"],"client_auth":"none"},"mysql":{"client_tls":"terminate"}`,
 		`{"mysql_error":{"errno":1213,"sqlstate":"40001","message":"Deadlock found","phase":"statement","rollback":false,"close":true,"preset":"mysql_deadlock"}}`,
 		`{"mysql_error":{"preset":"mysql_deadlock"}}`, `{"mysql_error":{"errno":1105,"rollback":true,"close":false}}`,
 		`{"mysql_terminate":{}}`, `{"mysql_delay":{"ms":0}}`, `{"mysql_delay":{"ms":250,"jitter_ms":50}}`} {

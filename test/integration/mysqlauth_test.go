@@ -263,21 +263,20 @@ func TestMySQLAuth(t *testing.T) {
 			// it asks for the key, which the server reads as a password.
 			// Without the key the client gives up itself. snag reports
 			// both the same way.
-			const fullAuthErr = "error authentication failed after caching_sha2_password full authentication; with tls.upstream the server expects a cleartext password the plaintext client leg will not send (warm the server's auth cache with one login over TLS or a socket, or use client_tls: passthrough)"
 			a = u.account(t, "caching_sha2_password")
 			since = u.mark()
 			out, err := u.cli(t, u.cnf(t, a, "get-server-public-key"), "-e", "SELECT 'cold'")
 			if err == nil || !strings.HasPrefix(out, "ERROR 1045 (28000): Access denied for user '"+a.user+"'@") {
 				t.Fatalf("cold cache over tls.upstream: %v %s, want ERROR 1045", err, out)
 			}
-			wantLines(t, u.connEvents(t, since), fullAuthErr)
+			wantLines(t, u.connEvents(t, since), mysqlFullAuthErr)
 			a = u.account(t, "caching_sha2_password")
 			since = u.mark()
 			out, err = u.cli(t, u.cnf(t, a), "-e", "SELECT 'cold'")
 			if err == nil || !strings.HasPrefix(out, "ERROR 2061 (HY000): Authentication plugin 'caching_sha2_password' reported error: Authentication requires secure connection.") {
 				t.Fatalf("cold cache over tls.upstream without the key: %v %s, want ERROR 2061", err, out)
 			}
-			wantLines(t, u.connEvents(t, since), fullAuthErr)
+			wantLines(t, u.connEvents(t, since), mysqlFullAuthErr)
 		})
 
 		t.Run("tls.upstream verifies the certificate", func(t *testing.T) {
