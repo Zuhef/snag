@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/zuhef/snag/internal/events"
@@ -125,13 +124,15 @@ func TLSInfoFrom(cs tls.ConnectionState) *events.TLSInfo {
 	return ti
 }
 
-// cleanSNI replaces control and format characters and invalid UTF-8 in a
-// client's server_name with '?' and cuts it to events.MaxSNIBytes on a
-// character boundary.
+// cleanSNI keeps the characters of an ASCII host name (letters, digits,
+// '.', '-' and '_'), replaces every other character and each byte of
+// invalid UTF-8 in a client's server_name with '?', so a peer cannot make
+// it read as more Detail text, and cuts it to events.MaxSNIBytes. RFC 6066
+// sends internationalized names as A-labels, so a real name is unchanged.
 func cleanSNI(s string) string {
 	var b strings.Builder
 	for _, r := range s {
-		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if !hostChar(r) {
 			r = '?'
 		}
 		if b.Len()+utf8.RuneLen(r) > events.MaxSNIBytes {
@@ -140,6 +141,10 @@ func cleanSNI(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+func hostChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_'
 }
 
 // Classes of a failed client handshake, as published in the Detail.

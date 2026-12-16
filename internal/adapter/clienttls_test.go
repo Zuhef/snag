@@ -22,7 +22,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/zuhef/snag/internal/clock"
@@ -622,9 +621,11 @@ func TestCleanSNI(t *testing.T) {
 		"bad\xff\xfeutf8":              "bad??utf8",
 		"\u0085c1":                     "?c1",
 		"bidi‮abc":                     "bidi?abc",
-		"ü.test":                       "ü.test",
+		"ü.test":                       "?.test",
+		"x) tls: bad\u2028y":           "x??tls??bad?y",
+		"a b(c)=d:e\u00a0f":            "a?b?c??d?e?f",
 		strings.Repeat("ab", 200):      strings.Repeat("ab", 200)[:253],
-		strings.Repeat("a", 252) + "é": strings.Repeat("a", 252),
+		strings.Repeat("a", 252) + "é": strings.Repeat("a", 252) + "?",
 	} {
 		if got := cleanSNI(in); got != want {
 			t.Errorf("cleanSNI(%q) = %q, want %q", in, got, want)
@@ -633,7 +634,7 @@ func TestCleanSNI(t *testing.T) {
 }
 
 func FuzzCleanSNI(f *testing.F) {
-	for _, s := range []string{"", "api.test", "a\x00b", "\xff", "‮", strings.Repeat("é", 200), "\u0085"} {
+	for _, s := range []string{"", "api.test", "a\x00b", "\xff", "‮", strings.Repeat("é", 200), "\u0085", "x) tls: bad\u2028y"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -641,10 +642,8 @@ func FuzzCleanSNI(f *testing.F) {
 		if len(out) > events.MaxSNIBytes || !utf8.ValidString(out) {
 			t.Fatalf("%q -> %q", s, out)
 		}
-		for _, r := range out {
-			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
-				t.Fatalf("%q -> %q keeps %U", s, out, r)
-			}
+		if strings.Trim(out, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_?") != "" {
+			t.Fatalf("%q -> %q keeps a character outside a host name", s, out)
 		}
 		if again := cleanSNI(out); again != out {
 			t.Fatalf("not idempotent: %q -> %q -> %q", s, out, again)
