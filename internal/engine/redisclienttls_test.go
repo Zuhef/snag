@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -263,7 +264,8 @@ func TestRedisNewRefusesTerminateWithoutConfig(t *testing.T) {
 
 // TestRedisTLSLive relays commands over client TLS (1.3 and 1.2) to a real
 // server: replies and faults reach the client inside TLS, every event of
-// the connection carries its TLS session, the error that ends it too.
+// the connection carries its TLS session, the error that ends it too, and
+// none records the password sent with AUTH.
 func TestRedisTLSLive(t *testing.T) {
 	addr, user, pass := redisLiveURL(t)
 	for _, v := range []struct {
@@ -306,6 +308,9 @@ func TestRedisTLSLive(t *testing.T) {
 			for _, ev := range r.events() {
 				if ev.ConnID != id || ev.TLS == nil || *ev.TLS != want {
 					t.Fatalf("event %+v tls %+v, want conn %d tls %+v", ev, ev.TLS, id, want)
+				}
+				if b, _ := json.Marshal(ev); pass != "" && strings.Contains(string(b), pass) {
+					t.Fatalf("event records the password: %s", b)
 				}
 				got = append(got, ev.Kind+":"+ev.Method)
 			}

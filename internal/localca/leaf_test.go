@@ -277,7 +277,8 @@ func TestLeafSourceAfterRemoval(t *testing.T) {
 	dir := newCA(t, CreateOptions{})
 	src := NewDirSource(dir, nil)
 	clk := clock.NewFake(time.Now().Truncate(time.Second))
-	l, err := NewLeafSource(src, []string{"localhost"}, clk, nil)
+	var logs bytes.Buffer
+	l, err := NewLeafSource(src, []string{"localhost"}, clk, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,6 +308,9 @@ func TestLeafSourceAfterRemoval(t *testing.T) {
 	}
 	if mints.Load() != 0 {
 		t.Errorf("%d mints after removal", mints.Load())
+	}
+	if n := strings.Count(logs.String(), `level=WARN msg="local CA problem; no new certificate is issued" problem="local CA unavailable: no local CA"`); n != 1 {
+		t.Errorf("warned %d times across three checks, want once:\n%s", n, logs.String())
 	}
 
 	// The failure surfaces from a real TLS server handshake.

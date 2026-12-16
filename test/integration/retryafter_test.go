@@ -3,7 +3,9 @@
 package integration
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,7 +21,13 @@ import (
 // table never shows up in events, /v1/log or the JSONL file, snag log
 // prints the tokens, statistics and metrics count, and a rule's TTL
 // expiry ends refaults while detection continues.
-func TestHTTPRetryAfterChecker(t *testing.T) {
+func TestHTTPRetryAfterChecker(t *testing.T) { testHTTPRetryAfterChecker(t, false) }
+
+// TestHTTPRetryAfterCheckerTLS is TestHTTPRetryAfterChecker on a proxy that
+// terminates client TLS: the token stays out of the same places.
+func TestHTTPRetryAfterCheckerTLS(t *testing.T) { testHTTPRetryAfterChecker(t, true) }
+
+func testHTTPRetryAfterChecker(t *testing.T, tlsOn bool) {
 	up := startHTTPUpstream(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "events.jsonl")
@@ -36,9 +44,19 @@ func TestHTTPRetryAfterChecker(t *testing.T) {
   refault: true
 log:
   file: ` + logFile + "\n"
-	snag := startSnag(t, cfg)
-	base := "http://" + snag.Addr("web")
+	var args []string
+	scheme := "http://"
+	if tlsOn {
+		upLine := "    upstream: " + up.Addr() + "\n"
+		cfg = strings.Replace(cfg, upLine, upLine+"    tls: {client: terminate, cert_names: [127.0.0.1]}\n", 1)
+		args, scheme = []string{"--ephemeral-ca"}, "https://"
+	}
+	snag := startSnag(t, cfg, args...)
+	base := scheme + snag.Addr("web")
 	hc := httpClient(t)
+	if tlsOn {
+		hc.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: snagCAPool(t, snag)}
+	}
 	const token = "Bearer sk-INTEGTOKEN"
 	auth := map[string]string{"Authorization": token}
 
@@ -77,7 +95,7 @@ log:
 		}
 		return len(terms) >= 3
 	})
-	if len(terms) != 3 {
+	if len(terms) != 3 || (terms[0].TLS != nil) != tlsOn {
 		t.Fatalf("terminal events %+v", terms)
 	}
 	if ra := terms[1].RetryAfter; ra == nil || !ra.Violation || !ra.Refaulted || ra.ArmedReqID != terms[0].ReqID {
@@ -107,7 +125,10 @@ log:
 	}
 
 	// The rule expires: refaults end, detection continues.
-	waitStatus(t, base+"/elsewhere", 200, 10*time.Second)
+	waitFor(t, "a pass on another path", func() bool {
+		st, _, _, err := get(t, hc, base+"/elsewhere", nil)
+		return err == nil && st == 200
+	})
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		rs, err := snag.Client.Rules(ctx)

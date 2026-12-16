@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,17 +25,22 @@ const (
 	harCookie = "cookie-s3cr3t-value"
 	harQuery  = "query-s3cr3t-value"
 	harTenant = "tenant-s3cr3t-value"
+	harAPIKey = "apikey-s3cr3t-value"
+	harToken  = "token-s3cr3t-value"
 )
 
-// harGet sends GET /child through addr with every kind of secret.
-func harGet(hc *http.Client, addr string) (int, error) {
-	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/child?token="+harQuery+"&page=2", nil)
+// harGet sends GET /child through addr, over scheme, with every kind of
+// secret.
+func harGet(hc *http.Client, scheme, addr string) (int, error) {
+	req, err := http.NewRequest(http.MethodGet, scheme+"://"+addr+"/child?token="+harQuery+"&page=2", nil)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+harBearer)
 	req.Header.Set("Cookie", "sid="+harCookie)
 	req.Header.Set("X-Tenant", harTenant)
+	req.Header.Set("X-Api-Key", harAPIKey)
+	req.Header.Set("X-Auth-Token", harToken)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, err
@@ -81,23 +87,37 @@ func checkHARFile(t *testing.T, path string, entries int, secrets ...string) str
 // carrying secrets, and downloads it with --clear: the file is a valid
 // HAR readable by its owner only without any secret, the downloaded
 // entries are gone and later ones are recorded.
-func TestCaptureEndToEnd(t *testing.T) {
+func TestCaptureEndToEnd(t *testing.T) { testCaptureEndToEnd(t, false) }
+
+// TestCaptureEndToEndTLS is TestCaptureEndToEnd on a proxy that terminates
+// client TLS: its HAR file records nothing more.
+func TestCaptureEndToEndTLS(t *testing.T) { testCaptureEndToEnd(t, true) }
+
+func testCaptureEndToEnd(t *testing.T, tlsOn bool) {
 	up := startHTTPUpstream(t)
+	proxyExtra, args, scheme := "", []string(nil), "http"
+	if tlsOn {
+		proxyExtra, args, scheme = "    tls: {client: terminate, cert_names: [127.0.0.1]}\n", []string{"--ephemeral-ca"}, "https"
+	}
 	snag := startSnag(t, yamlf(`version: 1
 proxies:
   - name: web
     protocol: http
     listen: 127.0.0.1:0
     upstream: %s
-`, up.srv.Listener.Addr()))
+%s`, up.srv.Listener.Addr(), proxyExtra), args...)
 	if out := snag.CLI("capture", "add", "--name", "web-har", "--proxy", "web", "--redact-header", "x-tenant"); out != "added capture web-har: proxy web, on, bodies off\n" {
 		t.Fatalf("add: %q", out)
 	}
 	addr := snag.Addr("web")
-	hc := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}
+	tr := &http.Transport{Proxy: nil}
+	if tlsOn {
+		tr.TLSClientConfig = &tls.Config{RootCAs: snagCAPool(t, snag)}
+	}
+	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 	defer hc.CloseIdleConnections()
 	for range 3 {
-		if code, err := harGet(hc, addr); err != nil || code != 200 {
+		if code, err := harGet(hc, scheme, addr); err != nil || code != 200 {
 			t.Fatalf("request: %d %v", code, err)
 		}
 	}
@@ -110,14 +130,23 @@ proxies:
 	if err != nil || errOut != "downloaded capture web-har to "+file+", cleared through entry 3\n" {
 		t.Fatalf("download: %v %q", err, errOut)
 	}
-	checkHARFile(t, file, 3, harBearer, harCookie, harQuery, harTenant)
-	if _, err := harGet(hc, addr); err != nil {
+	doc := checkHARFile(t, file, 3, harBearer, harCookie, harQuery, harTenant, harAPIKey, harToken)
+	if !strings.Contains(doc, scheme+"://"+addr+"/child?") {
+		t.Errorf("no %s URL in the HAR file", scheme)
+	}
+	if _, err := harGet(hc, scheme, addr); err != nil {
 		t.Fatal(err)
 	}
 	waitHARSeq(t, snag, "web-har", 4)
 	v, err := snag.Client.Capture(ctxFor(t, 10*time.Second), "web-har")
 	if err != nil || v.Status.Entries != 1 || v.Status.FirstSeq != 4 {
 		t.Fatalf("after --clear: %v %+v", err, v)
+	}
+	// A request's event is published after its response is written.
+	var evs []client.Event
+	waitFor(t, "four pass events", func() bool { evs = proxyEvents(t, snag, "web", "pass"); return len(evs) >= 4 })
+	if len(evs) != 4 || (evs[0].TLS != nil) != tlsOn {
+		t.Fatalf("pass events %+v", evs)
 	}
 	snag.CLI("capture", "rm", "web-har")
 }
@@ -134,7 +163,16 @@ func childHARTraffic() int {
 		return 3
 	}
 	defer c.Close()
-	hc := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 10 * time.Second}
+	tr := &http.Transport{Proxy: nil}
+	if info, err := c.CA(ctx); err == nil && info.RootPEM != "" {
+		pool, err := info.CertPool()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "child: CA:", err)
+			return 3
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+	}
+	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 	defer hc.CloseIdleConnections()
 	var n int
 	fmt.Sscan(os.Getenv("SNAG_INTEG_REQUESTS"), &n)
@@ -143,8 +181,12 @@ func childHARTraffic() int {
 		if err != nil {
 			return err
 		}
+		scheme := "http"
+		if v.Status.TLS != nil {
+			scheme = "https"
+		}
 		for range n {
-			if _, err := harGet(hc, v.Status.Addr); err != nil {
+			if _, err := harGet(hc, scheme, v.Status.Addr); err != nil {
 				return err
 			}
 		}
@@ -180,29 +222,44 @@ func childHARTraffic() int {
 // and sends more: the file covers the whole run on both proxies, is
 // valid, readable by its owner only and holds no secret, and the report
 // describes it; the dropped config capture is not in the report.
-func TestCaptureRunHAR(t *testing.T) {
+func TestCaptureRunHAR(t *testing.T) { testCaptureRunHAR(t, false) }
+
+// TestCaptureRunHARTLS is TestCaptureRunHAR with both proxies terminating
+// client TLS: the run's HAR file records nothing more.
+func TestCaptureRunHARTLS(t *testing.T) { testCaptureRunHAR(t, true) }
+
+func testCaptureRunHAR(t *testing.T, tlsOn bool) {
 	up := startHTTPUpstream(t)
 	dir := t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	tlsBlock, caArgs, scheme := "", []string(nil), "http://"
+	if tlsOn {
+		tlsBlock, caArgs, scheme = ", tls: {client: terminate, cert_names: [127.0.0.1]}", []string{"--ephemeral-ca"}, "https://"
+	}
 	cfgPath := filepath.Join(dir, "snag.yaml")
 	writeFixtures(t, dir, map[string]string{"snag.yaml": yamlf(`version: 1
 proxies:
-  - {name: web, protocol: http, listen: 127.0.0.1:0, upstream: %s}
+  - {name: web, protocol: http, listen: 127.0.0.1:0, upstream: %s%s}
 captures:
   - {name: c, proxy: web}
-`, up.srv.Listener.Addr())})
+`, up.srv.Listener.Addr(), tlsBlock)})
 	file, report := filepath.Join(dir, "run.har"), filepath.Join(dir, "report.json")
 	env := append(baseEnv(dir), childEnv+"=http-har", "SNAG_INTEG_REQUESTS=2")
-	code, out := runSnagOnce(t, 60*time.Second, env, "run", "-c", cfgPath, "--report", report, "--har", file, "--", self, "-test.run=^$")
+	args := append(append([]string{"run", "-c", cfgPath}, caArgs...), "--report", report, "--har", file, "--", self, "-test.run=^$")
+	code, out := runSnagOnce(t, 60*time.Second, env, args...)
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 	// X-Tenant is hidden only by the capture that names it.
-	if doc := checkHARFile(t, file, 6, harBearer, harCookie, harQuery); !strings.Contains(doc, harTenant) {
+	doc := checkHARFile(t, file, 6, harBearer, harCookie, harQuery, harAPIKey, harToken)
+	if !strings.Contains(doc, harTenant) {
 		t.Error("the run recorder hid a header nobody asked it to")
+	}
+	if n := strings.Count(doc, scheme+"127.0.0.1:"); n != 6 {
+		t.Errorf("%d entries with %s URLs, want 6", n, scheme)
 	}
 	b, err := os.ReadFile(report)
 	if err != nil {

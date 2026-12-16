@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -59,33 +60,37 @@ func rawUpstream(t *testing.T, serve func(c net.Conn, br *bufio.Reader)) string 
 // declared body is a proxy error: the client sees an unexpected EOF and an
 // error event accompanies the single terminal event.
 func TestUpstreamDiesMidBody(t *testing.T) {
-	addr := rawUpstream(t, func(c net.Conn, _ *bufio.Reader) {
-		io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nContent-Type: text/plain\r\n\r\n")
-		c.Write(bytes.Repeat([]byte("a"), 100))
-	})
-	hs := newHarness(t, addr, "")
-	resp, b, err := get(t, hs, "/mid?token=SECRETQ")
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("err = %v, want unexpected EOF", err)
-	}
-	if resp.StatusCode != 200 || len(b) != 100 {
-		t.Fatalf("status %d, %d bytes", resp.StatusCode, len(b))
-	}
-	ts := hs.rec.waitTerminals(t, 1)
-	// Give a stray second terminal a chance to show up.
-	time.Sleep(50 * time.Millisecond)
-	if n := len(hs.rec.terminals()); n != 1 {
-		t.Fatalf("%d terminal events", n)
-	}
-	errs := hs.rec.errors()
-	if len(errs) != 1 || errs[0].ReqID != ts[0].ReqID || !strings.Contains(errs[0].Detail, "upstream") {
-		t.Fatalf("errors %+v terminal %+v", errs, ts[0])
-	}
-	if !strings.Contains(ts[0].Detail, "upstream error") {
-		t.Fatalf("terminal detail %q", ts[0].Detail)
-	}
-	if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
-		t.Fatalf("secret leaked: %s", all)
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			addr := rawUpstream(t, func(c net.Conn, _ *bufio.Reader) {
+				io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nContent-Type: text/plain\r\n\r\n")
+				c.Write(bytes.Repeat([]byte("a"), 100))
+			})
+			hs := newHarness(t, addr, "", harnessOpts{clientTLS: tlsOn})
+			resp, b, err := get(t, hs, "/mid?token=SECRETQ")
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want unexpected EOF", err)
+			}
+			if resp.StatusCode != 200 || len(b) != 100 {
+				t.Fatalf("status %d, %d bytes", resp.StatusCode, len(b))
+			}
+			ts := hs.rec.waitTerminals(t, 1)
+			// Give a stray second terminal a chance to show up.
+			time.Sleep(50 * time.Millisecond)
+			if n := len(hs.rec.terminals()); n != 1 {
+				t.Fatalf("%d terminal events", n)
+			}
+			errs := hs.rec.errors()
+			if len(errs) != 1 || errs[0].ReqID != ts[0].ReqID || !strings.Contains(errs[0].Detail, "upstream") {
+				t.Fatalf("errors %+v terminal %+v", errs, ts[0])
+			}
+			if !strings.Contains(ts[0].Detail, "upstream error") || (ts[0].TLS != nil) != tlsOn {
+				t.Fatalf("terminal detail %q tls %+v", ts[0].Detail, ts[0].TLS)
+			}
+			if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
+				t.Fatalf("secret leaked: %s", all)
+			}
+		})
 	}
 }
 
@@ -97,25 +102,27 @@ func TestMalformedUpstreamResponseRedacted(t *testing.T) {
 		"status": "HTTP/1.1 SECRETSTATUS OK\r\n\r\n",
 		"proto":  "SECRETPROTO 200 OK\r\n\r\n",
 	} {
-		t.Run(name, func(t *testing.T) {
-			addr := rawUpstream(t, func(c net.Conn, _ *bufio.Reader) { io.WriteString(c, answer) })
-			hs := newHarness(t, addr, "")
-			resp, _, err := get(t, hs, "/bad")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.StatusCode != http.StatusBadGateway {
-				t.Fatalf("status %d", resp.StatusCode)
-			}
-			hs.rec.waitTerminals(t, 1)
-			errs := hs.rec.errors()
-			if len(errs) != 1 || !strings.HasPrefix(errs[0].Detail, "upstream") {
-				t.Fatalf("errors %+v", errs)
-			}
-			if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
-				t.Fatalf("upstream bytes leaked into events: %s", all)
-			}
-		})
+		for _, tlsOn := range []bool{false, true} {
+			t.Run(name+"/tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+				addr := rawUpstream(t, func(c net.Conn, _ *bufio.Reader) { io.WriteString(c, answer) })
+				hs := newHarness(t, addr, "", harnessOpts{clientTLS: tlsOn})
+				resp, _, err := get(t, hs, "/bad")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Fatalf("status %d", resp.StatusCode)
+				}
+				hs.rec.waitTerminals(t, 1)
+				errs := hs.rec.errors()
+				if len(errs) != 1 || !strings.HasPrefix(errs[0].Detail, "upstream") || (errs[0].TLS != nil) != tlsOn {
+					t.Fatalf("errors %+v", errs)
+				}
+				if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
+					t.Fatalf("upstream bytes leaked into events: %s", all)
+				}
+			})
+		}
 	}
 }
 
@@ -384,23 +391,27 @@ func TestCaptureDefaultAndSecretsInHeaders(t *testing.T) {
 		io.WriteString(w, doc)
 	}))
 	defer up.Close()
-	hs := newHarness(t, up.Listener.Addr().String(), `
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			hs := newHarness(t, up.Listener.Addr().String(), `
   - name: mut
     proxy: web
     actions:
       - {set_headers: {request: {X-Api-Token: SECRETTOKEN}, response: {X-Session-Secret: SECRETRESP}}}
       - {json_mutate: {set: {n: 2}}}
-`, harnessOpts{log: rulesLog(true, 0)})
-	resp, b := mustGet(t, hs, "/j")
-	if resp.Header.Get("X-Session-Secret") != "SECRETRESP" || !strings.Contains(string(b), `"n":2`) {
-		t.Fatalf("response %v %d bytes", resp.Header, len(b))
-	}
-	e := hs.rec.waitTerminals(t, 1)[0]
-	if e.Body == nil || len(e.Body.Before) != 4096 || len(e.Body.After) != 4096 || !e.Body.Truncated {
-		t.Fatalf("capture %+v", e.Body)
-	}
-	if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
-		t.Fatalf("secret leaked: %s", all)
+`, harnessOpts{log: rulesLog(true, 0), clientTLS: tlsOn})
+			resp, b := mustGet(t, hs, "/j")
+			if resp.Header.Get("X-Session-Secret") != "SECRETRESP" || !strings.Contains(string(b), `"n":2`) {
+				t.Fatalf("response %v %d bytes", resp.Header, len(b))
+			}
+			e := hs.rec.waitTerminals(t, 1)[0]
+			if e.Body == nil || len(e.Body.Before) != 4096 || len(e.Body.After) != 4096 || !e.Body.Truncated || (e.TLS != nil) != tlsOn {
+				t.Fatalf("capture %+v tls %+v", e.Body, e.TLS)
+			}
+			if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
+				t.Fatalf("secret leaked: %s", all)
+			}
+		})
 	}
 }
 

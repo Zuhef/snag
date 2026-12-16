@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zuhef/snag/internal/events"
 	"github.com/zuhef/snag/internal/localca"
@@ -199,6 +200,109 @@ func TestClientTLSConfigHandshake(t *testing.T) {
 			// Closing the pipe, not the TLS conns: nobody reads a close_notify here.
 			a.Close()
 			b.Close()
+		}
+	}
+}
+
+// TestClientTLSConfigRefusals: the config of each protocol with an ALPN
+// value refuses TLS 1.0 and 1.1, TLS 1.2 without an ECDHE-ECDSA AEAD
+// suite, and another protocol's ALPN, and accepts each allowed TLS 1.2
+// suite. The server's own error names why it refused. Go's server default
+// also refuses TLS 1.0 and 1.1, so the version rows catch a lowered
+// MinVersion; TestClientTLSConfigSettings pins the field itself.
+func TestClientTLSConfigRefusals(t *testing.T) {
+	src := ephemeralCA(t)
+	info, _ := src.Info()
+	blk, _ := pem.Decode([]byte(info.RootPEM))
+	root, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+	pg := terminating(rules.ProtocolPG, "localhost")
+	pg.TLS.Client = ""
+	pg.PG = &rules.PGOptions{ClientTLS: rules.ClientTLSTerminate}
+	const (
+		version = "client offered only unsupported versions"
+		suite   = "no cipher suite supported by both client and server"
+		alpn    = "client requested unsupported application protocols"
+	)
+	type row struct {
+		name      string
+		min, max  uint16
+		suites    []uint16
+		protos    []string // nil: the protocol's own ALPN value
+		refused   string   // "" when the handshake must succeed
+		wantSuite uint16
+	}
+	rows := []row{
+		{name: "TLS 1.0", min: tls.VersionTLS10, max: tls.VersionTLS10, refused: version},
+		{name: "TLS 1.1", min: tls.VersionTLS11, max: tls.VersionTLS11, refused: version},
+		// ECDSA CBC suites match the leaf's key type, so only the suite
+		// list refuses them.
+		{name: "TLS 1.2 CBC only", max: tls.VersionTLS12, refused: suite, suites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256}},
+		// Refused by the suite list and also by the key type: the leaf is ECDSA.
+		{name: "TLS 1.2 ECDHE-RSA only", max: tls.VersionTLS12, refused: suite, suites: []uint16{
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256}},
+	}
+	for _, s := range []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256} {
+		rows = append(rows, row{name: "TLS 1.2 " + tls.CipherSuiteName(s), max: tls.VersionTLS12, suites: []uint16{s}, wantSuite: s})
+	}
+	for _, c := range []struct {
+		spec    rules.ProxySpec
+		alpn    string
+		foreign []string
+	}{
+		{terminating(rules.ProtocolHTTP, "localhost"), "http/1.1", []string{"postgresql"}},
+		{terminating(rules.ProtocolGRPC, "localhost"), "h2", []string{"postgresql"}},
+		{pg, "postgresql", []string{"http/1.1", "h2"}},
+	} {
+		cfg, _, err := ClientTLSConfig(c.spec, src, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", c.spec.Protocol, err)
+		}
+		all := append(slices.Clone(rows),
+			row{name: "foreign ALPN", protos: c.foreign, refused: alpn},
+			row{name: "foreign ALPN over TLS 1.2", max: tls.VersionTLS12, protos: c.foreign, refused: alpn})
+		for _, r := range all {
+			t.Run(string(c.spec.Protocol)+"/"+r.name, func(t *testing.T) {
+				protos := r.protos
+				if protos == nil {
+					protos = []string{c.alpn}
+				}
+				a, b := net.Pipe()
+				defer a.Close()
+				defer b.Close()
+				deadline := time.Now().Add(10 * time.Second)
+				a.SetDeadline(deadline)
+				b.SetDeadline(deadline)
+				done := make(chan error, 1)
+				go func() { done <- tls.Server(a, cfg).Handshake() }()
+				cl := tls.Client(b, &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: r.min, MaxVersion: r.max,
+					CipherSuites: r.suites, NextProtos: protos})
+				cerr := cl.Handshake()
+				if cerr != nil {
+					b.Close() // unblocks a server still writing to the client
+				}
+				serr := <-done
+				if r.refused != "" {
+					if cerr == nil || serr == nil || !strings.Contains(serr.Error(), r.refused) {
+						t.Fatalf("client %v, server %v; want a refusal: %s", cerr, serr, r.refused)
+					}
+					return
+				}
+				if cerr != nil || serr != nil {
+					t.Fatalf("client %v, server %v", cerr, serr)
+				}
+				st := cl.ConnectionState()
+				if st.Version != tls.VersionTLS12 || st.CipherSuite != r.wantSuite || st.NegotiatedProtocol != c.alpn {
+					t.Errorf("version %x, suite %s, ALPN %q", st.Version, tls.CipherSuiteName(st.CipherSuite), st.NegotiatedProtocol)
+				}
+			})
 		}
 	}
 }

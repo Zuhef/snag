@@ -2505,6 +2505,9 @@ hosts, so its control API is locked to the local user by default.
   match it.
 - **Client TLS on http, grpc, pg, redis and mysql proxies.** Terminating TLS adds
   a few points to the ones above:
+  - A proxy that terminates TLS applies the same redaction, body capture
+    default (off) and `log.file` rules as a plaintext proxy, and records
+    nothing more of the decrypted traffic.
   - A rebinding page that reaches an HTTPS proxy fails the handshake in
     the browser, because the proxy's certificate has no name of the
     page's; the Host check above still applies.

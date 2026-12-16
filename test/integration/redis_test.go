@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -825,16 +826,29 @@ func TestRedisUpstreamTLS(t *testing.T) {
 // proxy and searches every place snag writes events or logs to: without
 // log.redis_keys none of them appears; with it, only the first key of a
 // command appears, escaped.
-func TestRedisPlantedSecret(t *testing.T) {
+func TestRedisPlantedSecret(t *testing.T) { testRedisPlantedSecret(t, false) }
+
+// TestRedisPlantedSecretTLS is TestRedisPlantedSecret on a proxy that
+// terminates client TLS: it records nothing more.
+func TestRedisPlantedSecretTLS(t *testing.T) { testRedisPlantedSecret(t, true) }
+
+func testRedisPlantedSecret(t *testing.T, tlsOn bool) {
 	srv := redisFromEnv(t)
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "events.jsonl")
-	e := startRedisSnagAt(t, srv, "", yamlf(`log: { file: %q }
+	proxyExtra, args := "", []string{"--log-level", "debug"}
+	if tlsOn {
+		proxyExtra, args = "    tls: {client: terminate, cert_names: [localhost]}\n", append(args, "--ephemeral-ca")
+	}
+	e := startRedisSnagAt(t, srv, proxyExtra, yamlf(`log: { file: %q }
 rules:
   - {name: secret-delay, proxy: cache, match: {redis_key: "snag-it-secret-*"}, actions: [{redis_delay: {ms: 1}}]}
   - {name: secret-echo, proxy: cache, match: {redis_command: echo}, actions: [{redis_error: {code: ERR, message: injected}}]}
-`, logFile), "--log-level", "debug")
+`, logFile), args...)
 	ctx := ctxFor(t, time.Minute)
+	if tlsOn {
+		e.tls = &tls.Config{RootCAs: snagCAPool(t, e.snag), ServerName: "localhost"}
+	}
 	stream, err := e.snag.Client.Events(ctx, client.Filter{})
 	if err != nil {
 		t.Fatal(err)
@@ -888,7 +902,11 @@ rules:
 	// sinks must show the traffic, so an empty one cannot pass.
 	eventSinks := []string{"API log", "snag log --json", "snag log", "event file", "event stream"}
 	sinks := func(t *testing.T, since uint64) map[string]string {
-		e.waitEvents(t, since, 8, func(ev client.Event) bool { return ev.Kind == client.KindPass || ev.Kind == client.KindFault })
+		for _, ev := range e.waitEvents(t, since, 8, func(ev client.Event) bool { return ev.Kind == client.KindPass || ev.Kind == client.KindFault }) {
+			if (ev.TLS != nil) != tlsOn {
+				t.Fatalf("%s event tls %+v", ev.Kind, ev.TLS)
+			}
+		}
 		out := map[string]string{}
 		waitFor(t, "every event sink to show the MSET", func() bool {
 			evs, err := e.snag.Client.Log(ctxFor(t, 10*time.Second), client.LogQuery{Limit: 10000})
@@ -1345,6 +1363,9 @@ type redisEnv struct {
 	srv  redisServer
 	snag *snagProc
 	addr string
+	// tls, when set, is the client TLS config of the connections that
+	// login (and so dial) opens to the proxy; anon stays plaintext.
+	tls *tls.Config
 }
 
 // startRedisSnag starts snag with a redis proxy in front of the server in
@@ -1404,6 +1425,10 @@ func (e *redisEnv) rawDirect(t testing.TB) *respConn { return dialRESP(t, e.srv.
 func (e *redisEnv) login(t testing.TB, addr string, proto int, db string) *respConn {
 	t.Helper()
 	c := dialRESP(t, addr)
+	if e.tls != nil && addr == e.addr {
+		tc := tls.Client(c.c, e.tls)
+		c.c, c.r = tc, bufio.NewReader(tc)
+	}
 	c.expect("+OK\r\n", "AUTH", e.srv.user, e.srv.pass)
 	if proto == 3 {
 		if got := c.do("HELLO", "3"); !strings.HasPrefix(got, "%") {

@@ -67,9 +67,12 @@ func TestClientTLSConfigClientAuth(t *testing.T) {
 		{rules.ClientAuthOptional, file, tls.VerifyClientCertIfGiven},
 		{rules.ClientAuthRequire, file, tls.RequireAndVerifyClientCert},
 	} {
-		for _, proto := range []rules.Protocol{rules.ProtocolHTTP, rules.ProtocolGRPC} {
+		for _, proto := range []rules.Protocol{rules.ProtocolHTTP, rules.ProtocolGRPC, rules.ProtocolPG} {
 			s := mtls(c.auth, c.file)
 			s.Protocol = proto
+			if proto == rules.ProtocolPG {
+				s.TLS.Client, s.PG = "", &rules.PGOptions{ClientTLS: rules.ClientTLSTerminate}
+			}
 			cfg, _, err := ClientTLSConfig(s, src, nil)
 			if err != nil {
 				t.Fatalf("%s %s: %v", proto, c.auth, err)

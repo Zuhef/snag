@@ -2,10 +2,12 @@ package grpcx
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -156,44 +158,61 @@ func TestBadClientConnections(t *testing.T) {
 }
 
 // TestEventsAreRedacted: metadata values, query strings and fault
-// messages never reach events.
+// messages never reach events, on a plaintext proxy and on one that
+// terminates client TLS.
 func TestEventsAreRedacted(t *testing.T) {
-	const secret = "s3cr3t-value"
-	hs := newHarness(t, closedAddr(t), `
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			const secret = "s3cr3t-value"
+			hs := newHarness(t, closedAddr(t), `
   - name: kill
     proxy: rpc
     match: { grpc_method: Unary }
     actions:
       - delay: { ms: 1 }
       - abort: { code: 14, message: "msg `+secret+`" }
-`)
-	cc := hs.dial(t)
-	ctx := metadata.AppendToOutgoingContext(testCtx(t), "authorization", "Bearer "+secret, "x-api-key", secret, "x-plain", secret)
-	_, err := unary(ctx, cc, secret)
-	wantCode(t, err, codes.Unavailable)
-	// Upstream failure path (the upstream is down) with metadata.
-	if _, err := healthpb.NewHealthClient(cc).Check(ctx, &healthpb.HealthCheckRequest{Service: secret}); err == nil {
-		t.Fatal("Check succeeded with the upstream down")
-	}
-	// A raw request with a query string.
-	req, _ := http.NewRequest(http.MethodPost, "http://"+hs.addr+"/pkg.Svc/M?token="+secret, strings.NewReader(secret))
-	req.Header.Set("Content-Type", "application/grpc")
-	req.Header.Set("Authorization", "Bearer "+secret)
-	res, err := h2cClient(t).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
+`, harnessOpts{clientTLS: tlsOn})
+			cc, hc, scheme := hs.dial(t), h2cClient(t), "http"
+			if tlsOn {
+				cc, scheme = hs.dialTLS(t), "https"
+				tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: hs.pool, ServerName: "api.test"}, ForceAttemptHTTP2: true}
+				t.Cleanup(tr.CloseIdleConnections)
+				hc = &http.Client{Transport: tr}
+			}
+			ctx := metadata.AppendToOutgoingContext(testCtx(t), "authorization", "Bearer "+secret, "x-api-key", secret,
+				"cookie", "sid="+secret, "x-auth-token", secret, "x-plain", secret)
+			_, err := unary(ctx, cc, secret)
+			wantCode(t, err, codes.Unavailable)
+			// Upstream failure path (the upstream is down) with metadata.
+			if _, err := healthpb.NewHealthClient(cc).Check(ctx, &healthpb.HealthCheckRequest{Service: secret}); err == nil {
+				t.Fatal("Check succeeded with the upstream down")
+			}
+			// A raw request with a query string.
+			req, _ := http.NewRequest(http.MethodPost, scheme+"://"+hs.addr+"/pkg.Svc/M?token="+secret, strings.NewReader(secret))
+			req.Header.Set("Content-Type", "application/grpc")
+			req.Header.Set("Authorization", "Bearer "+secret)
+			res, err := hc.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
 
-	evs := hs.rec.waitTerminals(t, 3)
-	b, err := json.Marshal(hs.rec.all())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(b), secret) {
-		t.Fatalf("events leak a secret: %s", b)
-	}
-	if evs[2].Path != "/pkg.Svc/M" {
-		t.Fatalf("path = %q", evs[2].Path)
+			evs := hs.rec.waitTerminals(t, 3)
+			b, err := json.Marshal(hs.rec.all())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(b), secret) {
+				t.Fatalf("events leak a secret: %s", b)
+			}
+			if evs[2].Path != "/pkg.Svc/M" {
+				t.Fatalf("path = %q", evs[2].Path)
+			}
+			for _, e := range evs {
+				if (e.TLS != nil) != tlsOn {
+					t.Fatalf("event %+v tls %+v", e, e.TLS)
+				}
+			}
+		})
 	}
 }

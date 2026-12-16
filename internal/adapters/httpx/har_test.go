@@ -138,51 +138,59 @@ func oneEntry(t testing.TB, m *har.Manager) harJSON { t.Helper(); return harEntr
 // a smaller cap the prefix.
 func TestHARPassAndPolicyGroups(t *testing.T) {
 	up, _ := echoUpstream(t, nil)
-	m := newCaptures(bodiesOn, bodiesOff, har.NewPolicy(true, 2, nil, nil), har.NewPolicy(true, 1024, nil, nil))
-	hs := newHarness(t, up.Listener.Addr().String(), "", harnessOpts{captures: m})
-	req, _ := http.NewRequest("POST", hs.url("/echo?q=1&token=secret"), strings.NewReader("hello"))
-	req.Header.Set("X-Test", "a")
-	req.Header.Set("Authorization", "Bearer secret")
-	resp, err := hs.client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b := readAll(t, resp); string(b) != "hello" {
-		t.Fatalf("body %q", b)
-	}
-	ev := hs.rec.waitTerminals(t, 1)[0]
-	on, off := oneEntry(t, m), harEntries(t, m, "c1", 1)[0]
-	for _, e := range []harJSON{on, off} {
-		rq, rs := e.Request, e.Response
-		if rq.Method != "POST" || rq.URL != "http://"+hs.addr+"/echo?q=1&token=%5Bredacted%5D" || rq.HTTPVersion != "HTTP/1.1" ||
-			rq.BodySize != 5 || !reflect.DeepEqual(rq.header("X-Test"), []string{"a"}) ||
-			!reflect.DeepEqual(rq.header("Authorization"), []string{"[redacted]"}) {
-			t.Fatalf("request %+v", rq)
-		}
-		if rs.Status != 200 || rs.HTTPVersion != "HTTP/1.1" || rs.BodySize != 5 || rs.Content.Size != 5 ||
-			!reflect.DeepEqual(rs.header("X-Upstream"), []string{"yes"}) {
-			t.Fatalf("response %+v", rs)
-		}
-		if e.Snag.Proxy != "web" || e.Snag.ReqID != ev.ReqID || e.Timings.Wait <= 0 || e.Timings.Receive < 0 ||
-			e.Snag.RequestBodyTruncated || e.Snag.ResponseBodyTruncated || e.Snag.ClientGone {
-			t.Fatalf("entry %+v", e)
-		}
-	}
-	if on.Request.PostData == nil || on.Request.PostData.Text != "hello" || on.Response.Content.Text != "hello" {
-		t.Fatalf("bodies %+v %+v", on.Request.PostData, on.Response.Content)
-	}
-	if off.Request.PostData != nil || off.Response.Content.Text != "" {
-		t.Fatalf("bodies off %+v %+v", off.Request.PostData, off.Response.Content)
-	}
-	if e := harEntries(t, m, "c2", 1)[0]; e.Request.PostData == nil || e.Request.PostData.Text != "he" || e.Response.Content.Text != "he" ||
-		!e.Snag.RequestBodyTruncated || !e.Snag.ResponseBodyTruncated || e.Request.BodySize != 5 || e.Response.BodySize != 5 {
-		t.Fatalf("small cap %+v", e)
-	}
-	harEntries(t, m, "c3", 1)
-	s0, _ := m.Snapshot("c0")
-	s3, _ := m.Snapshot("c3")
-	if s0.Slots[0].Entry != s3.Slots[0].Entry {
-		t.Fatal("captures of one policy got different entries")
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			m := newCaptures(bodiesOn, bodiesOff, har.NewPolicy(true, 2, nil, nil), har.NewPolicy(true, 1024, nil, nil))
+			hs := newHarness(t, up.Listener.Addr().String(), "", harnessOpts{captures: m, clientTLS: tlsOn})
+			req, _ := http.NewRequest("POST", hs.url("/echo?q=1&token=secret"), strings.NewReader("hello"))
+			req.Header.Set("X-Test", "a")
+			req.Header.Set("Authorization", "Bearer secret")
+			req.Header.Set("Cookie", "sid=secret")
+			req.Header.Set("X-Api-Key", "secret")
+			req.Header.Set("X-Auth-Token", "secret")
+			resp, err := hs.client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := readAll(t, resp); string(b) != "hello" {
+				t.Fatalf("body %q", b)
+			}
+			ev := hs.rec.waitTerminals(t, 1)[0]
+			on, off := oneEntry(t, m), harEntries(t, m, "c1", 1)[0]
+			for _, e := range []harJSON{on, off} {
+				rq, rs := e.Request, e.Response
+				if rq.Method != "POST" || rq.URL != hs.url("/echo?q=1&token=%5Bredacted%5D") || rq.HTTPVersion != "HTTP/1.1" ||
+					rq.BodySize != 5 || !reflect.DeepEqual(rq.header("X-Test"), []string{"a"}) ||
+					!reflect.DeepEqual(rq.header("Authorization"), []string{"[redacted]"}) || !reflect.DeepEqual(rq.header("Cookie"), []string{"[redacted]"}) ||
+					!reflect.DeepEqual(rq.header("X-Api-Key"), []string{"[redacted]"}) || !reflect.DeepEqual(rq.header("X-Auth-Token"), []string{"[redacted]"}) {
+					t.Fatalf("request %+v", rq)
+				}
+				if rs.Status != 200 || rs.HTTPVersion != "HTTP/1.1" || rs.BodySize != 5 || rs.Content.Size != 5 ||
+					!reflect.DeepEqual(rs.header("X-Upstream"), []string{"yes"}) {
+					t.Fatalf("response %+v", rs)
+				}
+				if e.Snag.Proxy != "web" || e.Snag.ReqID != ev.ReqID || e.Timings.Wait <= 0 || e.Timings.Receive < 0 ||
+					e.Snag.RequestBodyTruncated || e.Snag.ResponseBodyTruncated || e.Snag.ClientGone {
+					t.Fatalf("entry %+v", e)
+				}
+			}
+			if on.Request.PostData == nil || on.Request.PostData.Text != "hello" || on.Response.Content.Text != "hello" {
+				t.Fatalf("bodies %+v %+v", on.Request.PostData, on.Response.Content)
+			}
+			if off.Request.PostData != nil || off.Response.Content.Text != "" {
+				t.Fatalf("bodies off %+v %+v", off.Request.PostData, off.Response.Content)
+			}
+			if e := harEntries(t, m, "c2", 1)[0]; e.Request.PostData == nil || e.Request.PostData.Text != "he" || e.Response.Content.Text != "he" ||
+				!e.Snag.RequestBodyTruncated || !e.Snag.ResponseBodyTruncated || e.Request.BodySize != 5 || e.Response.BodySize != 5 {
+				t.Fatalf("small cap %+v", e)
+			}
+			harEntries(t, m, "c3", 1)
+			s0, _ := m.Snapshot("c0")
+			s3, _ := m.Snapshot("c3")
+			if s0.Slots[0].Entry != s3.Slots[0].Entry {
+				t.Fatal("captures of one policy got different entries")
+			}
+		})
 	}
 }
 
@@ -702,13 +710,15 @@ func TestHARRedactNamesNotFollowed(t *testing.T) {
 		harnessOpts{captures: mock})
 	pass := newCaptures(pol)
 	passHS := newHarness(t, up.Listener.Addr().String(), "", harnessOpts{captures: pass})
+	passTLS := newCaptures(pol)
+	passTLSHS := newHarness(t, up.Listener.Addr().String(), "", harnessOpts{captures: passTLS, clientTLS: true})
 	for name, c := range map[string]struct {
 		hs *harness
 		m  *har.Manager
-	}{"mock": {mockHS, mock}, "upstream": {passHS, pass}} {
+	}{"mock": {mockHS, mock}, "upstream": {passHS, pass}, "upstream over TLS": {passTLSHS, passTLS}} {
 		c.hs.mockGet(t, "GET", "/e?email=mail42", "X-Tenant", "ten42")
 		e := oneEntry(t, c.m)
-		if got := e.Request.header("X-Tenant"); !slices.Equal(got, []string{"[redacted]"}) || !strings.Contains(e.Request.URL, "email=%5Bredacted%5D") {
+		if got := e.Request.header("X-Tenant"); !slices.Equal(got, []string{"[redacted]"}) || !strings.HasPrefix(e.Request.URL, c.hs.url("/")) || !strings.Contains(e.Request.URL, "email=%5Bredacted%5D") {
 			t.Fatalf("%s: request X-Tenant %q, URL %q", name, got, e.Request.URL)
 		}
 		if ten, mail := e.Response.header("X-Echo-Ten"), e.Response.header("X-Echo-Mail"); !slices.Equal(ten, []string{"ten42"}) ||

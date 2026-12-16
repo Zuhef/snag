@@ -594,10 +594,13 @@ func TestCaptureBodies(t *testing.T) {
     match: {path: /cl}
     actions: [{corrupt_body: {percent_bytes: 100}}]
 `
-	off := newHarness(t, up.Listener.Addr().String(), rulesYAML)
-	mustGet(t, off, "/json")
-	if e := off.rec.waitTerminals(t, 1)[0]; e.Body != nil || e.Kind != events.KindFault {
-		t.Fatalf("capture off: %+v", e)
+	// Capture is off by default, also on a proxy that terminates TLS.
+	for _, tlsOn := range []bool{false, true} {
+		off := newHarness(t, up.Listener.Addr().String(), rulesYAML, harnessOpts{clientTLS: tlsOn})
+		mustGet(t, off, "/json")
+		if e := off.rec.waitTerminals(t, 1)[0]; e.Body != nil || e.Kind != events.KindFault || (e.TLS != nil) != tlsOn {
+			t.Fatalf("capture off, tls %v: %+v", tlsOn, e)
+		}
 	}
 
 	on := newHarness(t, up.Listener.Addr().String(), rulesYAML, harnessOpts{log: rulesLog(true, 64)})

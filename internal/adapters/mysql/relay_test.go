@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -850,47 +851,70 @@ func TestRelayStartupTimeout(t *testing.T) {
 }
 
 // TestRelayAuthExchange relays AuthSwitchRequest, AuthMoreData and
-// AuthNextFactor exchanges byte for byte, and logs none of their bytes.
+// AuthNextFactor exchanges byte for byte, and logs none of their bytes, on
+// a plaintext relay and on one that terminates client TLS.
 func TestRelayAuthExchange(t *testing.T) {
-	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	dial, ups := fakeUpstream(t)
-	addr, res := startRelay(t, dial, nil, Options{Logger: log})
-	secret := func(tag byte) []byte { return append([]byte{tag}, "s3cr3t-"+string(rune('a'+tag))...) }
-	for _, end := range []string{"ok", "err"} {
-		cl := dialRelay(t, addr)
-		up := accept(t, ups)
-		login(t, cl, up, testGreeting(mysqldCaps, 0), testResponse(cliCaps, 0))
-		seq := byte(2)
-		for _, server := range [][]byte{append([]byte{0xFE}, "caching_sha2_password\x00nonce\x00"...), secret(0x01), secret(0x02)} {
-			writePkt(t, up, seq, server)
-			if s, p := readPkt(t, cl); s != seq || !bytes.Equal(p, server) {
-				t.Fatalf("client got %d % x", s, p)
+	srvCfg, cliCfg := testTLS(t)
+	for _, tlsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tlsOn), func(t *testing.T) {
+			var logs bytes.Buffer
+			opts := Options{}
+			if tlsOn {
+				opts, _ = terminateOpts(srvCfg, cliCfg)
 			}
-			reply := secret(seq)
-			writePkt(t, cl, seq+1, reply)
-			if s, p := readPkt(t, up); s != seq+1 || !bytes.Equal(p, reply) {
-				t.Fatalf("server got %d % x", s, p)
+			opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			dial, ups := fakeUpstream(t)
+			addr, res := startRelay(t, dial, nil, opts)
+			secret := func(tag byte) []byte { return append([]byte{tag}, "s3cr3t-"+string(rune('a'+tag))...) }
+			for _, end := range []string{"ok", "err"} {
+				var cl, up net.Conn = dialRelay(t, addr), accept(t, ups)
+				seq := byte(2)
+				if tlsOn {
+					// The upstream is TCP, so the greeting waits in its buffer.
+					writePkt(t, up, 0, testGreeting(mysqldCaps, 0))
+					tc := clientTLS(t, cl, cliCfg, cliCaps|capSSL, false)
+					writePkt(t, tc, 2, testResponse(cliCaps|capSSL, 0))
+					readPkt(t, up) // snag's SSLRequest
+					stc := tls.Server(up, srvCfg)
+					if err := stc.Handshake(); err != nil {
+						t.Fatal(err)
+					}
+					readPkt(t, stc)
+					cl, up, seq = tc, stc, 3
+				} else {
+					login(t, cl, up, testGreeting(mysqldCaps, 0), testResponse(cliCaps, 0))
+				}
+				for _, server := range [][]byte{append([]byte{0xFE}, "caching_sha2_password\x00nonce\x00"...), secret(0x01), secret(0x02)} {
+					writePkt(t, up, seq, server)
+					if s, p := readPkt(t, cl); s != seq || !bytes.Equal(p, server) {
+						t.Fatalf("client got %d % x", s, p)
+					}
+					reply := secret(seq)
+					writePkt(t, cl, seq+1, reply)
+					if s, p := readPkt(t, up); s != seq+1 || !bytes.Equal(p, reply) {
+						t.Fatalf("server got %d % x", s, p)
+					}
+					seq += 2
+				}
+				last := mysqltest.OK(0, 0, 2, 0)
+				if end == "err" {
+					last = mysqltest.Err(1045, "28000", "Access denied")
+				}
+				writePkt(t, up, seq, last)
+				if s, p := readPkt(t, cl); s != seq || !bytes.Equal(p, last) {
+					t.Fatalf("client got %d % x", s, p)
+				}
+				cl.Close()
+				expectEOF(t, up, "server")
+				up.Close() // as a server does once its client is gone
+				if err := result(t, res); err != nil {
+					t.Fatal(err)
+				}
 			}
-			seq += 2
-		}
-		last := mysqltest.OK(0, 0, 2, 0)
-		if end == "err" {
-			last = mysqltest.Err(1045, "28000", "Access denied")
-		}
-		writePkt(t, up, seq, last)
-		if s, p := readPkt(t, cl); s != seq || !bytes.Equal(p, last) {
-			t.Fatalf("client got %d % x", s, p)
-		}
-		cl.Close()
-		expectEOF(t, up, "server")
-		up.Close() // as a server does once its client is gone
-		if err := result(t, res); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if strings.Contains(logs.String(), "s3cr3t") || strings.Contains(logs.String(), "73 33 63") {
-		t.Fatalf("auth bytes in the log:\n%s", logs.String())
+			if strings.Contains(logs.String(), "s3cr3t") || strings.Contains(logs.String(), "73 33 63") {
+				t.Fatalf("auth bytes in the log:\n%s", logs.String())
+			}
+		})
 	}
 }
 

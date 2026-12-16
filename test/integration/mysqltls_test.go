@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -128,7 +129,8 @@ func dialMySQLGreeted(t *testing.T, e *mysqlEnv) net.Conn {
 // of the server over TLS (caching_sha2_password full and fast
 // authentication, mysql_native_password, ed25519), plaintext clients on
 // the same proxy, a statement fault over TLS, the MariaDB 11.4 client with
-// and without the root, refusals, and event.tls.
+// and without the root, refusals, and event.tls. No password and no
+// statement literal sent over TLS reaches an event or snag's log.
 func TestMySQLClientTLS(t *testing.T) {
 	forEachMySQL(t, func(t *testing.T, srv mysqlServer) {
 		e, root := startMySQLTLS(t, srv)
@@ -155,6 +157,19 @@ func TestMySQLClientTLS(t *testing.T) {
 			}
 			evs := e.connEvents(t, since)
 			wantLines(t, evs, "pass "+cliHello, "fault query SELECT ? [tlsfault/mysql_error] 1105 HY000")
+			wantSessionTLS(t, evs, "1.3")
+		})
+
+		t.Run("statement literal over TLS", func(t *testing.T) {
+			lit := rand.Text()
+			e.secrets = append(e.secrets, lit)
+			since := e.mark()
+			out, err := e.cli(t, e.cnf(t, e.acct, verify...), "-e", "SELECT '"+lit+"'")
+			if err != nil || out != lit {
+				t.Fatalf("literal: %v %s", err, out)
+			}
+			evs := e.connEvents(t, since)
+			wantPassed(t, evs, cliHello, "query SELECT ?")
 			wantSessionTLS(t, evs, "1.3")
 		})
 

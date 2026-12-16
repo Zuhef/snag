@@ -81,6 +81,20 @@ func httpsClient(t testing.TB, pool *x509.CertPool, serverName string, timeout t
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
+// snagCAPool returns a pool holding the root of the CA snag serves with.
+func snagCAPool(t testing.TB, snag *snagProc) *x509.CertPool {
+	t.Helper()
+	info, err := snag.Client.CA(ctxFor(t, 10*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := info.CertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
 // proxyEvents returns the events of proxy (kind "" for all), oldest first.
 func proxyEvents(t testing.TB, snag *snagProc, proxy, kind string) []client.Event {
 	t.Helper()

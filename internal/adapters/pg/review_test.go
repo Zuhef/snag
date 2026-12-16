@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -298,8 +300,15 @@ func (c *captureHandler) WithGroup(n string) slog.Handler {
 
 // TestPGLogRedaction drives SCRAM authentication, injected faults, real
 // errors and session-ending faults through a relay with a Debug logger,
-// and checks that no password, SASL data or SQL text reaches the log.
+// and checks that no password, SASL data or SQL text reaches the log, on
+// a plaintext relay and on one that terminates client TLS.
 func TestPGLogRedaction(t *testing.T) {
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) { testPGLogRedaction(t, tlsOn) })
+	}
+}
+
+func testPGLogRedaction(t *testing.T, tlsOn bool) {
 	checkGoroutines(t)
 	dsn := testDSN(t)
 	cfg, err := pgconn.ParseConfig(dsn)
@@ -317,12 +326,38 @@ func TestPGLogRedaction(t *testing.T) {
 		}
 		return nil
 	})
-	addr, _ := startRelay(t, net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port)), inj, Options{Logger: logger})
+	opts := Options{}
+	var pool *x509.CertPool
+	var sessions *tlsStates
+	if tlsOn {
+		opts, pool, sessions = terminateOpts(t)
+	}
+	opts.Logger = logger
+	addr, _ := startRelay(t, net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port)), inj, opts)
 	e := &relayEnv{addr: addr, cfg: cfg}
 	ctx := tctx(t)
+	// secure makes a client config use TLS to the relay when it terminates.
+	secure := func(c *pgconn.Config) {
+		if pool != nil {
+			c.TLSConfig, c.Fallbacks = &tls.Config{RootCAs: pool, ServerName: "localhost"}, nil
+		}
+	}
+	pgxConnect := func(dsn string, mode pgx.QueryExecMode) (*pgx.Conn, error) {
+		c, err := pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.DefaultQueryExecMode = mode
+		secure(&c.Config)
+		return pgx.ConnectConfig(ctx, c)
+	}
 	for _, m := range execModes {
-		c := connect(t, e.dsn(""), m.mode)
-		_, err := c.Exec(ctx, "SELECT 'snag_secret_inject'")
+		c, err := pgxConnect(e.dsn(""), m.mode)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close(context.Background()) })
+		_, err = c.Exec(ctx, "SELECT 'snag_secret_inject'")
 		wantSQLState(t, err, "40001")
 		_, err = c.Exec(ctx, "SELECT 'snag_secret_literal'::int")
 		wantSQLState(t, err, "22P02")
@@ -331,10 +366,15 @@ func TestPGLogRedaction(t *testing.T) {
 	}
 	// A wrong password, and a framing violation after login.
 	bad := strings.Replace(e.dsn(""), ":"+cfg.Password+"@", ":snag_secret_wrongpw@", 1)
-	if _, err := pgx.Connect(ctx, bad); err == nil {
+	if _, err := pgxConnect(bad, pgx.QueryExecModeCacheStatement); err == nil {
 		t.Fatal("wrong password accepted")
 	}
-	pc, err := pgconn.Connect(ctx, e.dsn("application_name=snag_secret_app"))
+	pcfg, err := pgconn.ParseConfig(e.dsn("application_name=snag_secret_app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secure(pcfg)
+	pc, err := pgconn.ConnectConfig(ctx, pcfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,13 +392,20 @@ func TestPGLogRedaction(t *testing.T) {
 	}
 	out := logged()
 	t.Logf("log:\n%s", out)
-	for _, secret := range []string{cfg.Password, "snag_secret", "n,,n=", "c=biws", "SCRAM"} {
+	// A client that supports channel binding but is not offered it sends
+	// the "y,," header, one that does not "n,,".
+	for _, secret := range []string{cfg.Password, "snag_secret", "n,,n=", "y,,n=", "c=biws", "c=eSws", "SCRAM"} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("log contains %q:\n%s", secret, out)
 		}
 	}
 	if out == "" {
 		t.Fatal("nothing was logged; the test would prove nothing")
+	}
+	// Every session ran inside TLS: one per exec mode, the wrong password
+	// and the framing violation.
+	if tlsOn && sessions.n() != len(execModes)+2 {
+		t.Fatalf("%d TLS sessions, want %d", sessions.n(), len(execModes)+2)
 	}
 }
 

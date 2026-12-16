@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -112,22 +113,39 @@ proxies:
 // TestPGPresetAndRedaction runs a pg_error preset through the engine and
 // checks the event redaction rules (README "Security model") on every recorded event: with
 // log.pg_statements off no statement text (or its literals) is recorded,
-// and the password never is.
+// and the password never is, on a plaintext proxy and on one that
+// terminates client TLS.
 func TestPGPresetAndRedaction(t *testing.T) {
+	for _, tlsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tlsOn), func(t *testing.T) { testPGPresetAndRedaction(t, tlsOn) })
+	}
+}
+
+func testPGPresetAndRedaction(t *testing.T, tlsOn bool) {
 	checkGoroutines(t)
-	e := pgEngine(t, `
+	const rule = `
   - {name: ser, proxy: db, match: {statement: "preset_marker"}, actions: [{pg_error: {preset: serialization_failure}}]}
-`, false)
+`
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c, err := pgConnect(t, ctx, e, pgx.QueryExecModeSimpleProtocol)
+	var e *Engine
+	var c *pgx.Conn
+	var err error
+	if tlsOn {
+		var pool *x509.CertPool
+		e, pool = pgTLSEngine(t, rule, 0)
+		c, err = pgTLSConnect(t, ctx, e, pool, "localhost")
+	} else {
+		e = pgEngine(t, rule, false)
+		c, err = pgConnect(t, ctx, e, pgx.QueryExecModeSimpleProtocol)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.Exec(ctx, "SELECT 'secret_literal_value' AS preset_marker")
+	_, err = c.Exec(ctx, "SELECT 'secret_literal_value' AS preset_marker", pgx.QueryExecModeSimpleProtocol)
 	wantSQLState(t, err, "40001")
 	var s string
-	if err := c.QueryRow(ctx, "SELECT 'other_literal_value'").Scan(&s); err != nil {
+	if err := c.QueryRow(ctx, "SELECT 'other_literal_value'", pgx.QueryExecModeSimpleProtocol).Scan(&s); err != nil {
 		t.Fatal(err)
 	}
 	_ = c.Close(ctx)
@@ -137,7 +155,7 @@ func TestPGPresetAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var faults int
+	var faults, passes int
 	for _, ev := range e.Bus().Recent(events.Query{Limit: 10000}) {
 		b, err := json.Marshal(ev)
 		if err != nil {
@@ -158,12 +176,18 @@ func TestPGPresetAndRedaction(t *testing.T) {
 				t.Fatalf("preset fault event %+v", ev)
 			}
 		}
+		if ev.Kind == events.KindPass {
+			passes++
+		}
+		if (ev.Kind == events.KindFault || ev.Kind == events.KindPass) && (ev.TLS != nil) != tlsOn {
+			t.Fatalf("%s event tls %+v", ev.Kind, ev.TLS)
+		}
 		if ev.Kind == events.KindError {
 			t.Fatalf("unexpected error event %+v", ev)
 		}
 	}
-	if faults != 1 {
-		t.Fatalf("%d fault events, want 1", faults)
+	if faults != 1 || passes == 0 {
+		t.Fatalf("%d fault events, want 1; %d pass events", faults, passes)
 	}
 }
 

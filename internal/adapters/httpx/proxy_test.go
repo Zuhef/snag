@@ -389,27 +389,31 @@ func TestUpstreamDown(t *testing.T) {
 	}
 	dead := ln.Addr().String()
 	ln.Close()
-	hs := newHarness(t, dead, "")
-	req, _ := http.NewRequest("GET", hs.url("/x?token=SECRETQUERY"), nil)
-	req.Header.Set("Authorization", "Bearer SECRETAUTH")
-	resp, err := hs.client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	readAll(t, resp)
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	ts := hs.rec.waitTerminals(t, 1)
-	if ts[0].Status != 502 || ts[0].Kind != events.KindPass {
-		t.Fatalf("terminal: %+v", ts[0])
-	}
-	errs := hs.rec.errors()
-	if len(errs) != 1 || errs[0].ReqID != ts[0].ReqID || !strings.Contains(errs[0].Detail, "upstream") {
-		t.Fatalf("errors: %+v", errs)
-	}
-	if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
-		t.Fatalf("secret leaked into events: %s", all)
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			hs := newHarness(t, dead, "", harnessOpts{clientTLS: tlsOn})
+			req, _ := http.NewRequest("GET", hs.url("/x?token=SECRETQUERY"), nil)
+			req.Header.Set("Authorization", "Bearer SECRETAUTH")
+			resp, err := hs.client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readAll(t, resp)
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			ts := hs.rec.waitTerminals(t, 1)
+			if ts[0].Status != 502 || ts[0].Kind != events.KindPass || (ts[0].TLS != nil) != tlsOn {
+				t.Fatalf("terminal: %+v", ts[0])
+			}
+			errs := hs.rec.errors()
+			if len(errs) != 1 || errs[0].ReqID != ts[0].ReqID || !strings.Contains(errs[0].Detail, "upstream") {
+				t.Fatalf("errors: %+v", errs)
+			}
+			if all := eventsJSON(t, hs.rec.all()); strings.Contains(all, "SECRET") {
+				t.Fatalf("secret leaked into events: %s", all)
+			}
+		})
 	}
 }
 
@@ -519,9 +523,13 @@ func TestWebSocketUpgradeEcho(t *testing.T) {
 	}
 }
 
+// TestRedaction: secrets in request headers and the query never reach
+// events, on a plaintext proxy and on one that terminates client TLS.
 func TestRedaction(t *testing.T) {
-	up, _ := echoUpstream(t, []byte(`{"ok":true}`))
-	hs := newHarness(t, up.Listener.Addr().String(), `
+	for _, tlsOn := range []bool{false, true} {
+		t.Run("tls="+strconv.FormatBool(tlsOn), func(t *testing.T) {
+			up, _ := echoUpstream(t, []byte(`{"ok":true}`))
+			hs := newHarness(t, up.Listener.Addr().String(), `
   - name: hdrs
     proxy: web
     match: {path: /a*}
@@ -532,24 +540,31 @@ func TestRedaction(t *testing.T) {
     proxy: web
     match: {path: /blob}
     actions: [{json_mutate: {set: {ok: false}}}]
-`, harnessOpts{log: rulesLog(true, 4096)})
-	for _, p := range []string{"/a?token=SECRETQ", "/blob?password=SECRETQ2", "/pass?k=SECRETQ3"} {
-		req, _ := http.NewRequest("GET", hs.url(p), nil)
-		req.Header.Set("Authorization", "Bearer SECRETAUTH")
-		req.Header.Set("Cookie", "session=SECRETCOOKIE")
-		req.Header.Set("X-Api-Key", "SECRETKEY")
-		resp, err := hs.client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		readAll(t, resp)
-	}
-	hs.rec.waitTerminals(t, 3)
-	all := eventsJSON(t, hs.rec.all())
-	for _, s := range []string{"SECRET", "Authorization", "Cookie", "Bearer"} {
-		if strings.Contains(all, s) {
-			t.Fatalf("%q leaked into events: %s", s, all)
-		}
+`, harnessOpts{log: rulesLog(true, 4096), clientTLS: tlsOn})
+			for _, p := range []string{"/a?token=SECRETQ", "/blob?password=SECRETQ2", "/pass?k=SECRETQ3"} {
+				req, _ := http.NewRequest("GET", hs.url(p), nil)
+				req.Header.Set("Authorization", "Bearer SECRETAUTH")
+				req.Header.Set("Cookie", "session=SECRETCOOKIE")
+				req.Header.Set("X-Api-Key", "SECRETKEY")
+				req.Header.Set("X-Auth-Token", "SECRETTOKEN")
+				resp, err := hs.client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				readAll(t, resp)
+			}
+			for _, e := range hs.rec.waitTerminals(t, 3) {
+				if (e.TLS != nil) != tlsOn {
+					t.Fatalf("event tls %+v", e.TLS)
+				}
+			}
+			all := eventsJSON(t, hs.rec.all())
+			for _, s := range []string{"SECRET", "Authorization", "Cookie", "Bearer"} {
+				if strings.Contains(all, s) {
+					t.Fatalf("%q leaked into events: %s", s, all)
+				}
+			}
+		})
 	}
 }
 

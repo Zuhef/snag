@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1415,56 +1416,79 @@ func redisSecretCommands() []string {
 // TestRedisRedaction sends secrets in every kind of argument through an
 // engine with faults on every command, and checks that neither events nor
 // logs ever hold one, with log.redis_keys off and on; with it on, only the
-// first key of a command is recorded.
+// first key of a command is recorded. The same holds on a proxy that
+// terminates client TLS.
 func TestRedisRedaction(t *testing.T) {
 	checkGoroutines(t)
-	for _, keys := range []bool{false, true} {
-		t.Run(fmt.Sprintf("redis_keys=%v", keys), func(t *testing.T) {
-			up := newRedisUpstream(t)
-			var mu sync.Mutex
-			var logs bytes.Buffer
-			logger := slog.New(slog.NewTextHandler(lockedWriter{&mu, &logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
-			e := redisEngine(t, up.addr, fmt.Sprintf(`log: {redis_keys: %v}
+	for _, tlsOn := range []bool{false, true} {
+		for _, keys := range []bool{false, true} {
+			t.Run(fmt.Sprintf("tls=%v/redis_keys=%v", tlsOn, keys), func(t *testing.T) {
+				up := newRedisUpstream(t)
+				var mu sync.Mutex
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(lockedWriter{&mu, &logs}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+				extra := fmt.Sprintf(`log: {redis_keys: %v}
 rules:
   - {name: ms, proxy: cache, match: {redis_key: "secret-key-*"}, actions: [redis_miss]}
   - {name: e1, proxy: cache, match: {redis_command: "*"}, trigger: {every_nth: 2}, actions: [{redis_error: {code: BUSY}}]}
   - {name: d1, proxy: cache, actions: [{redis_delay: {ms: 1}}]}
-`, keys), Options{Logger: logger})
-			c := dial(t, status(t, e, "cache").Addr)
-			all := redisSecretCommands()
-			all = append(all, redisArgs("MGET", "secret-key-1", "second-"+plantedSecret))
-			io.WriteString(c, strings.Join(all, "")+"*1\r\n$x\r\n")
-			_, _ = io.Copy(io.Discard, c)
-			waitFor(t, "conn_close", func() bool { return len(recent(e, events.KindConnClose)) == 1 })
-			if !up.received(plantedSecret) {
-				t.Fatal("the secrets never reached the upstream")
-			}
-			var terminal int
-			for _, ev := range e.Bus().Recent(events.Query{Limit: 1000}) {
-				b, _ := json.Marshal(ev)
-				if strings.Contains(strings.ToLower(string(b)), strings.ToLower(plantedSecret)) {
-					t.Fatalf("event records a secret: %s", b)
+`, keys)
+				var e *Engine
+				var c net.Conn
+				if tlsOn {
+					src := ephemeralCA(t)
+					info, _ := src.Info()
+					pool := x509.NewCertPool()
+					if !pool.AppendCertsFromPEM([]byte(info.RootPEM)) {
+						t.Fatal("no root")
+					}
+					e = newEngine(t, fmt.Sprintf(`seed: 21
+proxies:
+  - {name: cache, protocol: redis, listen: "127.0.0.1:0", upstream: %q, tls: {client: terminate, cert_names: [localhost]}}
+`, up.addr)+extra, Options{Logger: logger, CA: src})
+					c = tls.Client(dial(t, status(t, e, "cache").Addr), &tls.Config{RootCAs: pool, ServerName: "localhost"})
+				} else {
+					e = redisEngine(t, up.addr, extra, Options{Logger: logger})
+					c = dial(t, status(t, e, "cache").Addr)
 				}
-				if ev.Kind == events.KindPass || ev.Kind == events.KindFault {
-					terminal++
-					if ev.Method == "mget" && (keys != (ev.Redis.Key == "secret-key-1") || ev.Redis.Keys != 2 || ev.Redis.Reply != "miss") {
-						t.Fatalf("mget event %s", b)
+				all := redisSecretCommands()
+				all = append(all, redisArgs("MGET", "secret-key-1", "second-"+plantedSecret))
+				io.WriteString(c, strings.Join(all, "")+"*1\r\n$x\r\n")
+				_, _ = io.Copy(io.Discard, c)
+				waitFor(t, "conn_close", func() bool { return len(recent(e, events.KindConnClose)) == 1 })
+				if !up.received(plantedSecret) {
+					t.Fatal("the secrets never reached the upstream")
+				}
+				var terminal int
+				for _, ev := range e.Bus().Recent(events.Query{Limit: 1000}) {
+					b, _ := json.Marshal(ev)
+					if strings.Contains(strings.ToLower(string(b)), strings.ToLower(plantedSecret)) {
+						t.Fatalf("event records a secret: %s", b)
+					}
+					if ev.Kind == events.KindPass || ev.Kind == events.KindFault {
+						terminal++
+						if ev.Method == "mget" && (keys != (ev.Redis.Key == "secret-key-1") || ev.Redis.Keys != 2 || ev.Redis.Reply != "miss") {
+							t.Fatalf("mget event %s", b)
+						}
+						if (ev.TLS != nil) != tlsOn {
+							t.Fatalf("event tls %+v", ev.TLS)
+						}
 					}
 				}
-			}
-			if terminal != len(all) {
-				t.Fatalf("%d terminal events for %d commands", terminal, len(all))
-			}
-			unknown := e.Bus().Recent(events.Query{Limit: 1000})
-			if !slices.ContainsFunc(unknown, func(ev events.Event) bool { return ev.Method == "unknown" }) {
-				t.Fatal("no event for the unknown command")
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if strings.Contains(strings.ToLower(logs.String()), strings.ToLower(plantedSecret)) {
-				t.Fatalf("log records a secret:\n%s", logs.String())
-			}
-		})
+				if terminal != len(all) {
+					t.Fatalf("%d terminal events for %d commands", terminal, len(all))
+				}
+				unknown := e.Bus().Recent(events.Query{Limit: 1000})
+				if !slices.ContainsFunc(unknown, func(ev events.Event) bool { return ev.Method == "unknown" }) {
+					t.Fatal("no event for the unknown command")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if strings.Contains(strings.ToLower(logs.String()), strings.ToLower(plantedSecret)) {
+					t.Fatalf("log records a secret:\n%s", logs.String())
+				}
+			})
+		}
 	}
 }
 

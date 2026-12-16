@@ -242,28 +242,32 @@ func TestRetryAfterUpstreamSource(t *testing.T) {
 }
 
 func TestRetryAfterUnparseableUpstreamValue(t *testing.T) {
-	up := newRAUpstream(t)
-	up.status.Store(429)
-	up.retryAfter.Store("soon-SECRETVALUE")
-	hs := newHarness(t, up.addr(), "")
-	hs.rs.Store(compileRA(t, up.addr(), "", "{}", nil))
-	hs.getRA(t, "/")
-	ts := exactlyOneTerminal(t, hs.rec, 1)
-	if ts[0].RetryAfter != nil {
-		t.Fatalf("unparseable value armed: %+v", ts[0].RetryAfter)
-	}
-	if !strings.Contains(ts[0].Detail, "retry-after: unparseable value ignored") {
-		t.Fatalf("detail %q", ts[0].Detail)
-	}
-	if strings.Contains(eventsJSON(t, hs.rec.all()), "SECRETVALUE") {
-		t.Fatal("upstream value echoed")
-	}
-	// A status that is not tracked gets no note.
-	up.status.Store(500)
-	hs.getRA(t, "/")
-	ts = exactlyOneTerminal(t, hs.rec, 2)
-	if strings.Contains(ts[1].Detail, "retry-after") || ts[1].RetryAfter != nil {
-		t.Fatalf("untracked status noted: %+v", ts[1])
+	for _, tlsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tlsOn), func(t *testing.T) {
+			up := newRAUpstream(t)
+			up.status.Store(429)
+			up.retryAfter.Store("soon-SECRETVALUE")
+			hs := newHarness(t, up.addr(), "", harnessOpts{clientTLS: tlsOn})
+			hs.rs.Store(compileRA(t, up.addr(), "", "{}", nil))
+			hs.getRA(t, "/")
+			ts := exactlyOneTerminal(t, hs.rec, 1)
+			if ts[0].RetryAfter != nil || (ts[0].TLS != nil) != tlsOn {
+				t.Fatalf("unparseable value armed: %+v, tls %+v", ts[0].RetryAfter, ts[0].TLS)
+			}
+			if !strings.Contains(ts[0].Detail, "retry-after: unparseable value ignored") {
+				t.Fatalf("detail %q", ts[0].Detail)
+			}
+			if strings.Contains(eventsJSON(t, hs.rec.all()), "SECRETVALUE") {
+				t.Fatal("upstream value echoed")
+			}
+			// A status that is not tracked gets no note.
+			up.status.Store(500)
+			hs.getRA(t, "/")
+			ts = exactlyOneTerminal(t, hs.rec, 2)
+			if strings.Contains(ts[1].Detail, "retry-after") || ts[1].RetryAfter != nil {
+				t.Fatalf("untracked status noted: %+v", ts[1])
+			}
+		})
 	}
 }
 
@@ -338,22 +342,29 @@ func TestRetryAfterStatusesWithGitHubPreset(t *testing.T) {
 }
 
 func TestRetryAfterKeyHeadersSeparateTokens(t *testing.T) {
-	up := newRAUpstream(t)
-	hs := newHarness(t, up.addr(), "")
-	hs.rs.Store(compileRA(t, up.addr(), raAbort429, "{key_headers: [Authorization]}", nil))
-	const tokA, tokB = "Bearer sk-TOKENAAAA", "Bearer sk-TOKENBBBB"
-	hs.getRA(t, "/k", "Authorization", tokA)
-	hs.getRA(t, "/k", "Authorization", tokB)
-	hs.getRA(t, "/k", "Authorization", tokA)
-	ts := exactlyOneTerminal(t, hs.rec, 3)
-	if ts[1].RetryAfter.Violation {
-		t.Fatal("another token's first request counted as a retry")
-	}
-	if !ts[2].RetryAfter.Violation || ts[2].RetryAfter.ArmedReqID != ts[0].ReqID {
-		t.Fatalf("same token retry %+v", ts[2].RetryAfter)
-	}
-	if js := eventsJSON(t, hs.rec.all()); strings.Contains(js, "TOKEN") {
-		t.Fatalf("token in events: %s", js)
+	for _, tlsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", tlsOn), func(t *testing.T) {
+			up := newRAUpstream(t)
+			hs := newHarness(t, up.addr(), "", harnessOpts{clientTLS: tlsOn})
+			hs.rs.Store(compileRA(t, up.addr(), raAbort429, "{key_headers: [Authorization]}", nil))
+			const tokA, tokB = "Bearer sk-TOKENAAAA", "Bearer sk-TOKENBBBB"
+			hs.getRA(t, "/k", "Authorization", tokA)
+			hs.getRA(t, "/k", "Authorization", tokB)
+			hs.getRA(t, "/k", "Authorization", tokA)
+			ts := exactlyOneTerminal(t, hs.rec, 3)
+			if ts[1].RetryAfter.Violation {
+				t.Fatal("another token's first request counted as a retry")
+			}
+			if !ts[2].RetryAfter.Violation || ts[2].RetryAfter.ArmedReqID != ts[0].ReqID {
+				t.Fatalf("same token retry %+v", ts[2].RetryAfter)
+			}
+			if (ts[0].TLS != nil) != tlsOn {
+				t.Fatalf("event tls %+v", ts[0].TLS)
+			}
+			if js := eventsJSON(t, hs.rec.all()); strings.Contains(js, "TOKEN") {
+				t.Fatalf("token in events: %s", js)
+			}
+		})
 	}
 }
 
