@@ -3,6 +3,7 @@ package mysql
 import (
 	"encoding/binary"
 	"fmt"
+	"net"
 	"time"
 )
 
@@ -152,6 +153,9 @@ type tracker struct {
 	exec execInfo
 	// retired are decided commands whose response is complete.
 	retired []entry
+	// refused: a rollback was refused and the connection is ending, so
+	// nothing more the client sends is admitted.
+	refused bool
 }
 
 // execInfo is what the relay knows of the statement an execute runs.
@@ -191,6 +195,10 @@ func modelled(cmd byte) bool {
 // of it is relayed. The statement commands update the statement table
 // here, in the order the server sees them.
 func (t *tracker) admit(n int, seq byte, p []byte) (int, error) {
+	if t.refused {
+		// The read deadline set on refusal can still let a read through.
+		return 0, net.ErrClosed
+	}
 	switch t.mode {
 	case modeAuth:
 		if seq == 0 {

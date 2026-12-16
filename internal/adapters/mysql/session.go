@@ -685,6 +685,7 @@ func (s *session) substituted() error {
 	}
 	s.mu.Lock()
 	e = s.t.take()
+	s.t.refused = refused
 	s.mu.Unlock()
 	s.wakeUp()
 	out := sig
