@@ -39,7 +39,9 @@
 // without them every connection is refused before dialing) the greeting
 // also offers TLS. A client's SSLRequest (sequence id 1, 32 bytes) is
 // followed by a server TLS handshake with Options.ClientTLSConfig, bounded
-// by adapter.ClientHandshakeLimit, and the handshake response is then read
+// by adapter.ClientHandshakeLimit and by Options.StartupTimeout, and cut
+// short when the server gives up on the client (connect_timeout) or
+// closes; the handshake response is then read
 // inside TLS at sequence id 2; snag's own SSLRequest to the server takes
 // the same sequence id, so the two legs are not renumbered and
 // caching_sha2_password full authentication works, the password crossing

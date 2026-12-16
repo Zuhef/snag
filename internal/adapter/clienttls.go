@@ -88,8 +88,9 @@ func HelloHook(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 }
 
 // ServerHandshake runs the server side of a client TLS handshake on raw,
-// bounded by ClientHandshakeLimit through a context derived from parent,
-// never by conn deadlines. When the context ends, the TLS library closes
+// bounded by ClientHandshakeLimit through a context derived from parent;
+// it sets no conn deadline itself (the pg and mysql relays keep their
+// startup read deadline armed, which also bounds it). When the context ends, the TLS library closes
 // raw; on any other failure raw stays open, so the caller can still answer
 // a plaintext client. When parent is done the error is parent.Err(), which
 // tells a shutdown apart from a slow client.
