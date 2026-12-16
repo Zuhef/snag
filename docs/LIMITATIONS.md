@@ -731,9 +731,8 @@
   clients built with `client.WithHTTPClient` use their own dialer and do
   not get this mapping.
 
-**Testcontainers module.** `modules/snagtc` has no tagged release and is
-used from a checkout. It is tested only on Linux with Docker Engine;
-Docker Desktop, Podman and rootless Docker are untested. testcontainers'
+**Testcontainers module.** `modules/snagtc` is tested only on Linux with
+Docker Engine; Docker Desktop, Podman and rootless Docker are untested. testcontainers'
 `WithDockerfile` cannot build snag's `Dockerfile` (it needs BuildKit), so
 build the image with `docker build`. Stopping and starting its container
 is not supported.

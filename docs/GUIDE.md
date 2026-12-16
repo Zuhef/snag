@@ -979,32 +979,25 @@ ready `pkg/client` client and the host addresses of the container's
 proxies. It is a separate Go module,
 `github.com/zuhef/snag/modules/snagtc`, and imports only `pkg/client`.
 
-**Use it from a checkout.** There are no tagged releases yet, so the
-module cannot be fetched by version. Point your `go.mod` at a checkout of
-this repository (`../snag` below is an example path) and run
-`go mod tidy`. Both `replace` lines are needed:
-Go ignores the module's own `replace` of the repository root when the
-module is a dependency.
-
-```
-require github.com/zuhef/snag/modules/snagtc v0.0.0 // placeholder; the replace lines decide
-
-replace (
-	github.com/zuhef/snag => ../snag
-	github.com/zuhef/snag/modules/snagtc => ../snag/modules/snagtc
-)
-```
-
-**Build the image.** The module has no default image. Build one in the
-checkout and pass its tag to `Run`:
+**Install.** The module is versioned with snag: `modules/snagtc/v0.1.0`
+goes with snag `v0.1.0`.
 
 ```sh
+go get github.com/zuhef/snag/modules/snagtc@v0.1.0
+```
+
+**Build the image.** The module has no default image. Build one from a
+checkout of the same snag version and pass its tag to `Run`:
+
+```sh
+git clone --branch v0.1.0 https://github.com/Zuhef/snag.git
+cd snag
 docker build -t snag:test .
 ```
 
 The build arguments of [Container](#container) apply (`GO_IMAGE` and
 `BASE_IMAGE`, for example for a mirror). Build the image from the same
-checkout as the module: the module validates configs with its own copy of
+snag version as the module: the module validates configs with its own copy of
 snag's loader, and an image of another version can accept or refuse fields
 differently. testcontainers' `WithDockerfile` does not build snag's
 `Dockerfile`: testcontainers uses Docker's classic builder, and the

@@ -10,28 +10,23 @@ security notes) is
 repository guide; `go doc github.com/zuhef/snag/modules/snagtc` has the
 API.
 
-## Use it from a checkout
+## Install
 
-There are no tagged releases yet. Point your `go.mod` at a checkout of
-the snag repository (`../snag` below is an example path) and run
-`go mod tidy`; both `replace` lines are needed, and the required version
-is a placeholder that they override:
-
+```sh
+go get github.com/zuhef/snag/modules/snagtc@v0.1.0
 ```
-require github.com/zuhef/snag/modules/snagtc v0.0.0 // placeholder; the replace lines decide
 
-replace (
-	github.com/zuhef/snag => ../snag
-	github.com/zuhef/snag/modules/snagtc => ../snag/modules/snagtc
-)
-```
+The module's version follows snag's: `modules/snagtc/v0.1.0` goes with
+snag `v0.1.0`.
 
 ## Build the image
 
-In the checkout, build the image and pass its tag to `Run`. Use an image
-built from the same checkout as the module.
+Build the image from a checkout of the same snag version and pass its tag
+to `Run`:
 
 ```sh
+git clone --branch v0.1.0 https://github.com/Zuhef/snag.git
+cd snag
 docker build -t snag:test .
 ```
 

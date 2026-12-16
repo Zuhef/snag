@@ -2,9 +2,9 @@
 // testcontainers-go, and hands back a ready API client and the host
 // addresses of the container's proxies.
 //
-// It is a separate Go module, used from a checkout of the snag repository
-// (its go.mod points at the repository root with a replace directive). It
-// imports only snag's public client package, github.com/zuhef/snag/pkg/client.
+// It is a separate Go module, versioned with snag (modules/snagtc/v0.1.0
+// goes with snag v0.1.0). It imports only snag's public client package,
+// github.com/zuhef/snag/pkg/client.
 //
 // # Image
 //
@@ -14,9 +14,10 @@
 //	docker build -t snag:test .
 //
 // (the Container section of docs/GUIDE.md lists the build arguments, such
-// as GO_IMAGE and BASE_IMAGE for a mirror). Use an image built from the same snag version as this
-// module: the module validates configs with its own copy of snag's loader,
-// and a different image can accept or refuse fields differently.
+// as GO_IMAGE and BASE_IMAGE for a mirror). Use an image built from the
+// same snag version as this module: the module validates configs with its
+// own copy of snag's loader, and a different image can accept or refuse
+// fields differently.
 //
 // # What runs
 //
