@@ -9,7 +9,7 @@ require (
 	github.com/moby/moby/api v1.56.1
 	github.com/moby/moby/client v0.6.2
 	github.com/testcontainers/testcontainers-go v0.45.0
-	github.com/zuhef/snag v0.0.0-00010101000000-000000000000
+	github.com/zuhef/snag v0.1.0
 )
 
 require (
