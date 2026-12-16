@@ -122,7 +122,7 @@ func diffScenarioChecks(t *testing.T, data []byte) ValidationErrors {
 	for mask := range byte(16) {
 		cc := c
 		if mask != 0 {
-			// shortcut: no cross-breeding past 16 rules (the largest fixture has 16), as each set runs the oracle on rules² overrides; raise it if a check needs more rules to show.
+			// Known limit: no cross-breeding past 16 rules (the largest fixture has 16), as each set runs the oracle on rules² overrides; raise it if a check needs more rules to show.
 			if len(c.Rules) == 0 || len(c.Rules) > 16 {
 				break
 			}

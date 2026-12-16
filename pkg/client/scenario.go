@@ -257,7 +257,7 @@ func MustScenario(t TB, c *Client, name string, opts ...StartScenarioOptions) *S
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
 		// Leave a newer run that another client started alone.
-		// shortcut: a run can still end and restart between this read and the stop; closing that needs a run precondition on the stop endpoint.
+		// Known limit: a run can still end and restart between this read and the stop; closing that needs a run precondition on the stop endpoint.
 		if now, err := c.Scenario(ctx, name); err == nil && (now.Status.Run != v.Status.Run || now.Status.State != scenario.StateRunning) {
 			return
 		}

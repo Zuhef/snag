@@ -687,8 +687,12 @@ func TestModulesScript(t *testing.T) {
 	steps := func(d string) string {
 		return fmt.Sprintf("go -C %[1]s/ build ./...\ngo -C %[1]s/ vet ./...\ngo -C %[1]s/ vet -tags integration ./...\n"+
 			"go -C %[1]s/ test -race -count=1 ./...\ngo env GOROOT\n"+
-			"go -C %[1]s/ run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -test -tags integration ./...\n", d)
+			"go -C %[1]s/ run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -test -tags integration ./...\n"+
+			"go -C %[1]s/ test -c -tags integration -o TMP/%[1]s/ ./...\n", d)
 	}
+	// The test binaries go to a temporary directory; the stub builds none,
+	// so no binary scan is logged.
+	tmp := regexp.MustCompile(`-o \S+/(\w+)/ `)
 	// GOROOT/bin goes first on PATH for govulncheck: it must hold the stub
 	// too, never a real go.
 	goroot := filepath.Join(r.dir, "goroot")
@@ -697,7 +701,7 @@ func TestModulesScript(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if log := r.stubLog(); log != steps("snagtc")+steps("zz") {
+	if log := tmp.ReplaceAllString(r.stubLog(), "-o TMP/$1/ "); log != steps("snagtc")+steps("zz") {
 		t.Fatalf("commands:\n%s", log)
 	}
 	if err := os.Remove(r.log); err != nil {

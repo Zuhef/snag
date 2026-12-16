@@ -368,7 +368,7 @@ func writeLinkedFile(path string, euid int, write func(io.Writer) error) error {
 	if err != nil {
 		return err
 	}
-	// shortcut: the stage is in the system temp dir (it must exist, and a
+	// Known limit: the stage is in the system temp dir (it must exist, and a
 	// download of up to --max-bytes lands there, RAM on a tmpfs), and a
 	// copy that fails part way (disk full) leaves the file partial; stage
 	// beside the file if links to regular files become a common target.

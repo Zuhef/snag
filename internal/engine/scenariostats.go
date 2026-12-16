@@ -23,7 +23,7 @@ const proxyCounters = 5
 type runStats struct {
 	id uint64
 	// proxies are those its managed rules name at start; nil: every proxy.
-	// shortcut: a rule's proxy edited mid-run is not followed, follow it if
+	// Known limit: a rule's proxy edited mid-run is not followed, follow it if
 	// such edits become common.
 	proxies   map[string]bool
 	last      []uint64   // reading when its current phase began

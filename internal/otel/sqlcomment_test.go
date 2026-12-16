@@ -41,7 +41,7 @@ func TestTraceparentFromSQL(t *testing.T) {
 		{"earlier closed comment", "SELECT /* hint */ 1 /*" + tp + "*/", true},
 		{"nested in an unclosed /*/", "SELECT 1 /*/ /*" + tp + "*/", false},
 		{"earlier /**/", "SELECT 1 /**/ /*" + tp + "*/", true},
-		{"opener in a string literal", "SELECT '/*' AS x /*" + tp + "*/", false}, // the documented shortcut
+		{"opener in a string literal", "SELECT '/*' AS x /*" + tp + "*/", false}, // the documented known limit
 		{"closer inside a value", "SELECT 1 /*a='*/'," + tp + "*/", false},
 		{"bad percent", "SELECT 1 /*a='%zz'," + tp + "*/", false},
 		{"truncated percent", "SELECT 1 /*a='%4'," + tp + "*/", false},
@@ -80,7 +80,7 @@ func comment(n int) string {
 }
 
 // The work is bounded by the trailing window, not the statement size.
-// shortcut: wall-clock bound with a wide margin (about 6 ms needed, 500
+// Known limit: wall-clock bound with a wide margin (about 6 ms needed, 500
 // ms allowed), replace with an operation count if it flakes under stress.
 func TestTraceparentFromSQLBounded(t *testing.T) {
 	// A huge statement gives the same answer as its last

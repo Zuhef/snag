@@ -61,7 +61,7 @@ var envAssign = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 
 // snagArgs returns the arguments after "snag" of a command line, skipping
 // leading NAME=value assignments and a "docker compose exec snag" prefix.
-// shortcut: splits on spaces, no shell quoting; upgrade if the file quotes arguments.
+// Known limit: splits on spaces, no shell quoting; upgrade if the file quotes arguments.
 func snagArgs(line string) ([]string, error) {
 	w := strings.Fields(line)
 	for len(w) > 0 && envAssign.MatchString(w[0]) {

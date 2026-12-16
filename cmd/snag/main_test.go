@@ -442,7 +442,15 @@ func runCLI(t *testing.T, args ...string) result {
 func runCLIInput(t *testing.T, stdin string, args ...string) result {
 	t.Helper()
 	var out, errb bytes.Buffer
-	code := execute(context.Background(), args, strings.NewReader(stdin), &out, &errb)
+	// A bound, so a command that should fail early but serves instead
+	// (snag up) fails the test rather than hanging the package. The parent
+	// is not t.Context(): some tests call this from their own goroutine.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	code := execute(ctx, args, strings.NewReader(stdin), &out, &errb)
+	if ctx.Err() != nil {
+		t.Errorf("snag %s: still running after %v", strings.Join(args, " "), time.Minute)
+	}
 	return result{code: code, stdout: out.String(), stderr: errb.String()}
 }
 

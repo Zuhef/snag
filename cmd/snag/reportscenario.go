@@ -37,7 +37,7 @@ type scenarioReport struct {
 // scenarioReports returns the last run of every scenario of the final
 // config that ran during snag run, in config order. Call it after
 // EndScenarios so that every run has ended.
-// shortcut: only the last run of each scenario is reported, a scenario removed before the end is not, and a run whose stats were dropped reports the managed rules of the final definition (the engine keeps no run history), upgrade when a report must list every run.
+// Known limit: only the last run of each scenario is reported, a scenario removed before the end is not, and a run whose stats were dropped reports the managed rules of the final definition (the engine keeps no run history), upgrade when a report must list every run.
 func scenarioReports(eng *engine.Engine) []scenarioReport {
 	out := []scenarioReport{}
 	for _, sum := range eng.Scenarios() {

@@ -35,7 +35,7 @@ func TraceparentFromSQL(sql string) (SpanContext, bool) {
 	}
 	// An earlier comment still open at start (in the window) nests this
 	// one. The closer is looked for after the opener, so "/*/" stays open.
-	// shortcut: an unclosed /* before the window goes unseen (such a
+	// Known limit: an unclosed /* before the window goes unseen (such a
 	// statement is a syntax error in Postgres and one comment in MySQL),
 	// and a /* inside a string literal or a -- comment in the window is
 	// taken for an opener, so that statement starts a new trace; scan and

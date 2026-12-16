@@ -591,7 +591,7 @@ func followScenario(ctx context.Context, out io.Writer, c *client.Client, name s
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scenarioStopTimeout)
 		defer cancel()
 		v, err := c.Scenario(stopCtx, name)
-		// shortcut: the run can still end and restart between this read and the stop; closing that needs a run precondition on the stop endpoint.
+		// Known limit: the run can still end and restart between this read and the stop; closing that needs a run precondition on the stop endpoint.
 		if err == nil && v.Status.Run == run && v.Status.State == scenario.StateRunning {
 			v, err = c.StopScenario(stopCtx, name)
 		}

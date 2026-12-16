@@ -27,7 +27,7 @@ const (
 	filesWait = 5 * time.Second
 	// maxFileLoads is how many batches one ApplyReport reads before it
 	// gives up on a config that keeps changing under it.
-	// shortcut: each batch has its own filesWait, so an apply can wait up to
+	// Known limit: each batch has its own filesWait, so an apply can wait up to
 	// maxFileLoads of them; share one deadline if clients time out first.
 	maxFileLoads = 3
 )
@@ -206,7 +206,7 @@ func attachMocks(rs *rules.RuleSet, cfg *rules.Config, files map[string]fileEntr
 // root and compiles its mock tables, with the caps, errors and field paths
 // of New, without an engine. A reference with a nil root is refused as in
 // New.
-// shortcut: reads run inline with no filesWait bound, as a one-off CLI
+// Known limit: reads run inline with no filesWait bound, as a one-off CLI
 // check may; use loadFiles' timeout if a long-lived caller needs it.
 func CheckMockFiles(cfg *rules.Config, root *os.Root) error {
 	refs := rules.MockFileRefs(cfg)

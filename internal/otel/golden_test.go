@@ -51,7 +51,7 @@ func goldenCases() []goldenCase {
 		}},
 		{"full", fullCase()},
 		{"utf8", utf8Case()},
-		// shortcut: relies on math/rand/v2's PCG and Rand outputs staying
+		// Known limit: relies on math/rand/v2's PCG and Rand outputs staying
 		// the same, rerun -update if a Go release changes them.
 		{"random", genRequest(rand.New(rand.NewPCG(1, 2)), 8)},
 	}

@@ -1901,7 +1901,7 @@ the fingerprint and the untrust commands, then the error, and exits 1.
 ```
 $ snag version
 snag dev
-commit: 9d822feef51504d413c6dcc6cc5be5a5988452fa
+commit: 6b8f03baf820703fd85f37299aac5d6f15aae936
 built: unknown
 go: go1.27.5 linux/amd64
 ```

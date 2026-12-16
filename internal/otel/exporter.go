@@ -549,7 +549,7 @@ func (x *Exporter) popLocked() []record {
 	x.inflight = n
 	switch {
 	case x.head == len(x.q) && cap(x.q) > 4*maxBatchSpans:
-		// shortcut: a burst's backing array (up to max_queue_spans records,
+		// Known limit: a burst's backing array (up to max_queue_spans records,
 		// about 2x what mem counts) is freed only once the queue empties;
 		// shrink on a low-water mark if a queue that never drains shows up.
 		x.q, x.head = nil, 0

@@ -250,7 +250,7 @@ func probeYAML(ps []string, safe map[string]bool) {
 			safe[s] = maps.Equal(back["a"][i], items[i])
 		}
 	} else if len(ps) > 1 {
-		// shortcut: maxYAMLProbes strings that each break the document cost
+		// Known limit: maxYAMLProbes strings that each break the document cost
 		// about 0.2s here, 0.7s at 2 KiB each (each is encoded up to three
 		// times, about 4x a plain encode); locate the failing string from the
 		// error line if such exports must be faster.

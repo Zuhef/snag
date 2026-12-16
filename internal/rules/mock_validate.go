@@ -97,7 +97,7 @@ func validateMocks(c *Config, errs *ValidationErrors) {
 				validateMockResponse(joinIndex(rp+".responses", k), &r.Responses[k], files, errs)
 			}
 		}
-		// shortcut: only the JSON export is bounded; YAML indents every line
+		// Known limit: only the JSON export is bounded; YAML indents every line
 		// of a multi-line body, so a YAML GET of a config near the cap can
 		// exceed a PUT body (as abort bodies already can). Bound the YAML
 		// encoding too if YAML round trips through the API must always fit.
@@ -316,7 +316,7 @@ func checkBodyFile(p string) string {
 
 // appendMockMatches adds every mock route's match to the rules the
 // config-wide pattern budgets count, with its field path.
-// shortcut: a mock glob equal to a rule glob is counted once but matched by
+// Known limit: a mock glob equal to a rule glob is counted once but matched by
 // both Evaluate and MockTable.Match, which keep separate memos, so the NFA
 // work per request is at most twice MaxGlobWords; count mock globs apart or
 // share Evaluate's memo when the request path does both in one place.

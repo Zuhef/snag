@@ -460,7 +460,7 @@ func (s *Server) mockVerb(w http.ResponseWriter, r *http.Request, do func(name s
 // a missing block is created, as mockAt does), and returns the field path
 // prefix of the document. With no target it goes into a new upstream-less
 // http proxy, under a name no proxy has.
-// shortcut: with no target, a config at MaxProxies reports that limit and
+// Known limit: with no target, a config at MaxProxies reports that limit and
 // the mock budgets count the document beside any block it would replace;
 // pass ?proxy= to check it as it would be committed.
 func placeMock(cfg *rules.Config, target string, m *rules.MockSpec, rt *rules.MockRoute) (string, error) {

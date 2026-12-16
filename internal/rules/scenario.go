@@ -247,7 +247,7 @@ func overrideChecker(c *Config, proxies map[string]*ProxySpec) overrideCheck {
 			}
 		}
 		if o.Match != nil {
-			// shortcut: re-compiles the globs of every override match (about 0.3s at the limits); cache per glob once validateMatch may change.
+			// Known limit: re-compiles the globs of every override match (about 0.3s at the limits); cache per glob once validateMatch may change.
 			p.match = validateMatch(".match", o.Match, &tmp)
 			p.redisCommand = o.Match.RedisCommand
 		}
@@ -280,7 +280,7 @@ func overrideChecker(c *Config, proxies map[string]*ProxySpec) overrideCheck {
 // ruleParts is what validateRule's cross-field checks read from a rule,
 // with paths relative to the rule, so an override replaces only the parts
 // it sets.
-// shortcut: setActions and check copy validateRule's action loop and
+// Known limit: setActions and check copy validateRule's action loop and
 // cross-field checks, so a check added there must be added here too (a
 // source hash test fails on any edit of validateRule); share one function
 // with validateRule when validate.go is free to change.

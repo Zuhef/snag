@@ -197,7 +197,7 @@ func writeSkill(root *os.Root, name string, content []byte, replace bool) (err e
 		if err == nil || errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		// shortcut: no hard links (some filesystems): rename, which can
+		// Known limit: no hard links (some filesystems): rename, which can
 		// replace a file created since the check; acceptable there.
 	}
 	return root.Rename(tmp, name)

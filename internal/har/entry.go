@@ -253,7 +253,7 @@ func Build(p *Policy, req Request, resp Response, meta Meta) *Entry {
 				// An encoded form cannot be redacted pair by pair, so none of it is kept.
 				rq.PostData.Comment = encodingNote(p, req.Header)
 			default:
-				// shortcut: a body cut inside a UTF-8 sequence turns to base64, trim the cut rune if users ask for text
+				// Known limit: a body cut inside a UTF-8 sequence turns to base64, trim the cut rune if users ask for text
 				e.reqBody, e.reqBase64 = body, !utf8.Valid(body)
 				if e.reqBase64 {
 					rq.PostData.Encoding = "base64"
@@ -372,7 +372,7 @@ func headerValue(p *Policy, name, v string) string {
 
 // redactLink redacts every <URL> of a Link value; a value without '<', or
 // with a '<' without its '>', is hidden whole.
-// shortcut: text outside <URL> (parameters such as anchor) is kept, parse it if APIs put secrets there
+// Known limit: text outside <URL> (parameters such as anchor) is kept, parse it if APIs put secrets there
 func redactLink(v string, sensitive func(string) bool) string {
 	if !strings.Contains(v, "<") {
 		return redact.RedactedValue

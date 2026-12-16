@@ -162,7 +162,7 @@ SNAG_TEST_IMAGE=snag:test bash scripts/integration.sh
 
 `scripts/modules.sh` builds, vets and unit-tests every module under
 `modules/` (with `-race`) and runs govulncheck over each, test files with
-the `integration` tag included. `scripts/integration.sh` runs
+the `integration` tag and the test binaries built from them included. `scripts/integration.sh` runs
 `test/integration` first, which needs a test Postgres (see the repository
 README) and a test MySQL (`scripts/mysql-test-server.sh start` prints its
 DSN; `scripts/integration.sh` fails when `mysqld` is missing or does not start, and,

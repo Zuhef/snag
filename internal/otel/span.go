@@ -108,7 +108,7 @@ func toSpan(e *events.Event) Span {
 	// Detail of http and grpc events is built from fixed text, numbers and
 	// config names only; pg and mysql Detail is statement text and goes to
 	// db.query.text below.
-	// shortcut: db.query.text trusts that the engine fills a statement
+	// Known limit: db.query.text trusts that the engine fills a statement
 	// event's Detail only with log.pg_statements or log.mysql_statements
 	// (normalized, literals as ?); pass those settings to the mapper if
 	// anything else ever goes there.

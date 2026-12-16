@@ -280,7 +280,11 @@ func TestScenarioFollowStreamEnd(t *testing.T) {
 			out, errb, exited := startForeground(t, "s")
 			var sent time.Time
 			if tc.signal {
-				<-readFailed
+				select {
+				case <-readFailed:
+				case <-time.After(15 * time.Second):
+					t.Fatalf("no read failure; stderr %q", errb.String())
+				}
 				time.Sleep(300 * time.Millisecond) // inside the wait
 				close(signaled)
 				sent = time.Now()

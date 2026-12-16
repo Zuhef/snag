@@ -348,9 +348,10 @@ curl -fLo ~/.cache/snag/jdbc/mariadb-java-client.jar https://repo1.maven.org/mav
 ```
 
 `bash scripts/modules.sh` builds, vets and tests every nested Go module
-(`modules/snagtc` and `modules/mysqldrivers`), which `./...` in the
-repository root does not reach, and runs govulncheck on each, including
-the test files built with the `integration` tag.
+(`modules/snagtc`, `modules/mysqldrivers` and `modules/otlpcheck`), which
+`./...` in the repository root does not reach, and runs govulncheck on
+each, including the test files built with the `integration` tag and the
+test binaries built from them.
 
 `snag version` reports `dev` unless the version is set at link time:
 

@@ -35,7 +35,7 @@ func (b *Budget) Release(n int64) { b.used.Add(-n) }
 // Used returns the bytes currently reserved.
 func (b *Budget) Used() int64 { return b.used.Load() }
 
-// shortcut: the budget counts copied bytes, not the spare capacity append
+// Known limit: the budget counts copied bytes, not the spare capacity append
 // leaves (up to about 2x for small bodies); reserve by cap if that matters.
 
 // Tee copies the first bytes of a body as it streams. It is safe for

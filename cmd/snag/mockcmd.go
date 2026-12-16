@@ -543,7 +543,7 @@ is undone.`,
 				}
 				m.Unmatched = &u
 			}
-			// shortcut: GET then PUT is not atomic, so any change another client makes to the block in between is undone; use a conditional PUT once the API has one.
+			// Known limit: GET then PUT is not atomic, so any change another client makes to the block in between is undone; use a conditional PUT once the API has one.
 			got, err := c.PutMock(ctx, proxy, m)
 			if err != nil {
 				return err
