@@ -6,8 +6,8 @@ ready API client and the host addresses of the container's proxies.
 
 The full guide (config rules, accessors, host modes, refused setups,
 security notes) is
-[Testcontainers (Go)](../../README.md#testcontainers-go) in the
-repository README; `go doc github.com/zuhef/snag/modules/snagtc` has the
+[Testcontainers (Go)](../../docs/GUIDE.md#testcontainers-go) in the
+repository guide; `go doc github.com/zuhef/snag/modules/snagtc` has the
 API.
 
 ## Use it from a checkout
@@ -149,7 +149,7 @@ In gateway and remote mode the token and the root always cross the
 bridge or network in clear text, so anyone on that path can already
 reconfigure snag: treat the whole setup as untrusted, whatever the
 certificates verify. Details:
-[Testcontainers (Go)](../../README.md#testcontainers-go).
+[Testcontainers (Go)](../../docs/GUIDE.md#testcontainers-go).
 
 ## Tests
 
@@ -163,8 +163,8 @@ SNAG_TEST_IMAGE=snag:test bash scripts/integration.sh
 `scripts/modules.sh` builds, vets and unit-tests every module under
 `modules/` (with `-race`) and runs govulncheck over each, test files with
 the `integration` tag and the test binaries built from them included. `scripts/integration.sh` runs
-`test/integration` first, which needs a test Postgres (see the repository
-README) and a test MySQL (`scripts/mysql-test-server.sh start` prints its
+`test/integration` first, which needs a test Postgres (see
+[Development](../../docs/DEVELOPMENT.md)) and a test MySQL (`scripts/mysql-test-server.sh start` prints its
 DSN; `scripts/integration.sh` fails when `mysqld` is missing or does not start, and,
 when `docker info` answers, when the test MariaDB container of
 `scripts/mariadb-test-server.sh` does not start), then the

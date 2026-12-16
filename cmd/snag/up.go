@@ -185,8 +185,8 @@ func runUp(cmd *cobra.Command, o *upOptions, logger *slog.Logger) error {
 			fmt.Fprintf(out, "(token not printed: use $%s)\n", client.EnvToken)
 		}
 	} else {
-		// The only place the token is ever printed (see README "Security
-		// model"), and not even here with SNAG_PRINT_TOKEN=0.
+		// The only place the token is ever printed (see docs/SECURITY.md),
+		// and not even here with SNAG_PRINT_TOKEN=0.
 		fmt.Fprintf(out, "Dashboard: %s/auth?t=%s\n", in.baseURL(), url.QueryEscape(in.srv.Token()))
 	}
 	printProxies(out, in)

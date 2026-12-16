@@ -144,7 +144,7 @@ func TestCertLifecycle(t *testing.T) {
 	flat := strings.Join(strings.Fields(r.stdout), " ")
 	for _, want := range []string{
 		filepath.Join(e.dir, "root.pem"), info.SHA256, "localhost, 127.0.0.0/8, ::1/128", info.NotAfter.UTC().Format(time.RFC3339),
-		`snag does not install this certificate anywhere. Trust it per application (recommended) or system-wide: see "snag cert export --help" and the README section Trusting the local CA.`,
+		`snag does not install this certificate anywhere. Trust it per application (recommended) or system-wide: see "snag cert export --help" and "Trusting the local CA" in docs/TLS.md.`,
 		"curl --cacert snag-ca.pem", "update-ca-certificates",
 		"Anyone who obtains ca-key.pem can impersonate the permitted names to programs that trust this root. Do not sync or back up " + e.dir + ".",
 	} {

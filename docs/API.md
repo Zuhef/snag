@@ -196,7 +196,7 @@ addresses, and so does the Go client unless `WithAllowRemote` is set. The
 dashboard cannot be used through a remapped port.
 
 `modules/snagtc` (see
-[Testcontainers (Go)](../README.md#testcontainers-go)) reaches the API of
+[Testcontainers (Go)](GUIDE.md#testcontainers-go)) reaches the API of
 its container this way: its client connects to the mapped port and sends
 `Host: 127.0.0.1:8475`.
 

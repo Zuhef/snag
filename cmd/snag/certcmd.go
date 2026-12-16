@@ -30,7 +30,7 @@ const certHelp = "snag never installs or removes certificates in trust stores; t
 const certExitCodes = "Exit status: 0 on success, 1 on failure, 2 for a usage error."
 
 // trustNext is the first line of the trust instructions.
-const trustNext = `snag does not install this certificate anywhere. Trust it per application (recommended) or system-wide: see "snag cert export --help" and the README section Trusting the local CA.`
+const trustNext = `snag does not install this certificate anywhere. Trust it per application (recommended) or system-wide: see "snag cert export --help" and "Trusting the local CA" in docs/TLS.md.`
 
 // trustSteps tells how to trust the root certificate, starting from a copy
 // made with snag cert export.

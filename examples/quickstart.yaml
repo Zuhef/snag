@@ -1,4 +1,4 @@
-# The README quick start as a config file: one HTTP proxy in front of
+# The quick start of docs/GUIDE.md as a config file: one HTTP proxy in front of
 # "python3 -m http.server 8000 --bind 127.0.0.1" and the three headline
 # faults.
 #

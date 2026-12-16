@@ -138,7 +138,7 @@ func TestComposeExampleBindsLoopback(t *testing.T) {
 			}
 		}
 	}
-	// The commented-out blocks carry the warnings the README relies on.
+	// The commented-out blocks carry the warnings the container guide relies on.
 	for _, s := range []string{"network_mode: host", "0.0.0.0", "--allow-remote-api", "read_only: true", "tmpfs:"} {
 		if !strings.Contains(src, s) {
 			t.Errorf("compose.yaml comments do not mention %q", s)

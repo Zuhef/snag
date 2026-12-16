@@ -13,8 +13,8 @@
 //
 //	docker build -t snag:test .
 //
-// (the README lists the build arguments, such as GO_IMAGE and BASE_IMAGE
-// for a mirror). Use an image built from the same snag version as this
+// (the Container section of docs/GUIDE.md lists the build arguments, such
+// as GO_IMAGE and BASE_IMAGE for a mirror). Use an image built from the same snag version as this
 // module: the module validates configs with its own copy of snag's loader,
 // and a different image can accept or refuse fields differently.
 //

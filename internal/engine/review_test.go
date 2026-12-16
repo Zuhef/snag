@@ -111,7 +111,7 @@ proxies:
 }
 
 // TestPGPresetAndRedaction runs a pg_error preset through the engine and
-// checks the event redaction rules (README "Security model") on every recorded event: with
+// checks the event redaction rules (docs/SECURITY.md) on every recorded event: with
 // log.pg_statements off no statement text (or its literals) is recorded,
 // and the password never is, on a plaintext proxy and on one that
 // terminates client TLS.

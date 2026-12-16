@@ -158,7 +158,7 @@ file that client commands read. With `--allow-remote-api`, a token from
 | `--api ADDR` | Control API listen address (default `api.listen` of the config, else `127.0.0.1:8475`). Also replaces `api.listen` in the running config. |
 | `--seed N` | Global seed for fault decisions (overrides the config; `0` = random). |
 | `--no-ui` | Do not serve the web dashboard. |
-| `--allow-remote-api` | Allow the control API on a non-loopback address (dangerous; see the [security model](../README.md#security-model)). |
+| `--allow-remote-api` | Allow the control API on a non-loopback address (dangerous; see the [security model](SECURITY.md#security-model)). |
 | `--files-root DIR` | Directory `body_file` fixtures of [mock routes](CONFIG.md#mock) are read from. Default: `snag-files` next to the `-c` file when it exists (none for stdin). A root that is a symbolic link, not a directory, world-writable, `/`, or the home directory or one containing it stops `snag up` (exit 1). See [Files root](CONFIG.md#files-root). |
 | `--otel[=URL]` | Export trace spans over OTLP/HTTP ([otel](CONFIG.md#otel)). `--otel=URL` sets the `endpoint` of the config's `otel` block, adding the block when there is none; `--otel` alone (shown as `URL[="on"]` in the help; `--otel=on` and `--otel=` do the same) adds the block with its defaults (endpoint `http://127.0.0.1:4318`) or keeps the config's. The URL needs the `=`: in `--otel URL` the URL is a separate argument. The block is part of the running config (`GET /v1/config`, `snag export`). An endpoint the config would refuse stops `snag up` (exit 1). |
 | `--allow-remote-otel HOST[:PORT]` | Allow trace export to this non-loopback destination (port 4318 when left out, IPv6 in brackets; repeatable, at most 8). Without it only `localhost` and loopback endpoints are accepted, in the config and in every later change. Unspecified, link-local, multicast and broadcast addresses are refused (exit 2). snag logs a warning naming each allowed destination. |
@@ -1668,7 +1668,7 @@ it exits 1 with the usual `no API token` hint instead.
 A proxy that is not listening is reported as `snag: proxy NAME: ERROR`.
 
 The container image uses it as its `HEALTHCHECK` (see
-[Container](../README.md#container)).
+[Container](GUIDE.md#container)).
 
 ## snag skill
 
@@ -1678,8 +1678,8 @@ snag skill install --dir DIR [--force]
 ```
 
 Print or install SKILL.md, a short instruction file that tells automated
-tools how to drive snag safely (see the
-[README](../README.md#instruction-file-for-automated-clients)).
+tools how to drive snag safely (see
+[Instruction file for automated clients](GUIDE.md#instruction-file-for-automated-clients)).
 
 `print` writes the file to stdout. `install` writes `DIR/snag/SKILL.md`
 and prints `installed DIR/snag/SKILL.md`. `DIR` must be an existing
@@ -1718,9 +1718,9 @@ did not ask about.
 
 The local CA lives in `$XDG_STATE_HOME/snag/ca` (`~/.local/state/snag/ca`
 when `XDG_STATE_HOME` is unset or not absolute): `root.pem`, `ca.pem` and
-`ca-key.pem`, the directory 0700 and the files 0600. See the README
-sections [Local CA](../README.md#local-ca) and
-[Trusting the local CA](../README.md#trusting-the-local-ca).
+`ca-key.pem`, the directory 0700 and the files 0600. See
+[Local CA](TLS.md#local-ca) and
+[Trusting the local CA](TLS.md#trusting-the-local-ca).
 
 Every `snag cert` command exits 0 on success, 1 on failure and 2 for a
 usage error (an unknown flag, a value that cannot be parsed, a missing
