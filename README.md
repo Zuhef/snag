@@ -15,10 +15,10 @@
 </p>
 
 snag is a reverse proxy that sits between your service and its
-dependencies. It forwards traffic unchanged until a rule tells it to break
-something: add latency, cap bandwidth, reset a connection, return an HTTP
+dependencies. It passes traffic through untouched until a rule tells it to
+break something: add latency, cap bandwidth, reset a connection, return an HTTP
 503 or a gRPC `UNAVAILABLE`, fail a Postgres statement with `40001`,
-answer Redis with `READONLY`, or deadlock a MySQL statement.
+answer Redis with `READONLY`, or return a MySQL deadlock error.
 
 Use it to find out, before production does, whether your retries,
 timeouts, connection pools and error handling behave the way you think
@@ -26,8 +26,8 @@ they do.
 
 ## Features
 
-- **Six protocols.** HTTP/1.x, gRPC, Postgres, MySQL and MariaDB, Redis
-  and raw TCP, in plaintext or TLS.
+- **Six protocols.** HTTP/1.x, gRPC, Postgres, MySQL/MariaDB, Redis
+  and raw TCP, with client TLS on all but raw TCP.
 - **Protocol-aware faults.** HTTP status codes and body corruption, gRPC
   status codes and deadlines, any Postgres SQLSTATE, Redis error replies,
   MySQL errors with rollback, cut or broken event streams (SSE), plus
@@ -37,17 +37,18 @@ they do.
   always, on a percentage, every Nth request, the first N, on a duty
   cycle, or per request through a header.
 - **Live control.** Change rules while traffic flows from the CLI, a
-  terminal UI, a web dashboard, a REST and WebSocket API or a Go client.
-  One command switches every fault off.
+  terminal UI, a web dashboard, a REST API (with a WebSocket event stream) or a
+  Go client. `snag panic on` switches every fault off at once.
 - **Built for CI.** `snag run` wraps your test command, reports which
-  faults fired as JSON or JUnit, and fails the build when an expected
+  faults fired as JSON or JUnit, and can fail the build when an expected
   fault never fired or a latency or error budget was missed.
 - **Scenarios.** Timelines of phases, such as a database that slows down,
   then deadlocks, then recovers.
 - **Mocks and capture.** Answer HTTP routes from mock responses, with or
-  without an upstream, and record traffic as HAR files.
-- **Tracing.** OpenTelemetry span export and W3C trace context
-  propagation, carried into SQL with sqlcommenter.
+  without an upstream, and record HTTP traffic as redacted HAR files.
+- **Tracing.** OpenTelemetry span export with W3C trace context
+  propagation for HTTP and gRPC; Postgres and MySQL spans continue the
+  trace from a sqlcommenter comment.
 - **Local HTTPS.** A name-constrained local CA lets snag terminate TLS for
   HTTPS, gRPC over TLS and TLS database clients.
 - **Presets.** Mobile and broadband network profiles, common API rate
@@ -58,8 +59,14 @@ The complete list is in [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Install
 
-snag builds with Go 1.27.5 into a single binary with the web dashboard
-embedded.
+snag is a single binary with the web dashboard embedded. Install it with
+Go 1.27 or later:
+
+```sh
+go install github.com/zuhef/snag/cmd/snag@latest
+```
+
+Or build from source:
 
 ```sh
 git clone https://github.com/Zuhef/snag.git
@@ -67,6 +74,8 @@ cd snag
 export GOTOOLCHAIN=go1.27.5
 go build -o snag ./cmd/snag
 ```
+
+Either way, put the `snag` binary on your `PATH`.
 
 To run it in a container, build the image with `docker build -t snag .`
 (see [Container](docs/GUIDE.md#container)).
@@ -96,7 +105,7 @@ delay every 4th request by 3 seconds:
 snag rule add --name slow-4th --proxy web --trigger every_nth=4 --action delay.ms=3000
 ```
 
-Watch what happens with `snag log`, the terminal UI (`snag tui`) or the
+Watch what happens with `snag log -f`, the terminal UI (`snag tui`) or the
 dashboard at the URL that `snag up` prints. Turn the fault off again with
 `snag rule off slow-4th`.
 
@@ -104,7 +113,7 @@ Rules can also live in the config file:
 
 ```yaml
 rules:
-  - name: corrupt-5pct          # flip 1% of the bytes in 5% of responses
+  - name: corrupt-5pct          # flip about 1% of the bytes in 5% of responses
     proxy: web
     trigger: { percent: 5 }
     actions:
@@ -116,8 +125,8 @@ rules:
       - profile: { name: 3g }
 ```
 
-In CI, run your tests through snag and fail the build if the faults were
-never exercised:
+In CI, run your tests through snag and fail the build if any rule never
+fired (see [examples/ci.yaml](examples/ci.yaml)):
 
 ```sh
 snag run -c ci.yaml --fail-unfired -- go test ./...
@@ -138,7 +147,7 @@ including Postgres, gRPC, Redis and MySQL setups.
 | [Features](docs/FEATURES.md) | Protocols, faults, presets and controls in full |
 | [Security model](docs/SECURITY.md) | What snag exposes and how it is locked down |
 | [Limitations](docs/LIMITATIONS.md) | Known limits, by protocol |
-| [Performance](docs/PERFORMANCE.md) | Measured overhead |
+| [Performance](docs/PERFORMANCE.md) | Measured proxy overhead (indicative) |
 | [Development](docs/DEVELOPMENT.md) | Building, the dashboard, tests and project layout |
 
 ## Security
@@ -146,14 +155,25 @@ including Postgres, gRPC, Redis and MySQL setups.
 snag is a development and CI tool, not something to expose on a network.
 Its control API and proxies listen on loopback only unless you opt in,
 every API request needs a token that only the local user can read, and
-the API refuses cross-origin and DNS-rebinding requests. Details are in
-the [security model](docs/SECURITY.md).
+the API refuses cross-origin and DNS-rebinding requests. Two things to
+know:
+
+- `snag up` prints the token in its `Dashboard:` line. Set
+  `SNAG_PRINT_TOKEN=0` where stdout is logged, such as in CI.
+- An `http` proxy answers `421` to a request whose `Host` is not an IP
+  address or a `localhost` name, unless the proxy sets `allow_remote: true`.
+  Expect this when you reach snag through a Compose service name.
+
+snag never installs its CA into a trust store. Details are in the
+[security model](docs/SECURITY.md).
 
 ## Limitations
 
 snag works at the application level and terminates TCP, so it cannot drop
 packets; use `stall`, `latency` or `reset_peer` to approximate a bad
-link. Decisions are repeatable for a given seed and arrival order, not
+link, or `tc netem` for real loss. `http` proxies speak HTTP/1.x only,
+snag is a reverse proxy rather than an interceptor for arbitrary HTTPS
+hosts, and Redis Cluster and Sentinel are not supported. Decisions are repeatable for a given seed and arrival order, not
 across differently ordered concurrent traffic. See
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for the full list.
 
