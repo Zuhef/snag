@@ -25,8 +25,8 @@ func TestRedisClientTLS(t *testing.T) {
 	for _, c := range []struct{ name, doc, field, msg string }{
 		{"no names", tlsProxy("redis", ", tls: {client: terminate}"), "proxies[0].tls.cert_names", "required when snag terminates client TLS"},
 		{"bad name", tlsProxy("redis", ", tls: {client: terminate, cert_names: ['*.localhost']}"), "proxies[0].tls.cert_names[0]", "wildcard names are not supported; list each name"},
-		{"client_auth", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"client_ca_file", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http, grpc and pg proxies"},
+		{"client_ca_file", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http, grpc and pg proxies"},
 	} {
 		_, err := Load([]byte(c.doc))
 		if err == nil {

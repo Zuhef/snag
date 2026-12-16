@@ -25,7 +25,8 @@ func proxyByName(t *testing.T, in *instance, name string) rules.ProxySpec {
 }
 
 // TestProxyAddTLSClient: the client TLS flags of proxy add reach the
-// proxy's tls block, on http, grpc, pg and redis proxies, proxy ls shows
+// proxy's tls block, on http, grpc, pg and redis proxies (client
+// certificates on http, grpc and pg), proxy ls shows
 // the TLS column and --json the status, and enable/disable keep the
 // fields.
 func TestProxyAddTLSClient(t *testing.T) {
@@ -65,6 +66,14 @@ func TestProxyAddTLSClient(t *testing.T) {
 		"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "optional", "--tls-client-ca-file", clientCA); !strings.Contains(out, "added proxy rpc (grpc)") {
 		t.Fatalf("proxy add rpc: %q", out)
 	}
+	if out := mustCLI(t, "proxy", "add", "--name", "dbm", "--protocol", "pg", "--listen", "127.0.0.1:0", "--upstream", "127.0.0.1:1",
+		"--pg-client-tls", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require", "--tls-client-ca-file", clientCA); !strings.Contains(out, "added proxy dbm (pg)") {
+		t.Fatalf("proxy add dbm: %q", out)
+	}
+	dbmWant := rules.TLSSpec{CertNames: []string{"localhost"}, ClientAuth: rules.ClientAuthRequire, ClientCAFile: clientCA}
+	if p := proxyByName(t, in, "dbm"); p.TLS == nil || !reflect.DeepEqual(*p.TLS, dbmWant) {
+		t.Fatalf("proxy dbm tls %+v", p.TLS)
+	}
 	mtWant := rules.TLSSpec{Client: rules.ClientTLSTerminate, CertNames: []string{"localhost"}, ClientAuth: rules.ClientAuthRequire, ClientCAFile: clientCA}
 	for name, auth := range map[string]string{"mt": rules.ClientAuthRequire, "rpc": rules.ClientAuthOptional} {
 		w := mtWant
@@ -82,7 +91,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 	if !strings.Contains(out, "TLS") {
 		t.Fatalf("proxy ls has no TLS column:\n%s", out)
 	}
-	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "kv": "client", "up": "upstream", "plain": "-", "db": "client", "mt": "client", "rpc": "client"} {
+	for name, col := range map[string]string{"both": "client+upstream", "cl": "client", "kv": "client", "up": "upstream", "plain": "-", "db": "client", "dbm": "client", "mt": "client", "rpc": "client"} {
 		if !hasRowField(out, name, col) {
 			t.Fatalf("proxy ls: %s should show %s:\n%s", name, col, out)
 		}
@@ -92,7 +101,7 @@ func TestProxyAddTLSClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range views {
-		terminates := v.Name == "both" || v.Name == "cl" || v.Name == "kv" || v.Name == "db" || v.Name == "mt" || v.Name == "rpc"
+		terminates := v.Name == "both" || v.Name == "cl" || v.Name == "kv" || v.Name == "db" || v.Name == "dbm" || v.Name == "mt" || v.Name == "rpc"
 		if st := v.Status.TLS; terminates != (st != nil) || terminates && (st.Mode != "terminate" || st.LeafSHA256 == "" || !reflect.DeepEqual(st.CertNames, v.TLS.CertNames) || st.ClientAuth != v.TLS.ClientAuth) {
 			t.Fatalf("proxy ls --json %s: status.tls %+v", v.Name, st)
 		}
@@ -111,6 +120,11 @@ func TestProxyAddTLSClient(t *testing.T) {
 	mustCLI(t, "proxy", "enable", "db")
 	if p := proxyByName(t, in, "db"); !p.Enabled || p.PG == nil || p.PG.ClientTLS != rules.ClientTLSTerminate || p.TLS == nil || len(p.TLS.CertNames) != 1 {
 		t.Fatalf("proxy db after disable/enable: pg %+v tls %+v", p.PG, p.TLS)
+	}
+	mustCLI(t, "proxy", "disable", "dbm")
+	mustCLI(t, "proxy", "enable", "dbm")
+	if p := proxyByName(t, in, "dbm"); !p.Enabled || p.PG == nil || p.PG.ClientTLS != rules.ClientTLSTerminate || p.TLS == nil || !reflect.DeepEqual(*p.TLS, dbmWant) {
+		t.Fatalf("proxy dbm after disable/enable: pg %+v tls %+v", p.PG, p.TLS)
 	}
 	mustCLI(t, "proxy", "disable", "mt")
 	mustCLI(t, "proxy", "enable", "mt")
@@ -153,13 +167,15 @@ func TestProxyAddTLSRefused(t *testing.T) {
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require"}, "  tls.client_auth: require needs client_ca_file"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: needs client_auth: optional or require"},
 		{[]string{"--tls-client-auth", "optional", "--tls-client-ca-file", "ca.pem"}, "  tls.client_auth: only valid with tls.client: terminate"},
-		{[]string{"--protocol", "pg", "--tls-client-auth", "require", "--tls-client-ca-file", "ca.pem"}, "  tls.client_auth: client certificates are checked only on http and grpc proxies"},
-		{[]string{"--protocol", "redis", "--tls-client-auth", "optional", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: client certificates are checked only on http and grpc proxies"},
+		{[]string{"--protocol", "pg", "--tls-client-auth", "require", "--tls-client-ca-file", "ca.pem"}, "  tls.client_auth: only valid with pg.client_tls: terminate"},
+		{[]string{"--protocol", "pg", "--pg-client-tls", "passthrough", "--tls-client-auth", "require", "--tls-client-ca-file", "ca.pem"}, "  tls.client_auth: cannot be combined with pg.client_tls: passthrough"},
+		{[]string{"--protocol", "redis", "--tls-client-auth", "optional", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: client certificates are checked only on http, grpc and pg proxies"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require", "--tls-client-ca-file", "/nonexistent/ca.pem"}, "x: tls.client_ca_file: open /nonexistent/ca.pem: "},
 		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate"}, "  tls.cert_names: required when snag terminates client TLS"},
 		{[]string{"--protocol", "pg", "--pg-client-tls", "on"}, "  pg.client_tls: must be deny, passthrough or terminate (got \"on\")"},
-		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require", "--tls-client-ca-file", "ca.pem"}, "  tls.client_auth: client certificates are checked only on http and grpc proxies"},
-		{[]string{"--protocol", "redis", "--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "optional", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: client certificates are checked only on http and grpc proxies"},
+		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require"}, "  tls.client_auth: require needs client_ca_file"},
+		{[]string{"--protocol", "pg", "--pg-client-tls", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "require", "--tls-client-ca-file", "/nonexistent/ca.pem"}, "x: tls.client_ca_file: open /nonexistent/ca.pem: "},
+		{[]string{"--protocol", "redis", "--tls-client", "terminate", "--tls-cert-name", "localhost", "--tls-client-auth", "optional", "--tls-client-ca-file", "ca.pem"}, "  tls.client_ca_file: client certificates are checked only on http, grpc and pg proxies"},
 		{[]string{"--tls-client", "terminate", "--tls-cert-name", "localhost"}, noCAHint[:len("proxy ")] + `x: client TLS needs a local CA; run "snag cert init"`},
 	} {
 		r := runCLI(t, append(append([]string(nil), base...), c.args...)...)
@@ -171,7 +187,7 @@ func TestProxyAddTLSRefused(t *testing.T) {
 		t.Fatalf("%d proxies after refused adds", n)
 	}
 	help := strings.Join(strings.Fields(mustCLI(t, "proxy", "add", "--help")), " ")
-	for _, flag := range []string{"--tls-client string", "--tls-cert-name stringArray", "--tls-client-auth string", "--tls-client-ca-file string", "pg only: deny (default), passthrough or terminate"} {
+	for _, flag := range []string{"--tls-client string", "--tls-cert-name stringArray", "--tls-client-auth string", "--tls-client-ca-file string", "pg only: deny (default), passthrough or terminate", "none, optional or require (http, grpc and pg;", "client certificates (http, grpc and pg; with --tls-client-auth optional or require)"} {
 		if !strings.Contains(help, flag) {
 			t.Errorf("proxy add --help lacks %q:\n%s", flag, help)
 		}

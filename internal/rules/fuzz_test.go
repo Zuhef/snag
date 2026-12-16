@@ -83,6 +83,7 @@ func FuzzLoad(f *testing.F) {
 		clientTLSYAML,
 		"proxies: [{name: a, protocol: grpc, listen: ':1', upstream: 'a:1', tls: {client: terminate, cert_names: [LOCALHOST, '0:0::1', '::ffff:127.0.0.1', x.test], client_auth: none}}]",
 		"proxies: [{name: a, protocol: pg, listen: ':1', upstream: 'a:1', pg: {client_tls: terminate}, tls: {cert_names: ['*.localhost', 'a.', '[::1]'], client_auth: require, client_ca_file: ca.pem}}]",
+		"proxies: [{name: a, protocol: pg, listen: ':1', upstream: 'a:1', pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: require, client_ca_file: ca.pem}}, {name: b, protocol: pg, listen: ':2', upstream: 'a:1', pg: {client_tls: deny}, tls: {client_auth: optional, client_ca_file: ca.pem}}]",
 		`{"proxies": [{"name": "a", "protocol": "tcp", "listen": ":1", "upstream": "a:1", "tls": {"client": "", "cert_names": [], "client_auth": "none", "client_ca_file": ""}}]}`,
 		"proxies: [{name: a, protocol: http, listen: ':1', upstream: 'a:1', tls: {client: terminate, cert_names: [localhost], client_auth: optional, client_ca_file: ca.pem}}, {name: b, protocol: redis, listen: ':2', upstream: 'a:1', tls: {client_auth: require, client_ca_file: ''}}]",
 		`{"proxies": [{"name": "a", "protocol": "grpc", "listen": ":1", "upstream": "a:1", "tls": {"client": "terminate", "cert_names": ["localhost"], "client_auth": "require", "client_ca_file": "/etc/ca.pem"}}, {"name": "b", "protocol": "http", "listen": ":2", "upstream": "a:1", "tls": {"client_ca_file": "x"}}]}`,

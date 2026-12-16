@@ -46,7 +46,9 @@ const sqlstateAdminShutdown = "57P01"
 // failed client handshake produces one error event with its class only,
 // or none for a probe. A login on such a connection that the server
 // refuses because SCRAM channel binding cannot pass the termination
-// produces one error event that says so (the relay's error text).
+// produces one error event that says so (the relay's error text). With
+// tls.client_auth optional or require a plaintext startup is refused and
+// produces one error event.
 type pgHandler struct {
 	env    *adapter.Env
 	relay  *pg.Relay
@@ -111,6 +113,9 @@ func newPGHandler(env *adapter.Env) (adapter.Handler, error) {
 	case terminate:
 		opts.ClientTLS, opts.ClientTLSConfig, opts.OnClientTLS = pg.ClientTLSTerminate, env.ClientTLS, h.clientTLS
 		opts.OnClientHandshake = h.clientHandshake
+		// The config's own ClientAuth, so the refusal cannot disagree with
+		// the certificate check it protects.
+		opts.RequireClientTLS = env.ClientTLS.ClientAuth != tls.NoClientCert
 		if env.UpstreamTLS != nil {
 			// The client binds SCRAM to snag's certificate, the server
 			// checks it against its own.
@@ -159,6 +164,10 @@ func (h *pgHandler) ServeConn(ctx context.Context, c net.Conn, connID uint64) {
 		if he.Class != "" {
 			h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: he.Error()})
 		}
+		return
+	}
+	if errors.Is(err, pg.ErrClientTLSRequired) {
+		h.env.Emit(events.Event{Kind: events.KindError, ConnID: connID, Detail: "client TLS required: plaintext startup refused"})
 		return
 	}
 	if !startup && adapter.ClientHangup(err) {

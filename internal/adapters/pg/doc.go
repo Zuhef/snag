@@ -14,7 +14,8 @@
 // handshake with Options.ClientTLSConfig on the raw connection (bounded
 // by 30 seconds and by Options.StartupTimeout) and reads the rest of the
 // session through TLS with a new reader and writer; GSSENCRequest still
-// gets 'N', a client that never asks for TLS stays plaintext, and an
+// gets 'N', a client that never asks for TLS stays plaintext (with
+// Options.RequireClientTLS its StartupMessage gets FATAL 28000), and an
 // encryption request inside TLS is refused with FATAL 08P01. A connection
 // whose first byte starts a TLS handshake record (direct TLS, without an
 // SSLRequest) gets the same handshake at once: the bytes already buffered
@@ -31,7 +32,8 @@
 // handshake, errors of the client's TLS layer are reported without the
 // TLS library's text. A CancelRequest, plaintext or inside TLS, is
 // forwarded verbatim on a fresh upstream connection, which works because
-// the client holds the server's own BackendKeyData. The Injector's
+// the client holds the server's own BackendKeyData; one whose secret key
+// is not 4 to 256 bytes long gets FATAL 08P01 instead. The Injector's
 // Startup hook can reject the connection with a FATAL error before the
 // upstream is dialed. With Options.UpstreamTLS the relay sends
 // SSLRequest upstream, requires 'S' and runs a verified TLS handshake;

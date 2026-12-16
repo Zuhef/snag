@@ -42,6 +42,8 @@ func TestClientTLSValid(t *testing.T) {
 		"pg deny":        tlsProxy("pg", ", pg: {client_tls: deny}, tls: {client_auth: none}"),
 		"pg terminate":   tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost, 127.0.0.1]}"),
 		"pg term up":     tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [db.localhost], client_auth: none}"),
+		"pg optional":    tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: optional, client_ca_file: ca.pem}"),
+		"pg require":     tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [localhost], client_auth: require, client_ca_file: /etc/client-ca.pem}"),
 		"mysql passthru": tlsProxy("mysql", ", mysql: {client_tls: passthrough}, tls: {client_auth: none}"),
 	} {
 		if _, err := Load([]byte(doc)); err != nil {
@@ -130,18 +132,22 @@ func TestClientTLSInvalid(t *testing.T) {
 		{"client_auth not terminating", tlsProxy("http", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "only valid with tls.client: terminate"},
 		{"client_auth not terminating grpc", tlsProxy("grpc", ", tls: {upstream: true, client_auth: optional}"), "proxies[0].tls.client_auth", "only valid with tls.client: terminate"},
 		{"file not terminating", tlsProxy("http", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "only valid with tls.client: terminate"},
-		{"client_auth on pg", tlsProxy("pg", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"client_auth on pg passthrough", tlsProxy("pg", ", pg: {client_tls: passthrough}, tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"client_auth on redis", tlsProxy("redis", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"client_auth on mysql", tlsProxy("mysql", ", tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"file on pg", tlsProxy("pg", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
-		{"file on redis", tlsProxy("redis", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
-		{"file on tcp", tlsProxy("tcp", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
-		// A terminating pg proxy also takes plaintext clients, so a client
-		// certificate check there could be skipped by not asking for TLS.
-		{"client_auth on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
-		{"file on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http and grpc proxies"},
-		{"client_auth on redis terminate", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http and grpc proxies"},
+		{"client_auth on pg", tlsProxy("pg", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "only valid with pg.client_tls: terminate"},
+		{"client_auth on pg deny", tlsProxy("pg", ", pg: {client_tls: deny}, tls: {client_auth: require, client_ca_file: ''}"), "proxies[0].tls.client_auth", "only valid with pg.client_tls: terminate"},
+		{"client_auth on pg passthrough", tlsProxy("pg", ", pg: {client_tls: passthrough}, tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "cannot be combined with pg.client_tls: passthrough"},
+		{"client_auth on redis", tlsProxy("redis", ", tls: {client_auth: require}"), "proxies[0].tls.client_auth", "client certificates are checked only on http, grpc and pg proxies"},
+		{"client_auth on mysql", tlsProxy("mysql", ", tls: {client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http, grpc and pg proxies"},
+		{"file on pg", tlsProxy("pg", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "only valid with pg.client_tls: terminate"},
+		{"file on pg passthrough", tlsProxy("pg", ", pg: {client_tls: passthrough}, tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "cannot be combined with pg.client_tls: passthrough"},
+		{"file on redis", tlsProxy("redis", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http, grpc and pg proxies"},
+		{"file on tcp", tlsProxy("tcp", ", tls: {client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "client certificates are checked only on http, grpc and pg proxies"},
+		// A terminating pg proxy that checks client certificates refuses
+		// plaintext startups, so the fields are valid there and pair as on
+		// http and grpc.
+		{"client_auth on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: require}"), "proxies[0].tls.client_auth", "require needs client_ca_file (a PEM file of the CAs that sign client certificates)"},
+		{"file on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "needs client_auth: optional or require"},
+		{"file with none on pg terminate", tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: none, client_ca_file: ca.pem}"), "proxies[0].tls.client_ca_file", "needs client_auth: optional or require"},
+		{"client_auth on redis terminate", tlsProxy("redis", ", tls: {client: terminate, cert_names: [localhost], client_auth: optional}"), "proxies[0].tls.client_auth", "client certificates are checked only on http, grpc and pg proxies"},
 	}
 	for _, c := range cases {
 		_, err := Load([]byte(c.doc))
@@ -188,8 +194,8 @@ func TestClientTLSIndependentErrors(t *testing.T) {
 			[]string{"proxies[0].tls.client", "proxies[0].tls.client_ca_file"}},
 		"pg terminate": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {client_auth: require}"),
 			[]string{"proxies[0].tls.cert_names", "proxies[0].tls.client_auth"}},
-		"pg terminate ca file": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_ca_file: ca.pem, client_auth: optional}"),
-			[]string{"proxies[0].tls.client_ca_file", "proxies[0].tls.client_auth"}},
+		"pg terminate ca file no names": {tlsProxy("pg", ", pg: {client_tls: terminate}, tls: {client_ca_file: ca.pem, client_auth: optional}"),
+			[]string{"proxies[0].tls.cert_names"}},
 		"pg both fields": {tlsProxy("pg", ", tls: {client_auth: require, client_ca_file: ca.pem}"),
 			[]string{"proxies[0].tls.client_auth", "proxies[0].tls.client_ca_file"}},
 		"not terminating both": {tlsProxy("http", ", tls: {client_auth: optional, client_ca_file: ca.pem}"),
@@ -277,6 +283,7 @@ proxies:
   - {name: mocked, protocol: http, listen: '127.0.0.1:18444', tls: {client: terminate, cert_names: [mock.test]}, mock: {}}
   - {name: plain, protocol: tcp, listen: '127.0.0.1:18445', upstream: 'a:1', tls: {client_auth: none, cert_names: []}}
   - {name: db, protocol: pg, listen: '127.0.0.1:18447', upstream: 'a:5432', pg: {client_tls: terminate}, tls: {upstream: true, cert_names: [DB.localhost]}}
+  - {name: dbm, protocol: pg, listen: '127.0.0.1:18448', upstream: 'a:5432', pg: {client_tls: terminate}, tls: {cert_names: [localhost], client_auth: require, client_ca_file: client-ca.pem}}
 `
 
 func TestClientTLSRoundTrip(t *testing.T) {
@@ -307,6 +314,7 @@ func TestClientTLSRoundTrip(t *testing.T) {
 		`"tls":{"client":"terminate","cert_names":["mock.test"],"client_auth":"none"}`,
 		`"tls":{"upstream":true,"cert_names":["db.localhost"],"client_auth":"none"},"pg":{"client_tls":"terminate"}`,
 		`"tls":{"client":"terminate","cert_names":["localhost"],"client_auth":"require","client_ca_file":"client-ca.pem"}`,
+		`"tls":{"cert_names":["localhost"],"client_auth":"require","client_ca_file":"client-ca.pem"},"pg":{"client_tls":"terminate"}`,
 	} {
 		if !strings.Contains(string(j), s) {
 			t.Errorf("JSON lacks %s:\n%s", s, j)

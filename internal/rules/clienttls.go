@@ -65,8 +65,9 @@ func numericLabel(l string) bool {
 
 // clientCertProtocols are the protocols whose proxies check client
 // certificates (tls.client_auth optional or require); the refusal on any
-// other protocol names them.
-var clientCertProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC}
+// other protocol names them. A pg proxy that checks them refuses
+// plaintext startups, so the check cannot be skipped.
+var clientCertProtocols = []Protocol{ProtocolHTTP, ProtocolGRPC, ProtocolPG}
 
 // validateClientTLS checks the client TLS fields of p's tls block, and
 // requires a tls block with cert_names when p terminates client TLS.

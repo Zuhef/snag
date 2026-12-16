@@ -348,13 +348,17 @@ func mustEncode(msgs ...pgproto3.FrontendMessage) []byte {
 }
 
 // FuzzPGStartupTerminate drives the startup of a terminating relay with
-// arbitrary bytes: sent at once (mode 0, where a leading 0x16 starts direct
-// TLS), after SSLRequest and 'S' as raw bytes in place of a ClientHello
-// (mode 1), or inside a TLS session completed after an SSLRequest (mode 2)
-// or directly with ALPN postgresql (mode 3). The relay must not panic,
-// must return, must never start a handshake for an SSLRequest that came
-// with more bytes, must keep the TLS library's text out of its error and
-// must leave no goroutine.
+// arbitrary bytes. The kind is mode%4: sent at once (0, where a leading
+// 0x16 starts direct TLS), after SSLRequest and 'S' as raw bytes in place
+// of a ClientHello (1, or after GSSENCRequest and 'N' as plaintext when
+// mode/8%2 == 1), or inside a TLS session completed after an SSLRequest
+// (2) or directly with ALPN postgresql (3); mode/4%2 == 1 also sets
+// RequireClientTLS. The relay must not panic, must return, must never
+// start a handshake for an SSLRequest that came with more bytes, must
+// start one for a connection whose first byte is 0x16, must keep the TLS
+// library's text out of its error, must leave no goroutine, must pass a
+// valid StartupMessage sent inside TLS and, with RequireClientTLS, must
+// never pass a startup that did not come inside TLS.
 func FuzzPGStartupTerminate(f *testing.F) {
 	ssl := startupPacket(codeSSLRequest, nil)
 	gss := startupPacket(codeGSSENCRequest, nil)
@@ -374,6 +378,10 @@ func FuzzPGStartupTerminate(f *testing.F) {
 		{0, fullHello}, {0, fullHello[:1]}, {0, fullHello[:5]}, {0, fullHello[:len(fullHello)-1]}, {0, append(append([]byte{}, fullHello...), sm...)},
 		{0, append(append([]byte{}, fullHello...), ssl...)},
 		{3, sm}, {3, ssl}, {3, gss}, {3, cancelReq}, {3, append(append([]byte{}, sm...), ssl...)}, {3, nil},
+		{4, sm}, {4, append(append([]byte{}, gss...), sm...)}, {4, cancelReq}, {4, append(append([]byte{}, ssl...), sm...)},
+		{4, hello}, {4, fullHello}, {4, append(append([]byte{}, fullHello...), sm...)},
+		{5, sm}, {5, hello}, {6, sm}, {6, cancelReq}, {7, sm}, {7, cancelReq},
+		{9, sm}, {9, cancelReq}, {13, sm}, {13, cancelReq}, {13, append(append([]byte{}, ssl...), sm...)},
 	} {
 		f.Add(s.mode, s.b)
 	}
@@ -384,8 +392,10 @@ func FuzzPGStartupTerminate(f *testing.F) {
 		}
 		checkGoroutines(t)
 		var started atomic.Bool // set by the relay when a client handshake starts
-		r := New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, nil,
-			Options{ClientTLS: ClientTLSTerminate, ClientTLSConfig: cfg, StartupTimeout: time.Second,
+		inj := &testInjector{}
+		require := mode/4%2 == 1
+		r := New(func(context.Context) (net.Conn, error) { return nil, errors.New("no upstream") }, inj,
+			Options{ClientTLS: ClientTLSTerminate, ClientTLSConfig: cfg, StartupTimeout: time.Second, RequireClientTLS: require,
 				OnClientHandshake: func(uint64) { started.Store(true) }})
 		cl, srv := net.Pipe()
 		done := make(chan error, 1)
@@ -396,7 +406,11 @@ func FuzzPGStartupTerminate(f *testing.F) {
 		case 0:
 			wg.Go(func() { _, _ = cl.Write(data); cl.Close() })
 		case 1, 2, 3:
-			if mode%4 != 3 && askTLSPipe(cl) != 'S' {
+			if mode%4 == 1 && mode/8%2 == 1 {
+				if askPipe(cl, codeGSSENCRequest) != 'N' {
+					t.Fatal("no N")
+				}
+			} else if mode%4 != 3 && askPipe(cl, codeSSLRequest) != 'S' {
 				t.Fatal("no S")
 			}
 			if mode%4 == 1 {
@@ -430,15 +444,27 @@ func FuzzPGStartupTerminate(f *testing.F) {
 			if mode%4 == 0 && len(data) > 0 && data[0] == 0x16 && !started.Load() {
 				t.Fatal("direct TLS did not start a handshake")
 			}
+			// Kinds 0 and 1 never complete a handshake: nothing they send
+			// comes inside TLS.
+			inj.mu.Lock()
+			n := len(inj.ids)
+			inj.mu.Unlock()
+			if require && mode%4 < 2 && n != 0 {
+				t.Fatalf("startup passed without TLS under RequireClientTLS: %v", err)
+			}
+			if mode%4 >= 2 && bytes.Equal(data, sm) && n != 1 {
+				t.Fatalf("valid startup inside TLS: %d injector calls, err %v", n, err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("HandleConn did not return")
 		}
 	})
 }
 
-// askTLSPipe sends SSLRequest on c and returns the answer byte, 0 on error.
-func askTLSPipe(c net.Conn) byte {
-	if _, err := c.Write(startupPacket(codeSSLRequest, nil)); err != nil {
+// askPipe sends the encryption request code on c and returns the answer
+// byte, 0 on error.
+func askPipe(c net.Conn, code uint32) byte {
+	if _, err := c.Write(startupPacket(code, nil)); err != nil {
 		return 0
 	}
 	var b [1]byte

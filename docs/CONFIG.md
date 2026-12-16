@@ -158,7 +158,7 @@ proxies:
       insecure_skip_verify: false
       client: ""        # http, grpc and redis: terminate
       cert_names: []
-      client_auth: ""    # with client: terminate: none (default), optional or require
+      client_auth: ""    # with client: terminate or pg.client_tls: terminate: none (default), optional or require
       client_ca_file: "" # with client_auth: optional or require
     pg: { client_tls: deny }
     mock: {}        # http only; see mock below
@@ -179,8 +179,8 @@ proxies:
 | `tls.insecure_skip_verify` | bool | `false` | Do not verify the upstream certificate. Logs a warning at start. |
 | `tls.client` | string | `""` | `terminate`: snag terminates the client's TLS on an `http`, `grpc` or `redis` proxy and presents a certificate for `tls.cert_names` issued by its local CA, so rules see the decrypted requests. The CA is the one `snag cert init` creates in `$XDG_STATE_HOME/snag/ca`, read when the proxy is built (at start, when an API change adds or changes the proxy, or when it is rebuilt because its `tls.client_ca_file` changed; proxies that do not terminate never read it). snag never creates a persistent CA (with `--ephemeral-ca`, `snag up` and `snag run` use one that lives only in memory instead; see [Ephemeral CA](../README.md#ephemeral-ca)): without one, with one it cannot load, or with a name outside the CA's permitted names, the proxy does not start (`proxy api: client TLS needs a local CA; run "snag cert init" ...`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. Each proxy's certificate is minted in memory, valid 7 days and renewed every 3; its state is the proxy's `status.tls` in the API. TLS 1.2 or later; ALPN `http/1.1` on `http` proxies (a client that offers only `h2` fails the handshake; one that offers no ALPN gets HTTP/1.1) and `h2` on `grpc` proxies; none on `redis` proxies. A `pg` proxy terminates client TLS with `pg.client_tls: terminate` instead (`tls.client` is refused there: `use pg.client_tls: terminate on pg proxies`), with ALPN `postgresql`, after an SSLRequest or when the client starts with TLS (direct TLS); see [Postgres client TLS](#postgres-client-tls). A terminating `redis` proxy is TLS only, as a Redis `tls-port`: a plaintext client gets one `error` event (`not TLS`) and a close, with nothing written back. Its startup `redis_error` is sent inside TLS, after the handshake, and its 30 s handshake limit starts at the client's first byte, so a client that sends nothing stays connected, as on a plaintext `redis` proxy. Independent of `tls.upstream`, and allowed on a mock-only `http` proxy without an upstream. On an `http` proxy, `Strict-Transport-Security` and `Alt-Svc` are removed from upstream responses before rule actions run, so a browser does not pin the name to HTTPS or move to another protocol; a `set_headers` rule can still add them. A `drop` ends a TLS connection with a TCP reset and no TLS `close_notify`. A `truncate` without `fix_length` and an SSE `end: abort` deliver every byte up to the cut and then close the connection without a `close_notify`. A client that requires a `close_notify` (the `openssl s_client` tool, for example) reports a truncation; HTTP clients such as curl, Python and Go see the cut only through HTTP framing (`Content-Length`, or the missing final chunk), as on plaintext, so a close-delimited response (HTTP/1.0) reads as a clean end. A plaintext request on the TLS port whose first five bytes are `GET /`, `HEAD `, `POST `, `PUT /` or `OPTIO` gets `400 Bad Request` and one `error` event, as `net/http` decides; any other plaintext (for example `GET http://...`, `PUT http://...`, `DELETE` or `PATCH`) gets only the `error` event and a close. A connection that sends nothing and closes (a port probe, a health check), or sends nothing for 30 s while no L4 fault is active on it, produces no event. A client that sent part of a handshake and then closes gets one `error` event (`connection closed`); a handshake that does not finish within 30 s gets one (`timeout`). `max_conns`, `accept_delay` and `refuse` act at accept, before the handshake, so a client stalled in its handshake holds a `max_conns` slot for up to 30 s. `tls.client_auth` is written back as `none` unless set; client certificates are set with `tls.client_auth` and `tls.client_ca_file` (below). See [L4 actions on TLS proxies](#l4-actions-on-tls-proxies). |
 | `tls.cert_names` | list of strings | required with `tls.client: terminate` or `pg.client_tls: terminate` | The DNS names and IP addresses the certificate is issued for, at most 16. DNS names are lower-cased; IP addresses are written in canonical form (`0:0::1` becomes `::1`, an IPv4-mapped IPv6 address becomes IPv4). No wildcards (list each name), no trailing dot, no IP zone (`%`), no brackets, no unspecified address (`0.0.0.0`, `::`), no numeric last label (`127.1`); each name at most 253 bytes, labels of 1 to 63 letters, digits and hyphens that do not start or end with a hyphen. A name repeated after normalization is an error, never dropped. On an `http` proxy a request over TLS whose `Host` (port stripped, case ignored) equals one of the DNS names passes the DNS-rebinding guard (see `allow_remote`); the other rules of that guard are unchanged, so name such proxies with `*.localhost` or `*.test` names that you map to 127.0.0.1 yourself. |
-| `tls.client_auth` | string | `none` with `tls.client: terminate`, else `""` | `http` and `grpc` proxies with `tls.client: terminate` (other protocols refuse `optional` and `require`). `none`: no client certificate is asked for. `optional`: snag asks for a client certificate; a client that sends none is served, one that sends a certificate is served only if it is valid. `require`: every client must send a valid certificate. Valid means signed by a CA in `tls.client_ca_file`, not expired, and with the `clientAuth` extended key usage (or no extended key usage at all); Go's TLS library checks it, snag adds no checks of its own. `optional` and `require` need `tls.client_ca_file`. A refused client gets a TLS alert, and snag logs one `error` event, `client TLS handshake failed: client certificate required` (no certificate under `require`) or `client certificate not trusted` (a certificate that does not verify against `tls.client_ca_file`: signed by another CA, expired, or without the `clientAuth` usage); other refusals, such as a certificate sent without its private key or one that cannot be parsed, are `other`. The events of a connection with a verified certificate carry `tls.client_cert`, the SHA-256 (lowercase hex) of the client's certificate; it is absent when no certificate was verified. The proxy's `status.tls.client_auth` shows the mode. |
-| `tls.client_ca_file` | path | `""` | PEM file of the CAs that sign client certificates; needs `tls.client_auth: optional` or `require`. The snag server opens the path, so a relative path is relative to the directory `snag up` runs in; give an absolute path. At most 4 MiB, at least one certificate, and at most 63 KiB of CA names (each CA's subject plus 2 bytes; the server sends them all in its certificate request, which TLS limits to 64 KiB); must be a regular file or a symbolic link to one (a FIFO, device or socket is refused, and on Unix the file is opened without waiting on a FIFO). Read when the proxy is built; a file snag cannot load stops the proxy from starting with an error that names the field and the path, never the file's contents (`proxy web: tls.client_ca_file: open <path>: no such file or directory`, `proxy web: tls.client_ca_file: <path>: not a regular file`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. After editing `client_ca_file`, re-apply the config (`snag import`, `PUT /v1/config`) or restart: every config write through the API or CLI (an import, or adding, changing or removing a proxy, rule, mock route, capture or scenario, or the `retry_after` block) compares the file's identity (device and inode on Unix, size and modification time) with the one read at build time and rebuilds the proxy when it differs, which closes the proxy's open connections after 2 seconds and invalidates its earlier TLS sessions. Without such a write nothing happens; `snag reset`, panic on or off (also when its time runs out), starting or stopping a scenario or moving it to its next step, `snag mock reset`, `snag mock reload`, `snag capture clear` and a rule expiring do not look at the file (they neither pick up an edit nor fail while it is missing). A rewrite that keeps the inode, the size and the modification time (a copy that preserves the source file's time, or a tool that sets fixed times) is not noticed, and neither is a change of permissions alone; writing a new file and renaming it over the old one is noticed unless the file system gives the new file the old one's inode number, size and modification time (possible after two replacements between re-applies with a tool that sets fixed times). While the file is missing, or replaced by one snag cannot load, every config write that keeps a proxy naming it enabled fails with that error (the API answers 409), a rule write included; restore the file, or disable or remove every proxy that names it in one change (`snag import` or `PUT /v1/config`), since `snag proxy disable` changes one proxy at a time and each change fails while another enabled proxy still names the file. The running proxy keeps the CAs it loaded. |
+| `tls.client_auth` | string | `none` with `tls.client: terminate` or `pg.client_tls: terminate`, else `""` | `http` and `grpc` proxies with `tls.client: terminate`, and `pg` proxies with `pg.client_tls: terminate` (`redis`, `mysql` and `tcp` proxies refuse `optional` and `require`). `none`: no client certificate is asked for. `optional`: snag asks for a client certificate; a client that sends none is served, one that sends a certificate is served only if it is valid. `require`: every client must send a valid certificate. On a `pg` proxy, `optional` and `require` also refuse a client that starts its session without TLS (`FATAL 28000`; see [Postgres client TLS](#postgres-client-tls)). Valid means signed by a CA in `tls.client_ca_file`, not expired, and with the `clientAuth` extended key usage (or no extended key usage at all); Go's TLS library checks it, snag adds no checks of its own. `optional` and `require` need `tls.client_ca_file`. A refused client gets a TLS alert, and snag logs one `error` event, `client TLS handshake failed: client certificate required` (no certificate under `require`) or `client certificate not trusted` (a certificate that does not verify against `tls.client_ca_file`: signed by another CA, expired, or without the `clientAuth` usage); other refusals, such as a certificate sent without its private key or one that cannot be parsed, are `other`. The events of a connection with a verified certificate carry `tls.client_cert`, the SHA-256 (lowercase hex) of the client's certificate; it is absent when no certificate was verified. The proxy's `status.tls.client_auth` shows the mode. |
+| `tls.client_ca_file` | path | `""` | PEM file of the CAs that sign client certificates (`http`, `grpc` and `pg` proxies that terminate client TLS); needs `tls.client_auth: optional` or `require`. The snag server opens the path, so a relative path is relative to the directory `snag up` runs in; give an absolute path. At most 4 MiB, at least one certificate, and at most 63 KiB of CA names (each CA's subject plus 2 bytes; the server sends them all in its certificate request, which TLS limits to 64 KiB); must be a regular file or a symbolic link to one (a FIFO, device or socket is refused, and on Unix the file is opened without waiting on a FIFO). Read when the proxy is built; a file snag cannot load stops the proxy from starting with an error that names the field and the path, never the file's contents (`proxy web: tls.client_ca_file: open <path>: no such file or directory`, `proxy web: tls.client_ca_file: <path>: not a regular file`), so `snag up` exits 1 and an API change is refused with 409, leaving everything as it was. After editing `client_ca_file`, re-apply the config (`snag import`, `PUT /v1/config`) or restart: every config write through the API or CLI (an import, or adding, changing or removing a proxy, rule, mock route, capture or scenario, or the `retry_after` block) compares the file's identity (device and inode on Unix, size and modification time) with the one read at build time and rebuilds the proxy when it differs, which closes the proxy's open connections after 2 seconds and invalidates its earlier TLS sessions. Without such a write nothing happens; `snag reset`, panic on or off (also when its time runs out), starting or stopping a scenario or moving it to its next step, `snag mock reset`, `snag mock reload`, `snag capture clear` and a rule expiring do not look at the file (they neither pick up an edit nor fail while it is missing). A rewrite that keeps the inode, the size and the modification time (a copy that preserves the source file's time, or a tool that sets fixed times) is not noticed, and neither is a change of permissions alone; writing a new file and renaming it over the old one is noticed unless the file system gives the new file the old one's inode number, size and modification time (possible after two replacements between re-applies with a tool that sets fixed times). While the file is missing, or replaced by one snag cannot load, every config write that keeps a proxy naming it enabled fails with that error (the API answers 409), a rule write included; restore the file, or disable or remove every proxy that names it in one change (`snag import` or `PUT /v1/config`), since `snag proxy disable` changes one proxy at a time and each change fails while another enabled proxy still names the file. The running proxy keeps the CAs it loaded. |
 | `mock` | object | absent | `http` proxies only: routes the proxy answers itself instead of forwarding. See [mock](#mock). |
 | `pg.client_tls` | string | `deny` | `pg` proxies only: `deny`, `passthrough` or `terminate`. See [Postgres client TLS](#postgres-client-tls). |
 | `mysql.client_tls` | string | `deny` | `mysql` proxies only. `deny`: the server's greeting is passed on without the TLS capability, so the session is plaintext between client and snag and statements can be inspected; a client that asks for TLS anyway is refused. `passthrough`: relay the client's TLS untouched; only connection-level actions can apply. |
@@ -214,9 +214,11 @@ Validation:
   PEM file of the CAs that sign client certificates)`), and
   `tls.client_ca_file` needs one of them (`tls.client_ca_file: needs
   client_auth: optional or require`). On a proxy that does not terminate
-  client TLS both are `only valid with tls.client: terminate`; on `pg`,
-  `redis`, `mysql` and `tcp` proxies, also ones that terminate, both are
-  `client certificates are checked only on http and grpc proxies`.
+  client TLS both are `only valid with tls.client: terminate` (on `pg`:
+  `only valid with pg.client_tls: terminate`, or `cannot be combined with
+  pg.client_tls: passthrough`); on `redis`, `mysql` and `tcp` proxies,
+  also ones that terminate, both are `client certificates are checked
+  only on http, grpc and pg proxies`.
 - `pg` is only valid on `protocol: pg`. `pg.client_tls: passthrough` cannot
   be combined with `tls.upstream: true`.
 - `mysql` is only valid on `protocol: mysql`. `mysql.client_tls:
@@ -267,18 +269,19 @@ with an SSLRequest or, as PostgreSQL 17 clients do with
 |---|---|---|---|---|
 | `deny` (default) | answered "no" (`N`): the client continues in plaintext, or fails if it requires TLS | refused: `FATAL 08P01 invalid startup packet length` in plaintext, then a close, so the client reports a failed TLS handshake | plaintext | inspected; every action applies |
 | `passthrough` | relayed with the rest of the connection, byte for byte, so the client and the server negotiate TLS end to end | relayed byte for byte | relayed byte for byte | not inspected; only connection-level actions apply. Cannot be combined with `tls.upstream` |
-| `terminate` | answered "yes" (`S`); snag runs the TLS handshake with a certificate for `tls.cert_names` from its local CA and reads the session decrypted | snag runs the TLS handshake at once, as after `S`; the client must offer ALPN `postgresql` | plaintext, as with `deny` | inspected; every action applies |
+| `terminate` | answered "yes" (`S`); snag runs the TLS handshake with a certificate for `tls.cert_names` from its local CA and reads the session decrypted | snag runs the TLS handshake at once, as after `S`; the client must offer ALPN `postgresql` | plaintext, as with `deny`; refused when the proxy checks client certificates | inspected; every action applies |
 
 `terminate` needs `tls.cert_names` and a local CA (see `tls.client` above
 for how the CA is read and the certificate made; the proxy's
 `status.tls` shows its certificate). It does not force TLS: a client that
-never asks for it gets a plaintext session on the same proxy. With
-`terminate`:
+never asks for it gets a plaintext session on the same proxy, unless
+the proxy checks client certificates (see [Client certificates on
+Postgres](#client-certificates-on-postgres) below). With `terminate`:
 
 - A GSSENCRequest is still answered "no". A second SSLRequest or a
   GSSENCRequest inside TLS gets `FATAL 08P01 encryption already
-  negotiated`. A CancelRequest is forwarded to the server, sent in
-  plaintext or inside TLS.
+  negotiated`. A CancelRequest (with a 4 to 256 byte secret key) is
+  forwarded to the server, sent in plaintext or inside TLS.
 - Bytes that arrive together with the SSLRequest get `FATAL 08P01
   received unencrypted data after encryption request` and no handshake,
   as PostgreSQL does; bytes that arrive after it are taken as the start
@@ -314,7 +317,8 @@ never asks for it gets a plaintext session on the same proxy. With
   direct TLS, and libpq 17 was not tested.
 - Every statement event (`pass` or `fault`), startup `fault` and `error`
   event of a TLS session carries `tls` (`version`, `alpn` when the
-  client offered `postgresql`, `sni` when it sent one); `conn_open`,
+  client offered `postgresql`, `sni` when it sent one, `client_cert`
+  for a verified client certificate); `conn_open`,
   `conn_close`, connection-level faults and the events of plaintext
   sessions have none. A failed handshake gives one `error` event,
   `client TLS handshake failed: <reason>`, and the client gets no
@@ -327,8 +331,9 @@ never asks for it gets a plaintext session on the same proxy. With
 - `tls.upstream` is independent: with it, snag also reaches the server
   over TLS.
 
-How libpq's `sslmode` behaves against a `terminate` proxy (tested with
-psql 16):
+How libpq's `sslmode` behaves against a `terminate` proxy without
+client certificates (tested with psql 16; with them, see [Client
+certificates on Postgres](#client-certificates-on-postgres)):
 
 | `sslmode` | Result |
 |---|---|
@@ -375,8 +380,50 @@ was offered, the SQLSTATE of an error before `AuthenticationOk`.
 Nothing else in authentication is read: no password, and no SASL data
 in either direction.
 
-Client certificates (`tls.client_auth: optional` or `require`,
-`tls.client_ca_file`) are not supported yet and are refused.
+#### Client certificates on Postgres
+
+A `pg` proxy with `client_tls: terminate` checks client certificates
+with `tls.client_auth: optional` or `require` and `tls.client_ca_file`,
+as an `http` or `grpc` proxy does (see `tls.client_auth` above): a
+missing or untrusted certificate fails the TLS handshake with one
+`error` event, `client TLS handshake failed: client certificate
+required` or `client certificate not trusted`. A client that starts
+with TLS (direct TLS, `sslnegotiation=direct`) gets the same check in
+its handshake. Because a `terminate`
+proxy otherwise also serves clients that never ask for TLS, these two
+modes also refuse a StartupMessage sent without TLS: the client gets
+`FATAL 28000 snag: this proxy requires TLS (it checks client certificates)`
+and a close, snag logs one `error` event (`client TLS required:
+plaintext startup refused`, without `tls`), and the server is never
+dialed. So skipping the SSLRequest cannot skip the certificate check.
+This holds for `optional` too: there a client without a certificate is
+served, but only inside TLS. A GSSENCRequest is still answered "no",
+and a plaintext StartupMessage after it is refused the same way. A
+CancelRequest sent in plaintext is still forwarded, as PostgreSQL
+does: it carries only the backend key the client learned inside its
+TLS session. On a `deny` or `terminate` `pg` proxy, a packet with the
+CancelRequest code whose secret key is not 4 to 256 bytes long gets
+`FATAL 08P01 invalid cancel request` and nothing is forwarded (a
+`passthrough` proxy relays it unchanged).
+
+With psql (tested with psql 16), pass the certificate and its key
+(keep the key file at mode 0600):
+
+```sh
+psql "host=localhost port=15432 user=app dbname=app sslmode=verify-full sslrootcert=$HOME/.local/state/snag/ca/root.pem sslcert=client.crt sslkey=client.key"
+```
+
+| Client | Result |
+|---|---|
+| `sslmode=disable` | `FATAL:  snag: this proxy requires TLS (it checks client certificates)` |
+| `sslmode=allow` | refused once in plaintext (one `error` event), then libpq connects again with TLS |
+| no `sslcert` under `require` | over TLS 1.3 (the default) `SSL error: tlsv13 alert certificate required`; over TLS 1.2 `SSL error: sslv3 alert handshake failure` |
+| a certificate from another CA | `SSL error: tlsv1 alert unknown ca` |
+
+Over TLS 1.2 a refused certificate (missing or not trusted) fails the
+handshake itself, so with `sslmode=prefer` (psql's default) libpq then
+retries in plaintext and also gets the `FATAL 28000` refusal (two `error`
+events); over TLS 1.3 there is no retry.
 
 ## mock
 

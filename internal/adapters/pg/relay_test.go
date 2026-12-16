@@ -251,7 +251,7 @@ func TestCancelRequestForwarded(t *testing.T) {
 		got <- b
 	})
 	addr, _ := startRelay(t, up, nil, Options{})
-	for _, keyLen := range []int{4, 32} {
+	for _, keyLen := range []int{4, 32, 256} {
 		rest := make([]byte, 4+keyLen)
 		binary.BigEndian.PutUint32(rest, 4242)
 		for i := range keyLen {

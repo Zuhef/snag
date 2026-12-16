@@ -79,7 +79,7 @@ const (
 	// inspected. A client that starts the connection with a ClientHello
 	// (direct TLS) gets the same, and must negotiate ALPN "postgresql". A
 	// client that does not ask for TLS continues in plaintext, as in
-	// ClientTLSDeny.
+	// ClientTLSDeny, unless Options.RequireClientTLS.
 	ClientTLSTerminate
 )
 
@@ -98,6 +98,11 @@ type Options struct {
 	// a config, SSLRequest is answered with 'N' and a direct ClientHello
 	// gets FATAL 08P01, as in ClientTLSDeny.
 	ClientTLSConfig *tls.Config
+	// RequireClientTLS refuses a StartupMessage that does not come inside
+	// TLS with FATAL 28000 and ErrClientTLSRequired, so a client
+	// certificate check in ClientTLSConfig cannot be skipped by not
+	// asking for TLS. A plaintext CancelRequest is still forwarded.
+	RequireClientTLS bool
 	// OnClientTLS, when set, is called with the connection ID once a
 	// client's TLS handshake completed, before its StartupMessage is read.
 	OnClientTLS func(connID uint64, cs tls.ConnectionState)
@@ -414,9 +419,18 @@ func (r *Relay) readStartup(ctx context.Context, id uint64, raw net.Conn, cl *cl
 				return nil, "", "", err
 			}
 		case code == codeCancelRequest:
+			// Code, process ID and a 4 to 256 byte secret key (protocol 3.2).
+			if len(body) < 12 || len(body) > 8+256 {
+				sendFatal(cw, client, ErrorSpec{SQLState: sqlstateProtocolViolation, Message: "invalid cancel request"})
+				return nil, "", "", errors.New("pg: invalid cancel request")
+			}
 			r.forwardCancel(ctx, body)
 			return nil, "", "", nil
 		case code>>protocolMajorShift == supportedMajorProto:
+			if r.opts.RequireClientTLS && !cl.tls {
+				sendFatal(cw, client, ErrorSpec{SQLState: sqlstateClientTLSRequired, Message: "snag: this proxy requires TLS (it checks client certificates)"})
+				return nil, "", "", ErrClientTLSRequired
+			}
 			user, database = startupParams(body[4:])
 			return body, user, database, nil
 		default:
@@ -480,6 +494,14 @@ func (c *replayConn) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
+
+// ErrClientTLSRequired is returned for a plaintext StartupMessage refused
+// under Options.RequireClientTLS; the client got FATAL 28000.
+var ErrClientTLSRequired = errors.New("pg: plaintext startup refused: client TLS required")
+
+// sqlstateClientTLSRequired (invalid_authorization_specification) is what
+// PostgreSQL sends when pg_hba.conf allows only TLS connections.
+const sqlstateClientTLSRequired = "28000"
 
 // errClientTLS stands for a TLS failure on the client leg after the
 // handshake; the TLS library's text must not reach events or logs.

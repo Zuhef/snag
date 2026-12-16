@@ -786,7 +786,8 @@ right away (direct TLS, PostgreSQL 17's `sslnegotiation=direct`) is
 terminated the same way; it must offer ALPN `postgresql`, as with
 PostgreSQL. Clients that do not ask for TLS
 keep working in plaintext on the same proxy (but see the SCRAM note
-below with `tls.upstream`). With psql, after
+below with `tls.upstream`), unless it checks client certificates (see
+[Client certificates](#client-certificates-mtls)). With psql, after
 `snag cert export -o snag-ca.pem`:
 
 ```
@@ -897,8 +898,8 @@ at snag](#pointing-an-application-at-snag). You create that CA once
 that lives only in memory (see [Ephemeral CA](#ephemeral-ca)); snag
 never creates a persistent CA by itself and never installs one
 anywhere. Upstream TLS (`tls.upstream`) is independent: either leg,
-both or neither can use TLS. An `http` or `grpc` proxy that terminates
-TLS can also ask clients for certificates (mTLS); see [Client
+both or neither can use TLS. An `http`, `grpc` or `pg` proxy that
+terminates TLS can also ask clients for certificates (mTLS); see [Client
 certificates](#client-certificates-mtls) below.
 
 Quick start:
@@ -1002,8 +1003,8 @@ rules:
 
 **Events.** Every `pass` and `fault` event of a request, Redis command or
 Postgres statement over TLS carries `tls` (`version`, `alpn`, `sni`, and
-`client_cert` for a verified client certificate on `http` and `grpc`
-proxies). A failed handshake is one `error` event with a fixed class
+`client_cert` for a verified client certificate on `http`, `grpc` and
+`pg` proxies). A failed handshake is one `error` event with a fixed class
 instead of the TLS library's text, for example `client TLS handshake
 failed: client rejected the certificate (does it trust the snag CA?)
 (sni=localhost)` for a client that does not trust the root; a connection
@@ -1026,7 +1027,7 @@ has the timings, including those of `bandwidth`.
 
 ### Client certificates (mTLS)
 
-A terminating `http` or `grpc` proxy can also check client
+A terminating `http`, `grpc` or `pg` proxy can also check client
 certificates. Give it the CAs that sign them in `client_ca_file`, a PEM
 file, and choose `client_auth`:
 
@@ -1072,6 +1073,35 @@ of a connection with a verified certificate carry `tls.client_cert`, the
 SHA-256 of the client's certificate, and the proxy's `status.tls` shows
 `client_auth`. On the command line, `snag proxy add` takes
 `--tls-client-auth` and `--tls-client-ca-file`.
+
+On a `pg` proxy the same fields go next to `pg: { client_tls: terminate }`,
+and psql sends its certificate with `sslcert` and `sslkey` (keep the
+key file at mode 0600):
+
+```yaml
+proxies:
+  - name: db
+    protocol: pg
+    listen: 127.0.0.1:15432
+    upstream: 127.0.0.1:5432
+    pg: { client_tls: terminate }
+    tls:
+      cert_names: [localhost]
+      client_auth: require
+      client_ca_file: /path/to/client-ca.pem
+```
+
+```sh
+psql "host=localhost port=15432 sslmode=verify-full sslrootcert=$HOME/.local/state/snag/ca/root.pem sslcert=client.crt sslkey=client.key"
+```
+
+Such a proxy, under `optional` too, refuses a client that starts
+without TLS, so the check cannot be skipped by not asking for TLS:
+`sslmode=disable` gets `FATAL:  snag: this proxy requires TLS (it
+checks client certificates)`, and snag logs one `error` event,
+`client TLS required: plaintext startup refused`. A plaintext
+CancelRequest is still forwarded. See
+[CONFIG.md](docs/CONFIG.md#client-certificates-on-postgres).
 
 snag reads `client_ca_file` when the proxy is built; the snag server
 opens the path, so give an absolute one. After editing it, re-apply the
@@ -2347,16 +2377,22 @@ hosts, so its control API is locked to the local user by default.
     With direct TLS the bytes snag holds before the handshake are the
     client's own ClientHello, which goes to the handshake; anything that
     follows it is read only as TLS.
-  - On `http` and `grpc` proxies, client certificates
+  - On `http`, `grpc` and `pg` proxies, client certificates
     (`tls.client_auth: optional` or `require`) are checked by Go's TLS
     library alone: `require` uses `RequireAndVerifyClientCert` and
     `optional` uses `VerifyClientCertIfGiven`, against the CAs in
     `tls.client_ca_file` only (never the system roots). Go also checks
     the `clientAuth` extended key usage and the validity period. snag
     adds no verification code of its own: no custom
-    `VerifyPeerCertificate` or `VerifyConnection`. On these proxies every
-    connection goes through the handshake, so no request reaches the
-    rules or the upstream without the check. Edits to `client_ca_file`
+    `VerifyPeerCertificate` or `VerifyConnection`. On `http` and `grpc`
+    proxies every connection goes through the handshake, so no request
+    reaches the rules or the upstream without the check. A `pg` proxy
+    also accepts clients that never ask for TLS, so with `client_auth`
+    `optional` or `require` it refuses a StartupMessage sent without TLS
+    (`FATAL 28000`, before the server is dialed): skipping the SSL
+    request cannot skip the check. A plaintext CancelRequest is still
+    forwarded, as PostgreSQL does; it carries only the backend key the
+    client learned inside its TLS session. Edits to `client_ca_file`
     take effect at the next config write through the API or CLI
     (re-importing the same config is enough) or at restart: snag compares
     the file's identity and rebuilds the proxy when it changed.
@@ -2366,8 +2402,8 @@ hosts, so its control API is locked to the local user by default.
     rule expiring do not look at the file, so they neither pick up an
     edit nor fail while the file is missing. The rebuilt proxy has new
     session-ticket keys, so a client cannot resume a TLS session from
-    before the rebuild to skip the new check. Other protocols refuse
-    client certificates for now.
+    before the rebuild to skip the new check. `redis`, `mysql` and `tcp`
+    proxies refuse client certificates.
   - `tls.client_ca_file` is read without blocking (a FIFO is refused
     rather than waited on), must be a regular file of at most 4 MiB, and
     the names of its CAs must fit in one TLS certificate request
@@ -2893,8 +2929,8 @@ loopback API instead.
   fixed `seed` reproduces which bytes a connection action hits but not
   which TLS record they belong to.
 - Client certificates (`tls.client_auth: optional` or `require`) are
-  checked on `http` and `grpc` proxies only for now; proxies of every
-  other protocol (`pg`, `redis`, `mysql`, `tcp`) refuse them.
+  checked on `http`, `grpc` and `pg` proxies only; `redis`, `mysql` and
+  `tcp` proxies refuse them.
 - Edits to `tls.client_ca_file` take effect at the next config write
   through the API or CLI (re-importing the same config with `snag
   import` or `PUT /v1/config` is enough) or at restart, never by
@@ -3023,9 +3059,6 @@ loopback API instead.
   `FATAL 08P01 invalid startup packet length` and closes, so the client
   reports a failed TLS handshake. Direct TLS was tested with pgx and
   Go's TLS client; libpq 17 was not tested.
-- Client certificates are not supported yet on `pg` proxies that
-  terminate TLS (`tls.client_auth: optional` or `require`,
-  `tls.client_ca_file` are refused).
 
 **Redis**
 
