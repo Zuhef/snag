@@ -5,7 +5,12 @@
 // connection) of a statement containing "snag_every2".
 //
 // Connection settings come from SNAG_PG_HOST, SNAG_PG_PORT, SNAG_PG_USER,
-// SNAG_PG_PASSWORD and SNAG_PG_DB. Exits 0 when every check passes.
+// SNAG_PG_PASSWORD and SNAG_PG_DB. SNAG_PG_PARAMS, a URL query string,
+// is appended to the JDBC URL, whose parameters override the properties
+// set below (for example ssl=true&sslmode=verify-full&sslrootcert=FILE).
+// With SNAG_PG_CHECK=login the program only logs in and runs SELECT 1.
+// Both are set by the TLS driver test; leave them unset when running the
+// plaintext checks. Exits 0 when every check passes.
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -25,6 +30,10 @@ public class Check {
     static Connection connect(String queryMode) throws SQLException {
         String url = "jdbc:postgresql://" + System.getenv("SNAG_PG_HOST") + ":" + System.getenv("SNAG_PG_PORT")
                 + "/" + System.getenv("SNAG_PG_DB");
+        String extra = System.getenv("SNAG_PG_PARAMS");
+        if (extra != null && !extra.isEmpty()) {
+            url += "?" + extra;
+        }
         Properties p = new Properties();
         p.setProperty("user", System.getenv("SNAG_PG_USER"));
         p.setProperty("password", System.getenv("SNAG_PG_PASSWORD"));
@@ -154,6 +163,13 @@ public class Check {
     }
 
     public static void main(String[] args) throws Exception {
+        if ("login".equals(System.getenv("SNAG_PG_CHECK"))) {
+            try (Connection c = connect("extended")) {
+                check(scalar(c, "SELECT 1") == 1, "login: SELECT 1");
+            }
+            System.out.println("pgjdbc " + org.postgresql.util.DriverInfo.DRIVER_VERSION + " login OK");
+            return;
+        }
         try (Connection c = connect("extended"); Statement st = c.createStatement()) {
             st.execute("CREATE TABLE IF NOT EXISTS " + TABLE + " (v int)");
         }

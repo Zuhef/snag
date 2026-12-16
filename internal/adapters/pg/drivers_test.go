@@ -142,7 +142,8 @@ func TestDrivers(t *testing.T) {
 		host, port, _ := net.SplitHostPort(addr)
 		return append(os.Environ(),
 			"SNAG_PG_HOST="+host, "SNAG_PG_PORT="+port,
-			"SNAG_PG_USER="+e.cfg.User, "SNAG_PG_PASSWORD="+e.cfg.Password, "SNAG_PG_DB="+e.cfg.Database), st
+			"SNAG_PG_USER="+e.cfg.User, "SNAG_PG_PASSWORD="+e.cfg.Password, "SNAG_PG_DB="+e.cfg.Database,
+			"SNAG_PG_PARAMS=", "SNAG_PG_CHECK="), st
 	}
 	bothPaths := func(t *testing.T, st *substStats) {
 		t.Helper()

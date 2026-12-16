@@ -79,3 +79,18 @@ func TestSkillContentIsCopy(t *testing.T) {
 		t.Fatal("Content returned shared bytes")
 	}
 }
+
+// The safety rules keep the local CA the user's decision, name every
+// setting that makes a proxy terminate client TLS and both ways to get a
+// CA, and the Go test section names the module's option and accessor.
+func TestSkillCARule(t *testing.T) {
+	c := strings.Join(strings.Fields(string(Content())), " ")
+	for _, want := range []string{"`snag cert init`, which only the user runs", "Never create or trust one on the user's behalf, and never replace it",
+		"`--ephemeral-ca` on `snag run` or `snag up`", "`snag run --ephemeral-ca`", "`SNAG_CA_CERT` names a file holding its root certificate",
+		"`tls.client: terminate`", "`pg.client_tls: terminate`", "`mysql.client_tls: terminate`",
+		"terminates client TLS `snagtc.WithClientTLS`", "`CACertPool(ctx)`"} {
+		if !strings.Contains(c, want) {
+			t.Errorf("SKILL.md lacks %q", want)
+		}
+	}
+}

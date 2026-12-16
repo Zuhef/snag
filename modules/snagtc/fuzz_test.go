@@ -1,6 +1,8 @@
 package snagtc
 
 import (
+	"bytes"
+	"encoding/binary"
 	"path"
 	"strings"
 	"testing"
@@ -61,6 +63,61 @@ func FuzzAssetName(f *testing.F) {
 		}
 		if j := path.Join(AssetDir, name); !strings.HasPrefix(j, AssetDir+"/") || j != AssetDir+"/"+name {
 			t.Fatalf("%q joins to %q", name, j)
+		}
+	})
+}
+
+func FuzzCAFingerprint(f *testing.F) {
+	fp := strings.Repeat("0123456789abcdef", 4)
+	for _, s := range []string{
+		caRecordLine(fp),
+		"x\n" + caRecordLine(fp) + caRecordLine(strings.Repeat("f", 64)),
+		`time=x level=INFO msg="local CA loaded" sha256=` + fp + "\r\n",
+		`time=x level=INFO msg="local CA loaded" sha256=` + fp + "0\n",
+		`time=x level=INFO msg="local CA loaded" sha256=` + strings.ToUpper(fp) + "\n",
+		`time=x level=INFO msg="r" a="x msg=\"local CA loaded\" sha256=` + fp + `"`,
+		"",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		got, ok := caFingerprint(text)
+		if !ok {
+			if got != "" {
+				t.Fatalf("no record but %q", got)
+			}
+			return
+		}
+		if len(got) != 64 || strings.Trim(got, "0123456789abcdef") != "" {
+			t.Fatalf("fingerprint %q", got)
+		}
+		if !strings.Contains(text, `msg="local CA loaded" sha256=`+got) {
+			t.Fatalf("%q is not in the text", got)
+		}
+	})
+}
+
+func FuzzReadLog(f *testing.F) {
+	for _, s := range [][]byte{
+		frames(1, "a\n"),
+		append(frames(2, "b\n"), 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 'c'),
+		append(frames(1, "cut"), 2, 0, 0),
+		frames(3, "daemon error"),
+		[]byte("time=x level=INFO msg=unframed\n"),
+		{},
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		cr := &countingReader{r: bytes.NewReader(b)}
+		text, err := readLog(cr)
+		if cr.n > logTailRead || len(text) > cr.n {
+			t.Fatalf("read %d bytes, kept %d", cr.n, len(text))
+		}
+		if err == nil && len(b) <= logTailRead && len(b) >= 8 && b[0] <= 2 && b[1]|b[2]|b[3] == 0 {
+			if size := int(binary.BigEndian.Uint32(b[4:8])); size <= len(b)-8 && !strings.HasPrefix(text, string(b[8:8+size])) {
+				t.Fatalf("text %q lost the first frame", text)
+			}
 		}
 	})
 }

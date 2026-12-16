@@ -13,10 +13,12 @@
 // and state directory, opens the printed Dashboard URL in Chromium and
 // drives every screen. It fails on any CSP violation, console error,
 // page error, failed same-origin request or unexpected HTTP error status.
+// After a pass it runs securecookie.cjs (HTTPS proxy cookies against the
+// dashboard session) and exits with its status.
 'use strict';
 
 const { chromium } = require('playwright');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
@@ -1478,6 +1480,40 @@ async function main() {
   await nav.getByText('secure', { exact: true }).waitFor({ state: 'hidden' });
   log('terminating proxy edit ok');
 
+  // Postgres and MySQL proxies that terminate client TLS: a dialog save
+  // that changes only the upstream writes every other field back as
+  // stored. Both proxies are disabled, like "secure", so this checks the
+  // stored config only: the client CA file (a root made by "snag cert
+  // init" in a separate state directory) is stored, never opened.
+  const caState = path.join(tmp, 'ca-state');
+  const caInit = spawnSync(SNAG_BIN, ['cert', 'init'], { env: { ...env, XDG_STATE_HOME: caState }, encoding: 'utf8' });
+  assert(caInit.status === 0, `snag cert init: ${caInit.stderr}`);
+  const clientCA = path.join(caState, 'snag', 'ca', 'root.pem');
+  const certNames = ['localhost', '127.0.0.1'];
+  for (const [pname, extra] of [
+    ['pgtls', { protocol: 'pg', pg: { client_tls: 'terminate' }, tls: { cert_names: certNames, client_auth: 'require', client_ca_file: clientCA } }],
+    ['mytls', { protocol: 'mysql', mysql: { client_tls: 'terminate' }, tls: { upstream: true, cert_names: certNames } }],
+  ]) {
+    await api('POST', '/v1/proxies', { name: pname, listen: `127.0.0.1:${await freePort()}`, upstream: '127.0.0.1:1', enabled: false, ...extra });
+    const before = await cfgProxy(pname);
+    assert(
+      require('node:util').isDeepStrictEqual(before.tls, { ...extra.tls, ...(extra.tls.client_auth ? {} : { client_auth: 'none' }) }) &&
+        require('node:util').isDeepStrictEqual(before[extra.protocol], { client_tls: 'terminate' }),
+      `${pname} stored: ${JSON.stringify(before)}`,
+    );
+    await nav.getByText(pname, { exact: true }).click();
+    await page.getByRole('button', { name: 'Edit proxy' }).click();
+    const tDlg = page.getByRole('dialog', { name: `Edit proxy ${pname}` });
+    await tDlg.getByLabel('Upstream', { exact: true }).fill('127.0.0.1:2');
+    await tDlg.getByRole('button', { name: 'Save proxy' }).click();
+    await tDlg.waitFor({ state: 'hidden' });
+    const after = await cfgProxy(pname);
+    assert(require('node:util').isDeepStrictEqual(after, { ...before, upstream: '127.0.0.1:2' }), `${pname} after a dialog save:\n${JSON.stringify(after)}\nwant:\n${JSON.stringify({ ...before, upstream: '127.0.0.1:2' })}`);
+    await api('DELETE', `/v1/proxies/${pname}`);
+    await nav.getByText(pname, { exact: true }).waitFor({ state: 'hidden' });
+  }
+  log('pg and mysql terminating proxy edits keep client_tls and the TLS fields');
+
   // 13. Delete a rule with confirmation; reset.
   await nav.getByText('web', { exact: true }).click();
   await page.getByRole('button', { name: 'Delete rule e2e-delay' }).click();
@@ -1573,7 +1609,7 @@ async function main() {
 
 main()
   .then(() => cleanup())
-  .then(() => process.exit(0))
+  .then(() => process.exit(spawnSync(process.execPath, [path.join(__dirname, 'securecookie.cjs')], { stdio: 'inherit' }).status ?? 1))
   .catch(async (e) => {
     console.error('[e2e] FAIL:', e && e.stack ? e.stack : e);
     if (snagDiag) console.error('[e2e] snag process:', snagDiag());

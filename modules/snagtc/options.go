@@ -37,6 +37,8 @@ type options struct {
 	startupTimeout   time.Duration
 	clientTimeout    time.Duration
 	maxResponseBytes int64
+	clientTLS        bool     // WithClientTLS
+	caPermits        []string // WithClientTLS, in call order
 }
 
 // defaultConfig is the config used without WithConfig*: no proxies.
@@ -188,6 +190,61 @@ func WithToken(token string) Option {
 			return fmt.Errorf("snagtc: WithToken: %w", err)
 		}
 		o.token = token
+		return nil
+	}
+}
+
+// WithClientTLS runs snag with --ephemeral-ca: a new local CA, held in
+// memory for the life of the container (its key is never written), signs
+// the certificates of proxies with tls.client: terminate (pg.client_tls or
+// mysql.client_tls: terminate on pg and mysql proxies). CACertPool returns
+// its root for the test's TLS clients. A config with such a proxy needs
+// this option, unless a StateDir volume holds a local CA created by the
+// image's own user, for example with
+// "docker run --rm -v VOL:/var/lib/snag <image> cert init"; CACertPool
+// does not apply then: read the root with Client().CA and CertPoolExpect
+// with the fingerprint cert init printed. The option does not change
+// the returned client: the control API stays plain HTTP, and the TLS is
+// that of the proxies' clients.
+//
+// The CA permits localhost, 127.0.0.0/8 and ::1/128; each permit adds one
+// --ca-permit, in call order, after the other flags. Without
+// --ca-allow-real-names, which the module never passes, snag accepts only
+// names under localhost, test, example and invalid and loopback ranges,
+// and refuses the rest at start: Run then fails with the container's log
+// (whose advice to pass --ca-allow-real-names does not apply here).
+// The module itself refuses an empty permit, one longer than 253 bytes or
+// starting with '-', characters other than letters, digits, '.', '-', ':'
+// and '/', and more than 32 permits over all calls. Calling it again adds
+// permits.
+//
+// A proxy's certificate names are its tls.cert_names. A test reaches the
+// proxy through its mapped port on 127.0.0.1, so list
+// [localhost, 127.0.0.1] and dial either name. A client in the Docker
+// network verifies snag by a network alias under test, such as
+// snag.test: pass network.WithNetwork([]string{"snag.test"}, nw) and
+// WithClientTLS("snag.test"), and list that name too (a single label such
+// as "snag" cannot be permitted). In gateway mode, and in remote mode
+// unless the Docker host is a name under localhost, test, example or
+// invalid that is permitted and listed, the address the test dials (the
+// bridge gateway or the Docker host) is not a certificate name: set
+// tls.Config.ServerName to "localhost" to verify the certificate against
+// a listed name. In those modes the API token and the root fetched by
+// CACertPool cross the network in clear text, so anyone on that path can
+// already reconfigure snag: treat the whole setup as untrusted, whatever
+// the certificates verify.
+func WithClientTLS(permit ...string) Option {
+	return func(o *options) error {
+		for _, p := range permit {
+			if err := checkPermit(p); err != nil {
+				return fmt.Errorf("snagtc: WithClientTLS: %w", err)
+			}
+		}
+		if len(o.caPermits)+len(permit) > maxCAPermits {
+			return fmt.Errorf("snagtc: WithClientTLS: at most %d permits", maxCAPermits)
+		}
+		o.clientTLS = true
+		o.caPermits = append(o.caPermits, permit...)
 		return nil
 	}
 }

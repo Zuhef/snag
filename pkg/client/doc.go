@@ -62,7 +62,7 @@
 //	}
 //	return s.Err()
 //
-// # HTTPS proxies
+// # Proxies that terminate client TLS
 //
 // An http, grpc or redis proxy whose TLS.Client is ClientTLSTerminate, a
 // pg proxy whose PG.ClientTLS is ClientTLSTerminate, or a mysql proxy

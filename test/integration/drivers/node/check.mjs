@@ -5,14 +5,19 @@
 // connection) of a statement containing "snag_every2".
 //
 // Connection settings come from SNAG_PG_HOST, SNAG_PG_PORT, SNAG_PG_USER,
-// SNAG_PG_PASSWORD and SNAG_PG_DB. Exits 0 when every check passes.
+// SNAG_PG_PASSWORD and SNAG_PG_DB. SNAG_PG_PARAMS, a URL query string, adds
+// connection-string parameters (sslmode, sslrootcert, sslcert, sslkey,
+// sslnegotiation, uselibpqcompat) and enableChannelBinding=true. With
+// SNAG_PG_CHECK=login the script only logs in and runs SELECT 1. Both are
+// set by the TLS driver test; leave them unset when running the plaintext
+// checks. Exits 0 when every check passes.
 
 import pg from "pg";
 
 const TABLE = "snag_drv_node";
 
 function config() {
-  return {
+  const c = {
     host: process.env.SNAG_PG_HOST,
     port: Number(process.env.SNAG_PG_PORT),
     user: process.env.SNAG_PG_USER,
@@ -23,6 +28,15 @@ function config() {
     statement_timeout: 20000,
     query_timeout: 30000,
   };
+  const extra = new URLSearchParams(process.env.SNAG_PG_PARAMS ?? "");
+  if (extra.size === 0) return c;
+  c.enableChannelBinding = extra.get("enableChannelBinding") === "true";
+  extra.delete("enableChannelBinding");
+  // The connection string's settings replace host, port, user, password,
+  // database and ssl above, as they do for applications that use one.
+  delete c.ssl;
+  c.connectionString = `postgresql://${encodeURIComponent(c.user)}:${encodeURIComponent(c.password)}@${c.host}:${c.port}/${encodeURIComponent(c.database)}?${extra}`;
+  return c;
 }
 
 function assert(cond, what) {
@@ -110,6 +124,17 @@ async function checkPrepared() {
 }
 
 async function main() {
+  if (process.env.SNAG_PG_CHECK === "login") {
+    const c = new pg.Client(config());
+    await c.connect();
+    try {
+      assert((await scalar(c, "SELECT 1")) === 1, "login: SELECT 1");
+    } finally {
+      await c.end();
+    }
+    console.log("node-postgres login OK");
+    return;
+  }
   const setup = new pg.Client(config());
   await setup.connect();
   await setup.query(`CREATE TABLE IF NOT EXISTS ${TABLE} (v int)`);

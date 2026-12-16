@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -48,6 +49,9 @@ type fakeDocker struct {
 
 func (f *fakeDocker) runner() runner {
 	return runner{
+		logs: func(context.Context, string, string) (io.ReadCloser, error) {
+			return nil, errors.New("no logs in this fake")
+		},
 		probe: func(context.Context) (hostInputs, error) {
 			f.probes++
 			return f.in, f.probeErr

@@ -9,7 +9,7 @@ export interface TLSSpec {
   server_name?: string;
   ca_file?: string;
   insecure_skip_verify?: boolean;
-  /** "terminate": snag terminates the clients' TLS (http and grpc). */
+  /** "terminate": snag terminates the clients' TLS (http, grpc and redis; pg and mysql use client_tls). */
   client?: string;
   /** Names of the certificate served to clients. */
   cert_names?: string[];

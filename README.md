@@ -254,6 +254,19 @@ private directory with mkdtemp (`$TMPDIR/snag-e2e-shots-XXXXXX`, mode
 could create first. The run prints the directory and keeps it. It also
 starts a private `redis-server` (7.0 or later) for its `redis` proxy,
 from `PATH` or from `SNAG_REDIS_BIN`, and fails without one.
+After the dashboard pass it runs `e2e/securecookie.cjs`, which runs
+`snag cert init` in a private temporary state directory, starts two
+HTTPS `http` proxies whose upstream sets a `Secure` cookie named
+`snag_session` and a plaintext one whose upstream sets it without
+`Secure`, and checks that the dashboard at `127.0.0.1` stays signed in
+with the HTTPS proxy at `localhost`. It also asserts the current
+behaviour with the dashboard on a proxy's host (signed out at the next
+load after the upstream's cookie, signed in again by the `Dashboard:`
+URL), so a browser change there fails the run. Chromium runs with
+`--ignore-certificate-errors-spki-list` naming snag's issuing CA key
+(no trust store is changed); Node first verifies each proxy's chain
+against `root.pem`. It can run on its own:
+`SNAG_BIN=/path/to/snag node e2e/securecookie.cjs`.
 
 `bash scripts/integration.sh` runs the end-to-end tests in
 `test/integration` and the tests of `internal/...` built with the
@@ -272,7 +285,29 @@ skips when the default Python is not usable. The Postgres driver tests
 interpreter (with psycopg 3) in `SNAG_PYTHON` and the pgJDBC jar in
 `SNAG_JDBC_JAR`; by default `snag/venv/bin/python` and
 `snag/jdbc/postgresql.jar` in your cache directory (`$XDG_CACHE_HOME` or
-`~/.cache`).
+`~/.cache`), and node-postgres from `test/integration/drivers/node` (run
+`npm ci` there first). Besides the plaintext checks they run every
+driver through a relay that terminates client TLS with a certificate
+from a local CA: `sslmode=require`, `verify-full` with the CA's root
+(and a refused root of another CA), direct TLS where the installed
+driver offers it, the channel binding settings, and client certificates
+with `tls.client_auth: require` (a certificate from the client CA, none,
+one from another CA, a plaintext login, direct TLS and a key file others
+can read) and `optional` (none, a certificate from the client CA, one
+from another CA and a plaintext login). The rows with TLS between snag
+and the server (the full checks with channel binding off, and the
+channel binding rows with TLS to the server) need a test server started
+with `SNAG_PG_TLS=1 scripts/pg-test-server.sh start` and skip without
+one; the channel binding rows with a plaintext server leg and the client
+certificate rows run against either server. To install the tools:
+
+```sh
+python3 -m venv ~/.cache/snag/venv
+~/.cache/snag/venv/bin/pip install 'psycopg[binary]' redis
+mkdir -p ~/.cache/snag/jdbc
+curl -fLo ~/.cache/snag/jdbc/postgresql.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar
+(cd test/integration/drivers/node && npm ci)
+```
 
 The MySQL tests use `SNAG_TEST_MYSQL_DSN`; when it is unset,
 `scripts/integration.sh` starts and stops the mysqld of
@@ -803,16 +838,46 @@ SCRAM-SHA-256 works with `channel_binding=disable` and with the default
 `prefer` while snag reaches the server in plaintext; with
 `tls: { upstream: true }` as well, channel binding fails
 (`SCRAM channel binding check failed`), so set
-`channel_binding=disable` on the client (snag logs a warning at start
-and explains each such failure in an `error` event), and a libpq client
-that reaches snag in plaintext cannot log in at all.
-Client TLS was tested with psql 16 (libpq) and pgx; direct TLS with pgx
-and Go's TLS client (psql 16 cannot ask for it). See
+`channel_binding=disable` on the client (pgJDBC: `channelBinding=disable`,
+whose default fails the same way as `prefer`; node-postgres binds only
+with `enableChannelBinding: true`, which then fails, and by default does
+not bind and logs in). snag logs a warning at start and explains each
+such failure in an `error` event, and a libpq client that reaches snag
+in plaintext cannot log in at all.
+Client TLS was tested with psql 16 (libpq), pgx, psycopg 3.3 (libpq
+18), node-postgres 8.23 and pgJDBC 42.7.15; direct TLS with pgx,
+psycopg 3.3 (`sslnegotiation=direct`), node-postgres 8.23
+(`sslnegotiation=direct`), pgJDBC 42.7.15 (`sslNegotiation=direct`)
+and Go's TLS client (psql 16 cannot ask for it). Each driver spells
+verification its own way:
+
+| Driver | `verify-full` with snag's root |
+|---|---|
+| psycopg 3, libpq | `host=localhost port=15432 ... sslmode=verify-full sslrootcert=snag-ca.pem` |
+| node-postgres | `postgresql://app:PASSWORD@localhost:15432/shop?sslmode=verify-full&sslrootcert=snag-ca.pem` |
+| pgJDBC | `jdbc:postgresql://localhost:15432/shop?ssl=true&sslmode=verify-full&sslrootcert=snag-ca.pem` |
+
+In a node-postgres connection string, `sslmode=require` means
+`verify-full` unless the string also has `uselibpqcompat=true`, so
+without `sslrootcert` it fails against snag (`unable to get local
+issuer certificate`); with `uselibpqcompat=true`, `require` encrypts
+without checking the certificate, as in libpq. pgJDBC's
+`ssl=true&sslmode=require` encrypts without checking the certificate;
+use `verify-full` with `sslrootcert` to check it. See
 [Postgres client TLS](docs/CONFIG.md#postgres-client-tls) for every
 `sslmode` and the channel binding cases.
 
-Drivers tested against the pg proxy: pgx (Go), psycopg 3 (Python),
-node-postgres and pgJDBC. gRPC has been tested with grpc-go clients only.
+Drivers tested with the pg proxy: pgx (Go) against the snag binary, in
+plaintext and with client TLS terminated; psycopg 3 (Python),
+node-postgres and pgJDBC against snag's pg relay code, in plaintext and
+with the client TLS config a `pg` proxy builds.
+psycopg 3.3.10, node-postgres 8.23.1 and pgJDBC 42.7.15 were also tested
+with client certificates, passed as `sslcert` and `sslkey`: a PKCS-8 PEM
+key for psycopg and node-postgres, a PKCS-8 DER key (`.pk8`) for
+pgJDBC, at mode 0600 (psycopg and pgJDBC refuse a key file at mode
+0644); see
+[Client certificates on Postgres](docs/CONFIG.md#client-certificates-on-postgres).
+gRPC has been tested with grpc-go clients only.
 
 **Redis and TLS.** By default clients speak plaintext RESP2 or RESP3 to
 snag (`HELLO 3` works). A client that starts a TLS handshake
@@ -1618,14 +1683,15 @@ container with the error and does not remove it, so in a test register
 
 **What runs.** `Run` copies the config to `/etc/snag/snag.yaml` and runs
 `snag up -c /etc/snag/snag.yaml --no-ui --api 0.0.0.0:8475
---allow-remote-api` (with `--seed N` from `WithSeed`). It publishes the
-API port and every proxy port on one host address, copies the token that
-snag generates out of the container through the Docker API, and waits
-(60 seconds by default, `WithStartupTimeout`) until the API answers and
-every enabled proxy listens. A container that exits, a proxy that fails to
-listen, a rejected token (401), a refused `Host` header (421) and a
-lockout (429) end the wait at once; most errors carry the end of the
-container's log.
+--allow-remote-api` (with `--seed N` from `WithSeed`, then
+`--ephemeral-ca` and one `--ca-permit NAME` per permit from
+`WithClientTLS`). It publishes the API port and every proxy port on one
+host address, copies the token that snag generates out of the container
+through the Docker API, and waits (60 seconds by default,
+`WithStartupTimeout`) until the API answers and every enabled proxy
+listens. A container that exits, a proxy that fails to listen, a
+rejected token (401), a refused `Host` header (421) and a lockout (429)
+end the wait at once; most errors carry the end of the container's log.
 
 **Config rules.** `WithConfigYAML`, `WithConfigFile` or `WithConfig` sets
 the config, which is checked on the host with snag's own loader before
@@ -1676,6 +1742,12 @@ Docker is contacted. Without one, snag runs with no proxies.
   by the current user, without group or other permissions. It works only
   in loopback mode (`ErrNotLoopback`) and not after `Terminate`
   (`ErrTerminated`).
+- `CACertPool(ctx)`: the root of the container's local CA as an
+  `*x509.CertPool`, for `tls.Config.RootCAs` (needs `WithClientTLS`;
+  see Proxies that terminate client TLS below; `ErrTerminated` after
+  `Terminate`). It fails when the `local CA loaded` record is not in the
+  first 64 KiB of the log the Docker daemon still holds, and on a
+  container created with a TTY, whose log is not framed.
 - `Terminate(ctx)` removes the container and releases the client's idle
   connections; it is safe on a nil `*Container`. `*Container` is a
   `testcontainers.Container`, so `testcontainers.CleanupContainer` works.
@@ -1740,6 +1812,37 @@ created. A proxy added at run time with `Client().AddProxy` is reachable
 from the host only on a port of the config or of `WithProxyPorts`, and it
 must listen on `0.0.0.0` with `allow_remote: true`; `MappedEndpoint(port)`
 gives its host address.
+
+**Proxies that terminate client TLS.** `WithClientTLS(permit ...string)`
+runs snag with `--ephemeral-ca` (see [Ephemeral CA](#ephemeral-ca)), so
+proxies with `tls.client: terminate` (`pg.client_tls` or
+`mysql.client_tls: terminate` on `pg` and `mysql` proxies) present
+certificates signed by a CA that lives in the container's memory. Give
+them `cert_names: [localhost, 127.0.0.1]`: the test dials the mapped
+port on `127.0.0.1`. A config with such a proxy needs `WithClientTLS`,
+unless a volume at `/var/lib/snag` holds a local CA created by the
+image's own user, for example with
+`docker run --rm -v VOL:/var/lib/snag <image> cert init`; `CACertPool`
+does not apply then: read the root with `Client().CA(ctx)` and
+`CertPoolExpect` with the fingerprint `cert init` printed. The option
+does not change the returned client: the control API stays plain HTTP.
+Each permit adds a `--ca-permit`; the module never passes
+`--ca-allow-real-names`, so snag accepts only names under `localhost`,
+`test`, `example` and `invalid` and loopback ranges, and refuses the
+rest at start (`Run` fails with the container's log). A client in the
+Docker network verifies snag by a network alias such as `snag.test`,
+given to `network.WithNetwork`, to `WithClientTLS` and to `cert_names`
+(a single label such as `snag` cannot be permitted). `CACertPool(ctx)`
+fetches the root from `GET /v1/ca` and checks its fingerprint against
+the `local CA loaded` record in the container's log: that catches a
+client talking to the wrong snag, and is not a security boundary. In
+gateway mode, and in remote mode unless the Docker host is a name under
+`localhost`, `test`, `example` or `invalid` that is permitted and
+listed, the address the test dials is not a certificate name, so set
+`tls.Config.ServerName` to `localhost`. In gateway and remote mode the
+token and the root always cross the bridge or network in clear text, so
+anyone on that path can already reconfigure snag: treat the whole setup
+as untrusted, whatever the certificates verify.
 
 **Restarts.** Stopping and starting the container is not supported: snag
 starts with a new token and maybe new ports. To make snag unavailable for
@@ -1944,7 +2047,8 @@ cannot reach the Go module proxy, pass extra `docker build` arguments in
 [internal/skill/SKILL.md](internal/skill/SKILL.md) is a short instruction
 file for tools that drive snag on a user's behalf: how to add faults that
 remove themselves (`--ttl`), how to clean up, and what never to do with
-the token or a shared instance. It is built into the binary:
+the token, a shared instance or the local CA. It is built into the
+binary:
 
 ```sh
 snag skill print                      # print it
@@ -2130,7 +2234,9 @@ with this setting and refused it with the root of another CA.
 | Python requests | `REQUESTS_CA_BUNDLE=snag-ca.pem python app.py` (replaces requests' bundle) | requests 2.34, Python 3.13 |
 | OpenSSL-based tools | `SSL_CERT_FILE=snag-ca.pem ...` | `openssl s_client`, OpenSSL 3.0 |
 | Go programs on Linux | `SSL_CERT_FILE=snag-ca.pem ./app` | Go 1.27 `net/http` |
-| libpq (psql and drivers built on it) | `psql "host=localhost port=5433 sslmode=verify-full sslrootcert=snag-ca.pem"` | psql 16 against snag's `pg` proxy with `client_tls: terminate` (verify-ca and verify-full) |
+| libpq (psql and drivers built on it) | `psql "host=localhost port=5433 sslmode=verify-full sslrootcert=snag-ca.pem"` | psql 16 (verify-ca and verify-full) against snag's `pg` proxy with `client_tls: terminate`; psycopg 3.3 with libpq 18 (verify-full) against snag's pg relay code with the proxy's client TLS config |
+| node-postgres | `postgresql://...@localhost:5433/db?sslmode=verify-full&sslrootcert=snag-ca.pem` | node-postgres 8.23, Node 22, verify-full, against snag's pg relay code with the proxy's client TLS config |
+| pgJDBC | `jdbc:postgresql://localhost:5433/db?ssl=true&sslmode=verify-full&sslrootcert=snag-ca.pem` | pgJDBC 42.7.15, OpenJDK 21, verify-full, against snag's pg relay code with the proxy's client TLS config |
 | mysql and MariaDB clients | `mysql --host=localhost --protocol=TCP --port=13306 --ssl-mode=VERIFY_IDENTITY --ssl-ca=snag-ca.pem`; `mariadb --host=localhost --protocol=TCP --port=13306 --ssl --ssl-ca=snag-ca.pem --ssl-verify-server-cert` | mysql 8.0 and MariaDB 11.4 clients against snag's `mysql` proxy with `client_tls: terminate` |
 | Java | `keytool -importcert -noprompt -alias snag-ca -file snag-ca.pem -keystore snag-truststore.p12 -storepass changeit`, then `java -Djavax.net.ssl.trustStore=snag-truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit ...` | OpenJDK 21 |
 | grpc-go | `credentials.NewClientTLSFromFile("snag-ca.pem", "")` | grpc-go 1.85 |
@@ -2408,10 +2514,24 @@ hosts, so its control API is locked to the local user by default.
     removes `Strict-Transport-Security` and `Alt-Svc` from upstream
     responses (a `set_headers` rule can still add them), so the
     dashboard, which is plain HTTP, is not forced to HTTPS. Cookies are
-    not removed: as with plaintext proxies, an upstream can set or clear
-    cookies that the dashboard's host also receives. Open the dashboard
-    under a different host name from your HTTPS proxies, for example the
-    dashboard at `127.0.0.1` and the proxies at `api.localhost`.
+    not removed: an upstream behind any proxy on the dashboard's host,
+    plaintext or HTTPS, can set or clear a cookie named `snag_session`
+    (with HTTPS also a `Secure` one), which replaces or removes the
+    dashboard's session cookie, and the dashboard is then signed out at
+    its next page load. In Chromium, opening the `Dashboard:` URL again
+    signs it back in, until that upstream sets the cookie again; other
+    browsers were not checked. Cookies follow the host name in the
+    browser's address bar, so open the dashboard under a host name the
+    browser uses for no proxy, plaintext or HTTPS: for example the
+    dashboard at `127.0.0.1` and every proxy the browser visits at
+    `localhost` or `*.localhost` names (do not open an HTTPS proxy at
+    `127.0.0.1`). Tested in Chromium 158: with the dashboard at
+    `127.0.0.1` and an HTTPS proxy at `localhost` whose upstream sets a
+    `Secure` `snag_session`, the dashboard stays signed in across
+    reloads; with the dashboard under the same host name as the proxy
+    (both `localhost`; both `127.0.0.1` with an HTTPS proxy; or both
+    `127.0.0.1` with a plaintext proxy), a page load of the signed-in
+    dashboard after such an upstream response is signed out (HTTP 401).
   - The handshake runs on the connection's own goroutine and must finish
     within 30 s (on `redis` proxies, counted from the client's first
     byte; on `mysql` proxies, from the SSL request, and the server's own
@@ -2589,13 +2709,15 @@ hosts, so its control API is locked to the local user by default.
   and who can reach it:
   - The root and the intermediate carry critical name constraints, so
     clients that enforce them accept only certificates for `localhost`,
-    the loopback addresses and the names given with `--permit`. URI and
-    email names are limited to the reserved domain `invalid`. The
+    the loopback addresses and the names given with `--permit`
+    (`--ca-permit` for an `--ephemeral-ca` CA). URI and email names are
+    limited to the reserved domain `invalid`. The
     intermediate cannot sign another CA, and the root's key is thrown
     away after it signs the intermediate, so a stolen key cannot make an
     unconstrained CA.
   - By default the CA covers loopback names only; any name that real
-    hosts use needs `--allow-real-names` and is printed as a warning.
+    hosts use needs `--allow-real-names` (`--ca-allow-real-names` for an
+    `--ephemeral-ca` CA) and is printed as a warning.
   - The directory is 0700 and the key 0600, created exclusively; loading
     refuses symlinks, files of another user, extra hard links, a key
     readable by others and a chain whose parts do not match, so another
@@ -2994,8 +3116,21 @@ loopback API instead.
   **Redis** below); on `mysql` proxies the server's own login timeout
   can end the handshake first (see **MySQL** below).
 - Which names a CA permits beyond the defaults is checked only by the
-  `--allow-real-names` gate of `snag cert init`; there is no public
-  suffix check.
+  `--allow-real-names` gate of `snag cert init` and `snag cert ensure`
+  and the `--ca-allow-real-names` gate of `snag up` and `snag run` with
+  `--ephemeral-ca`; there is no public suffix check.
+- A running proxy looks at the local CA directory again only when a
+  handshake arrives, at most once a minute, so a proxy that gets no
+  handshakes notices no change; building or rebuilding a proxy looks
+  too. Each look compares every file's device, inode, size and
+  modification time with those of the files snag loaded: a `chmod` that
+  loosens `ca-key.pem` or the directory is not noticed, and the CA
+  already loaded stays in use, also by proxies built afterwards, until
+  one of the files is written, replaced or removed. `snag cert status`
+  and `GET /v1/ca` check the permissions each time: they report a key
+  file group or others can read and a directory they can write, and
+  quietly set a directory they can only read or search back to 0700, as
+  loading the CA does.
 - Handshake bytes, ciphertext and certificate serials are random, so a
   fixed `seed` reproduces which bytes a connection action hits but not
   which TLS record they belong to.
@@ -3027,6 +3162,12 @@ loopback API instead.
   /v1/config` of a config where they are all disabled or removed): `snag
   proxy disable` changes one proxy at a time, and each change fails
   while another enabled proxy still names the file.
+- The dashboard cannot set up a proxy that terminates client TLS or
+  change how it does: do that in YAML (`snag import`), with `snag proxy
+  add` (remove the proxy and add it again to change it) or through the
+  API. Saving such a proxy from the dashboard's proxy dialog keeps
+  `tls.client`, `pg.client_tls` or `mysql.client_tls`, `cert_names`,
+  `client_auth` and `client_ca_file` as they were.
 
 **gRPC**
 
@@ -3128,8 +3269,15 @@ loopback API instead.
   `client_tls: terminate` (or `passthrough`, which relays it to the
   server). On a `deny` proxy snag answers the ClientHello with
   `FATAL 08P01 invalid startup packet length` and closes, so the client
-  reports a failed TLS handshake. Direct TLS was tested with pgx and
-  Go's TLS client; libpq 17 was not tested.
+  reports a failed TLS handshake. On a `terminate` proxy, a client that
+  asks for direct TLS must offer ALPN `postgresql`, as PostgreSQL
+  requires: one that offers none completes the handshake and is then
+  closed, and one that offers only other protocols fails the handshake;
+  each gets one `error` event and no Postgres error. Direct TLS was
+  tested with pgx, psycopg 3.3 with libpq 18 (`sslnegotiation=direct`),
+  node-postgres 8.23 (`sslnegotiation=direct`), pgJDBC 42.7.15
+  (`sslNegotiation=direct`) and Go's TLS client; psql 16 cannot ask for
+  it.
 
 **Redis**
 
@@ -3425,8 +3573,12 @@ loopback API instead.
   needs the session key, which stays in the dashboard origin's
   `localStorage` (see *Dashboard login*). A page served from another
   local port can still overwrite the cookie, which logs the dashboard out
-  (open the `Dashboard:` URL again). Two snag instances on one host share
-  the cookie name, so logging in to one logs out the other.
+  (open the `Dashboard:` URL again). An upstream behind a snag proxy on
+  the dashboard's host can do the same with a `Set-Cookie` for
+  `snag_session`, `Secure` ones from HTTPS proxies included (see
+  *Security model*). This was checked in Chromium only; Firefox and
+  WebKit were not run. Two snag instances on one host share the cookie
+  name, so logging in to one logs out the other.
 - The session key stays in the browser's `localStorage` for
   `http://127.0.0.1:<port>` after the session ends. It is worthless then
   (sessions end when snag stops), and a later login replaces it. Another

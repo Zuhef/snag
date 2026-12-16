@@ -22,7 +22,7 @@
 //
 // Run copies the config to ConfigPath and runs
 //
-//	snag up -c /etc/snag/snag.yaml --no-ui --api 0.0.0.0:8475 --allow-remote-api [--seed N]
+//	snag up -c /etc/snag/snag.yaml --no-ui --api 0.0.0.0:8475 --allow-remote-api [--seed N] [--ephemeral-ca [--ca-permit NAME]...]
 //
 // It publishes the API port and every proxy port of the config (and those
 // of WithProxyPorts) on one host address, and copies the token that snag
@@ -82,6 +82,54 @@
 // run time is reachable from the host only on a port listed with
 // WithProxyPorts or used by the config, and it must listen on 0.0.0.0 with
 // allow_remote: true.
+//
+// # Proxies that terminate client TLS
+//
+// WithClientTLS runs snag with --ephemeral-ca, a local CA held in the
+// container's memory, so that proxies with tls.client: terminate
+// (pg.client_tls or mysql.client_tls: terminate on pg and mysql proxies)
+// present certificates it signs. CACertPool returns its root for
+// tls.Config.RootCAs. A config with such a proxy needs WithClientTLS,
+// unless a StateDir volume holds a local CA created by the image's own
+// user, for example with
+//
+//	docker run --rm -v VOL:/var/lib/snag <image> cert init
+//
+// CACertPool does not apply then: read the root with Client().CA and
+// CertPoolExpect with the fingerprint cert init printed. The returned
+// client is unchanged: the control API stays plain HTTP.
+//
+//	proxies:
+//	  - name: web
+//	    protocol: http
+//	    listen: 0.0.0.0:18443
+//	    upstream: app:8080
+//	    allow_remote: true
+//	    tls:
+//	      client: terminate
+//	      cert_names: [localhost, 127.0.0.1]
+//
+// The test dials the mapped port on 127.0.0.1, hence those names. The CA
+// permits localhost and loopback addresses. Extra permits of WithClientTLS
+// must be names under localhost, test, example or invalid, or loopback
+// ranges: the module never passes --ca-allow-real-names, and snag refuses
+// other permits at start. A client in the Docker network verifies snag by
+// a network alias such as snag.test given to network.WithNetwork, to
+// WithClientTLS and to cert_names (a single label such as "snag" cannot be
+// permitted). CACertPool checks the root from GET /v1/ca against the
+// fingerprint in the "local CA loaded" record of the container's log;
+// that catches a client talking to the wrong snag and is not a security
+// boundary. It fails when that record is not in the first 64 KiB of the
+// log the Docker daemon still holds, and on a container created with a
+// TTY, whose log is not framed.
+//
+// In gateway mode, and in remote mode unless the Docker host is a name
+// under localhost, test, example or invalid that is permitted and listed,
+// the address the test dials is not a certificate name: set
+// tls.Config.ServerName to "localhost". In gateway and remote mode the
+// token and the root always cross the bridge or the network in clear
+// text, so anyone on that path can already reconfigure snag: treat the
+// whole setup as untrusted, whatever the certificates verify.
 //
 // # Host modes
 //

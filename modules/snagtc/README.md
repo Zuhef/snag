@@ -122,6 +122,35 @@ Every proxy in the config listens on `0.0.0.0` with `allow_remote: true`;
 the module publishes the config's proxy ports and sets
 `--allow-remote-api` inside the container itself.
 
+## Proxies that terminate client TLS
+
+`WithClientTLS(permit ...string)` runs snag with `--ephemeral-ca`, so
+proxies with `tls.client: terminate` (`pg.client_tls` or
+`mysql.client_tls: terminate` on `pg` and `mysql` proxies) present
+certificates signed by a CA held in the container's memory;
+`CACertPool(ctx)` returns its root for `tls.Config.RootCAs`, checked
+against the fingerprint snag logs when it creates the CA (a guard
+against talking to the wrong snag, not a security boundary). The record
+must be in the first 64 KiB of the log the Docker daemon still holds,
+and a container created with a TTY has no framed log to read, so
+`CACertPool` fails in either case. List
+`cert_names: [localhost, 127.0.0.1]`: tests dial the mapped port on
+`127.0.0.1`. A config with such a proxy needs the option, unless a
+volume on `/var/lib/snag` holds a local CA created by the image's own
+user, for example with
+`docker run --rm -v VOL:/var/lib/snag <image> cert init`; `CACertPool`
+does not apply then: read the root with `Client().CA(ctx)` and
+`CertPoolExpect` with the fingerprint `cert init` printed. The returned
+client and the control API stay plain HTTP. In gateway mode, and in
+remote mode unless the Docker host is a name under `localhost`, `test`,
+`example` or `invalid` that is permitted and listed, the dialled address
+is not a certificate name: set `tls.Config.ServerName` to `localhost`.
+In gateway and remote mode the token and the root always cross the
+bridge or network in clear text, so anyone on that path can already
+reconfigure snag: treat the whole setup as untrusted, whatever the
+certificates verify. Details:
+[Testcontainers (Go)](../../README.md#testcontainers-go).
+
 ## Tests
 
 From the repository root:

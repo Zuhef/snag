@@ -99,6 +99,28 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// checkPermit refuses a WithClientTLS permit that snag would refuse for
+// its form alone; snag checks the rest.
+func checkPermit(p string) error {
+	q := strconv.Quote(p)
+	switch {
+	case p == "":
+		return fmt.Errorf("permit %s is empty", q)
+	case len(p) > 253:
+		return fmt.Errorf("permit %s is longer than 253 bytes", strconv.Quote(p[:64]+"..."))
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte(".-:/", c) >= 0) {
+			return fmt.Errorf("permit %s may only contain letters, digits, '.', '-', ':' and '/'", strconv.Quote(cleanText(p, 160)))
+		}
+	}
+	if p[0] == '-' {
+		return fmt.Errorf("permit %s starts with '-'", q)
+	}
+	return nil
+}
+
 // checkAssetName enforces the naming rules of WithAsset.
 func checkAssetName(name string) error {
 	bad := func(why string) error {

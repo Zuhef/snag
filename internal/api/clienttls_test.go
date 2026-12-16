@@ -1,11 +1,22 @@
 package api
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/zuhef/snag/internal/adapter"
 	"github.com/zuhef/snag/internal/adapters/httpx"
@@ -62,6 +73,94 @@ func TestConfigRoundTripClientTLS(t *testing.T) {
 	expect(t, h.do(http.MethodPut, "/v1/proxies/secure", body), http.StatusOK)
 	if again := h.do(http.MethodGet, "/v1/config", nil).body; string(again) != string(jsonDoc) {
 		t.Fatalf("proxy round trip changed the config:\n%s\n%s", jsonDoc, again)
+	}
+}
+
+// TestConfigRoundTripPGClientCert: a pg proxy that terminates client TLS
+// and checks client certificates round-trips through GET and PUT
+// /v1/config with its tls and pg blocks unchanged, and after the PUT the
+// running proxy still asks for a client certificate: a plaintext startup
+// gets snag's FATAL 28000 and a TLS client without a certificate is
+// refused in the handshake.
+func TestConfigRoundTripPGClientCert(t *testing.T) {
+	src, err := localca.NewEphemeral(localca.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second CA's root stands in for the CA that signs client certificates.
+	other, err := localca.NewEphemeral(localca.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, _ := other.Info()
+	caFile := filepath.Join(t.TempDir(), "client-ca.pem")
+	if err := os.WriteFile(caFile, []byte(otherInfo.RootPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarnessEngine(t, engine.Options{CA: src})
+	var cfg rules.Config
+	h.do(http.MethodGet, "/v1/config", nil).json(t, &cfg)
+	cfg.Proxies = append(cfg.Proxies, rules.ProxySpec{Name: "pgm", Protocol: rules.ProtocolPG, Listen: "127.0.0.1:0", Upstream: h.upstream, Enabled: true,
+		PG:  &rules.PGOptions{ClientTLS: rules.ClientTLSTerminate},
+		TLS: &rules.TLSSpec{CertNames: []string{"Localhost", "127.0.0.1"}, ClientAuth: rules.ClientAuthRequire, ClientCAFile: caFile}})
+	doc, err := json.Marshal(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, h.do(http.MethodPut, "/v1/config", doc), http.StatusOK)
+	jsonDoc := h.do(http.MethodGet, "/v1/config", nil).body
+	file, _ := json.Marshal(caFile)
+	want := `"tls":{"cert_names":["localhost","127.0.0.1"],"client_auth":"require","client_ca_file":` + string(file) + `},"pg":{"client_tls":"terminate"}`
+	if !strings.Contains(string(jsonDoc), want) {
+		t.Fatalf("GET /v1/config lacks %s:\n%s", want, jsonDoc)
+	}
+	expect(t, h.do(http.MethodPut, "/v1/config", jsonDoc), http.StatusOK)
+	if again := h.do(http.MethodGet, "/v1/config", nil).body; string(again) != string(jsonDoc) {
+		t.Fatalf("JSON round trip changed the config:\n%s\n%s", jsonDoc, again)
+	}
+
+	var pv client.ProxyView
+	h.do(http.MethodGet, "/v1/proxies/pgm", nil).json(t, &pv)
+	if !pv.Status.Listening || pv.Status.TLS == nil || pv.Status.TLS.ClientAuth != rules.ClientAuthRequire {
+		t.Fatalf("status after the PUT: %+v", pv.Status)
+	}
+	addr := pv.Status.Addr
+	host, port, _ := net.SplitHostPort(addr)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = pgconn.Connect(ctx, "host="+host+" port="+port+" user=app dbname=app sslmode=disable")
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || pe.Severity != "FATAL" || pe.Code != "28000" || pe.Message != "snag: this proxy requires TLS (it checks client certificates)" {
+		t.Fatalf("plaintext startup: want FATAL 28000 from snag, got %v", err)
+	}
+
+	srcInfo, _ := src.Info()
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(srcInfo.RootPEM)) {
+		t.Fatal("no root")
+	}
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte{0, 0, 0, 8, 4, 210, 22, 47}); err != nil { // SSLRequest
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil || b[0] != 'S' {
+		t.Fatalf("SSLRequest answered %q: %v", b[0], err)
+	}
+	tc := tls.Client(c, &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS13})
+	// In TLS 1.3 the server's refusal arrives after the client's side of
+	// the handshake, so it shows up at the first read.
+	err = tc.Handshake()
+	if err == nil {
+		_, err = tc.Read(b[:])
+	}
+	if err == nil || !strings.Contains(err.Error(), "certificate required") {
+		t.Fatalf("TLS without a client certificate: want a certificate-required alert, got %v", err)
 	}
 }
 

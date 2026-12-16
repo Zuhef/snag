@@ -5,11 +5,16 @@ The relay must be configured to fail every statement containing
 connection) of a statement containing "snag_every2".
 
 Connection settings come from SNAG_PG_HOST, SNAG_PG_PORT, SNAG_PG_USER,
-SNAG_PG_PASSWORD and SNAG_PG_DB. Exits 0 when every check passes.
+SNAG_PG_PASSWORD and SNAG_PG_DB; SNAG_PG_PARAMS adds or overrides libpq
+parameters (for example sslmode=require&channel_binding=disable), written
+as a URL query string. With SNAG_PG_CHECK=login the script only logs in
+and runs SELECT 1. Both are set by the TLS driver test; leave them unset
+when running the plaintext checks. Exits 0 when every check passes.
 """
 
 import os
 import sys
+from urllib.parse import parse_qsl
 
 import psycopg
 from psycopg import ClientCursor
@@ -18,7 +23,7 @@ TABLE = "snag_drv_python"
 
 
 def conninfo():
-    return psycopg.conninfo.make_conninfo(
+    params = dict(
         host=os.environ["SNAG_PG_HOST"],
         port=os.environ["SNAG_PG_PORT"],
         user=os.environ["SNAG_PG_USER"],
@@ -28,6 +33,8 @@ def conninfo():
         connect_timeout="10",
         options="-c statement_timeout=20000",
     )
+    params.update(parse_qsl(os.environ.get("SNAG_PG_PARAMS", "")))
+    return psycopg.conninfo.make_conninfo(**params)
 
 
 def expect_sqlstate(fn, code, what):
@@ -116,6 +123,11 @@ def check_prepared():
 
 
 def main():
+    if os.environ.get("SNAG_PG_CHECK") == "login":
+        with psycopg.connect(conninfo(), autocommit=True) as conn:
+            assert conn.execute("SELECT 1").fetchone()[0] == 1, "login: SELECT 1"
+        print("python psycopg", psycopg.__version__, "libpq", psycopg.pq.version(), "login OK")
+        return
     with psycopg.connect(conninfo(), autocommit=True) as conn:
         conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (v int)")
     try:

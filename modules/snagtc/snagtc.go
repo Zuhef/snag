@@ -48,6 +48,8 @@ const (
 	// WithStartupTimeout.
 	DefaultStartupTimeout = 60 * time.Second
 
+	maxCAPermits = 32 // snag's own limit on --ca-permit
+
 	apiPortNumber = 8475
 	opTimeout     = 3 * time.Second // bound of one Docker or API call made by the module
 	readyPoll     = 100 * time.Millisecond
@@ -68,6 +70,8 @@ type Container struct {
 	proxies    map[string]Endpoint
 	ports      map[int]Endpoint
 	seed       uint64
+	clientTLS  bool                                                              // started with WithClientTLS
+	logs       func(ctx context.Context, id, tail string) (io.ReadCloser, error) // the runner's
 }
 
 var _ testcontainers.Container = (*Container)(nil)
@@ -90,7 +94,7 @@ var (
 	ErrUnknownProxy = errors.New("snagtc: unknown proxy")
 	// ErrNotLoopback is returned by TokenEnv outside loopback mode.
 	ErrNotLoopback = errors.New("snagtc: TokenEnv needs loopback mode; the snag CLI only reaches loopback APIs")
-	// ErrTerminated is returned by TokenEnv after Terminate.
+	// ErrTerminated is returned by TokenEnv and CACertPool after Terminate.
 	ErrTerminated = errors.New("snagtc: the container was terminated")
 )
 
@@ -222,7 +226,7 @@ func (c *Container) GoString() string { return c.String() }
 type runner struct {
 	probe func(context.Context) (hostInputs, error)
 	run   func(context.Context, string, ...testcontainers.ContainerCustomizer) (*testcontainers.DockerContainer, error)
-	logs  func(ctx context.Context, id string) (io.ReadCloser, error) // multiplexed stdout and stderr
+	logs  func(ctx context.Context, id, tail string) (io.ReadCloser, error) // multiplexed stdout and stderr; tail is a line count or "all"
 }
 
 var docker = runner{probe: probeHost, run: testcontainers.Run, logs: containerLogs}
@@ -279,6 +283,12 @@ func newSetup(opts []testcontainers.ContainerCustomizer) (*setup, error) {
 	if s.o.seed != nil {
 		s.cmd = append(s.cmd, "--seed", strconv.FormatUint(*s.o.seed, 10))
 	}
+	if s.o.clientTLS {
+		s.cmd = append(s.cmd, "--ephemeral-ca")
+		for _, p := range s.o.caPermits {
+			s.cmd = append(s.cmd, "--ca-permit", p)
+		}
+	}
 	return s, nil
 }
 
@@ -318,7 +328,7 @@ func (r runner) create(ctx context.Context, img string, s *setup) (*Container, e
 		}
 		return nil, fmt.Errorf("snagtc: run: %w", scrubToken(err, s.o.token))
 	}
-	c := &Container{Container: ctr, plan: plan}
+	c := &Container{Container: ctr, plan: plan, clientTLS: s.o.clientTLS, logs: r.logs}
 	if err != nil {
 		return c, fmt.Errorf("snagtc: run: %w", scrubToken(err, s.o.token))
 	}

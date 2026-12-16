@@ -3,17 +3,18 @@ package snagtc
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/moby/moby/api/pkg/stdcopy"
 	mobyclient "github.com/moby/moby/client"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/zuhef/snag/pkg/client"
@@ -97,7 +98,11 @@ func (r runner) poll(ctx context.Context, c *Container, s *setup, tok *string, c
 		return wait("inspect returned no state")
 	}
 	if !st.Running {
-		return end(fmt.Sprintf("snagtc: container exited with code %d", st.ExitCode), true)
+		msg := fmt.Sprintf("snagtc: container exited with code %d", st.ExitCode)
+		if !s.o.clientTLS && slices.ContainsFunc(s.cfg.Proxies, func(p client.ProxySpec) bool { return p.Enabled && p.TerminatesClientTLS() }) {
+			msg += "; a proxy of the config terminates client TLS, which needs WithClientTLS or a local CA created on a StateDir volume by the image's user with cert init"
+		}
+		return end(msg, true)
 	}
 
 	if *tok == "" {
@@ -254,16 +259,15 @@ func (r runner) logTail(ctx context.Context, ctr testcontainers.Container, tok s
 	// The readiness deadline may have passed already.
 	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 	defer cancel()
-	rc, err := r.logs(lctx, ctr.GetContainerID())
+	rc, err := r.logs(lctx, ctr.GetContainerID(), "100")
 	if err != nil {
 		return ""
 	}
 	defer rc.Close()
-	var out bytes.Buffer
 	// A cut frame or a stream error still leaves the frames before it.
-	// shortcut: a container created with a TTY has no frames and shows no log; read the raw stream if that matters.
-	_, _ = stdcopy.StdCopy(&out, &out, io.LimitReader(rc, logTailRead))
-	text := scrubPartial(out.String(), tok)
+	// Known limit: a container created with a TTY has no frames and shows no log.
+	text, _ := readLog(rc)
+	text = scrubPartial(text, tok)
 	text = text[max(0, len(text)-logTailKeep):]
 	lines := strings.Split(text, "\n")
 	for i, l := range lines {
@@ -274,6 +278,52 @@ func (r runner) logTail(ctx context.Context, ctr testcontainers.Container, tok s
 		return ""
 	}
 	return "\n--- container log (last 2 KiB) ---\n" + text
+}
+
+// readLog demultiplexes a Docker log stream (stdout and stderr frames, each
+// behind an 8-byte header) into one text, reading at most logTailRead
+// bytes. A frame cut by that bound, or declaring more than is left of it,
+// ends the text without error and is left out whole, so a header cannot
+// make it allocate more than it read. The error is that of the stream, an
+// error frame from the daemon, or a header that is not a frame header.
+func readLog(r io.Reader) (string, error) {
+	var (
+		out  bytes.Buffer
+		h    [8]byte
+		left = int64(logTailRead)
+	)
+	for left >= int64(len(h)) {
+		if _, err := io.ReadFull(r, h[:]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return out.String(), nil
+			}
+			return out.String(), err
+		}
+		left -= int64(len(h))
+		if h[0] > 3 || h[1]|h[2]|h[3] != 0 {
+			return out.String(), fmt.Errorf("unrecognized stream %d in the log header (a container created with a TTY has an unframed log)", h[0])
+		}
+		size := int64(binary.BigEndian.Uint32(h[4:]))
+		if size > left {
+			break
+		}
+		kept := out.Len()
+		n, err := io.CopyN(&out, r, size)
+		left -= n
+		if err != nil {
+			out.Truncate(kept)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return out.String(), err
+		}
+		if h[0] == 3 { // the daemon's own error
+			msg := out.String()[kept:]
+			out.Truncate(kept)
+			return out.String(), errors.New("error from the daemon in the log: " + msg)
+		}
+	}
+	return out.String(), nil
 }
 
 // scrubPartial replaces tok in s, and also a piece of it of at least
@@ -301,14 +351,15 @@ func scrubPartial(s, tok string) string {
 	return s
 }
 
-// containerLogs reads the last 100 log lines of a container through the
-// Docker client of a new provider, which is closed with the stream.
-func containerLogs(ctx context.Context, id string) (io.ReadCloser, error) {
+// containerLogs reads the last tail log lines of a container ("all" for
+// the whole log) through the Docker client of a new provider, which is
+// closed with the stream.
+func containerLogs(ctx context.Context, id, tail string) (io.ReadCloser, error) {
 	p, err := testcontainers.NewDockerProvider()
 	if err != nil {
 		return nil, err
 	}
-	rc, err := p.Client().ContainerLogs(ctx, id, mobyclient.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: "100"})
+	rc, err := p.Client().ContainerLogs(ctx, id, mobyclient.ContainerLogsOptions{ShowStdout: true, ShowStderr: true, Tail: tail})
 	if err != nil {
 		p.Close()
 		return nil, err

@@ -432,3 +432,59 @@ func moveAndLink(t *testing.T, dir, name string) {
 	}
 	symlink(t, moved, filepath.Join(dir, name))
 }
+
+// TestDirSourceKeepsALoadedCAAcrossAChmod: once loaded, the CA is reused
+// while no file's device, inode, size or modification time changed, so
+// loosening the key's permissions alone does not stop it, while Info and
+// a fresh load report the problem; touching the key makes the next Issuer
+// call load again and refuse. Info quietly sets a directory group or
+// others can only read or search back to 0700 and reports one they can
+// write.
+func TestDirSourceKeepsALoadedCAAcrossAChmod(t *testing.T) {
+	dir := newCA(t, CreateOptions{})
+	src := NewDirSource(dir, nil)
+	iss, err := src.Issuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	for _, m := range []os.FileMode{0o755, 0o750} {
+		chmod(t, dir, m)
+		if info, _ := src.Info(); info.Error != "" {
+			t.Errorf("Info with the directory at %04o: %q, want no problem", m, info.Error)
+		}
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Errorf("directory at %04o after Info: %04o, want 0700", m, fi.Mode().Perm())
+		}
+	}
+	chmod(t, dir, 0o777)
+	if info, _ := src.Info(); !strings.Contains(info.Error, "CA dir") || !strings.Contains(info.Error, "allow group or others to write") {
+		t.Errorf("Info with the directory at 0777: %q", info.Error)
+	}
+	if again, err := src.Issuer(); err != nil || again != iss {
+		t.Fatalf("Issuer with the directory at 0777: %v (same issuer: %v)", err, again == iss)
+	}
+	chmod(t, dir, 0o700)
+	key := filepath.Join(dir, "ca-key.pem")
+	chmod(t, key, 0o644)
+	if again, err := src.Issuer(); err != nil || again != iss {
+		t.Fatalf("Issuer after chmod: %v (same issuer: %v)", err, again == iss)
+	}
+	if info, _ := src.Info(); !strings.Contains(info.Error, "ca-key.pem") {
+		t.Errorf("Info with only the key loosened: %q", info.Error)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Error("Load accepted the loosened CA")
+	}
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(key, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Issuer(); err == nil {
+		t.Fatal("Issuer accepted the loosened CA after the key file changed")
+	}
+}

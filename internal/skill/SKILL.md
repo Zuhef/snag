@@ -25,6 +25,14 @@ never print it.
   `--no-ui`, snag prints a dashboard URL that contains the token.
 - Never use `--allow-remote-api` or `allow_remote: true` unless the user
   asked for it.
+- Proxies that terminate client TLS (`tls.client: terminate`,
+  `pg.client_tls: terminate`, `mysql.client_tls: terminate`) need either
+  the user's persistent local CA, from `snag cert init`, which only the
+  user runs, or `--ephemeral-ca` on `snag run` or `snag up`, a CA held in
+  memory whose key is never written. The persistent CA stays the user's
+  decision. Never create or trust one on the user's behalf, and never
+  replace it. In CI prefer `snag run --ephemeral-ca`: `SNAG_CA_CERT`
+  names a file holding its root certificate.
 - Never print, log or commit the token or a dashboard URL. Never read,
   copy or edit the token file.
 - On an instance you did not start, do not run `snag reset` or
@@ -112,6 +120,9 @@ yourself: the module sets it inside the container. Build the image with
 the user asked for it; if `Run` asks for one, stop and tell the user. Do
 not use `snagtc.WithToken` (`docker inspect` shows the token), and never
 print the token or the file `TokenEnv` writes.
+Give a config whose proxy terminates client TLS `snagtc.WithClientTLS`
+(never create a CA for the container); `CACertPool(ctx)` gives the root
+for the test's TLS clients.
 
 ### Scenarios
 

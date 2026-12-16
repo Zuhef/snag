@@ -184,9 +184,9 @@ func TestCertFromAPIHostile(t *testing.T) {
 		t.Fatalf("padded root to stdout: exit %d\n%q", r.code, r.stdout)
 	}
 	answer.Store(localca.Info{Source: "ephemeral", RootPEM: good.RootPEM, SHA256: good.SHA256 + "\x1b[31m",
-		Permitted: []string{"localhost\x07", "evil\r\n  sha256:        00"}, IssuerSHA256: "\x1b]0;x\x07", Subject: "CN=\x1b[1m"})
+		Permitted: []string{"localhost\x07", "evil\r\n  sha256:        zz"}, IssuerSHA256: "\x1b]0;x\x07", Subject: "CN=\x1b[1m"})
 	r := runCLI(t, "cert", "status", "--from-api")
-	if r.code != 0 || strings.ContainsAny(r.stdout, "\x1b\x07\r") || strings.Contains(r.stdout, "\n  sha256:        00") {
+	if r.code != 0 || strings.ContainsAny(r.stdout, "\x1b\x07\r") || strings.Contains(r.stdout, "\n  sha256:        zz") {
 		t.Fatalf("status --from-api: exit %d\n%s", r.code, r.stdout)
 	}
 }

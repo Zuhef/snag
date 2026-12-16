@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -188,7 +189,7 @@ func (rc readyCase) run(t *testing.T) (*Container, error) {
 	if rc.plan.mode == 0 {
 		rc.plan = loopPlan
 	}
-	r := runner{logs: func(context.Context, string) (io.ReadCloser, error) {
+	r := runner{logs: func(context.Context, string, string) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(rc.logs)), nil
 	}}
 	c := &Container{Container: rc.target, plan: rc.plan}
@@ -426,6 +427,30 @@ func TestReadyReportsAnExitedContainerWithItsLog(t *testing.T) {
 	wantErr(t, err, "snagtc: container exited with code 3\n--- container log (last 2 KiB) ---\nstarting\nsnag: config: bad")
 }
 
+func TestReadyNamesWithClientTLSWhenATerminatingProxyExits(t *testing.T) {
+	const hint = "; a proxy of the config terminates client TLS, which needs WithClientTLS or a local CA created on a StateDir volume by the image's user with cert init"
+	tlsYAML := func(enabled bool) []byte {
+		return fmt.Appendf(nil, "version: 1\nproxies:\n  - name: web\n    protocol: http\n    listen: 0.0.0.0:18443\n    upstream: up:1\n    allow_remote: true\n    enabled: %v\n    tls:\n      client: terminate\n      cert_names: [localhost]\n", enabled)
+	}
+	logs := frames(2, "snag: start proxies: proxy web: client TLS needs a local CA\n")
+	for _, c := range []struct {
+		opts []testcontainers.ContainerCustomizer
+		hint bool
+	}{
+		{[]testcontainers.ContainerCustomizer{WithConfigYAML(tlsYAML(true))}, true},
+		{[]testcontainers.ContainerCustomizer{WithConfigYAML(tlsYAML(true)), WithClientTLS()}, false},
+		{[]testcontainers.ContainerCustomizer{WithConfigYAML(tlsYAML(false))}, false},
+		{[]testcontainers.ContainerCustomizer{WithConfigYAML(proxyYAML("0.0.0.0:15432"))}, false},
+	} {
+		_, err := readyCase{opts: c.opts, target: &fakeTarget{exited: true}, logs: logs}.run(t)
+		want := "snagtc: container exited with code 3"
+		if c.hint {
+			want += hint
+		}
+		wantErr(t, err, want+"\n--- container log (last 2 KiB) ---\nsnag: start proxies: proxy web: client TLS needs a local CA")
+	}
+}
+
 // wantNotReady checks a deadline error, whatever the elapsed seconds.
 func wantNotReady(t *testing.T, err error, cond string) {
 	t.Helper()
@@ -499,8 +524,15 @@ func TestLogTailIsBoundedCleanedAndScrubbed(t *testing.T) {
 		stream = append(stream, frames(1, fmt.Sprintf("line %06d\n", i))...)
 	}
 	cr := &countingReader{r: bytes.NewReader(stream)}
-	r := runner{logs: func(context.Context, string) (io.ReadCloser, error) { return io.NopCloser(cr), nil }}
+	var tails []string
+	r := runner{logs: func(_ context.Context, _, tail string) (io.ReadCloser, error) {
+		tails = append(tails, tail)
+		return io.NopCloser(cr), nil
+	}}
 	tail := r.logTail(context.Background(), &fakeTarget{}, "")
+	if !slices.Equal(tails, []string{"100"}) {
+		t.Fatalf("log reads %q, want the last 100 lines", tails)
+	}
 	if cr.n > logTailRead {
 		t.Fatalf("read %d bytes of the log stream", cr.n)
 	}
@@ -512,15 +544,29 @@ func TestLogTailIsBoundedCleanedAndScrubbed(t *testing.T) {
 
 	logs := frames(1, "\x1b[31mred\x1b[0m \u202edcba \u200bzw\r\n")
 	logs = append(logs, frames(2, "token "+genToken+" and "+goodToken+"\n")...)
-	r = runner{logs: func(context.Context, string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(logs)), nil }}
+	r = runner{logs: func(context.Context, string, string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(logs)), nil
+	}}
 	tail = r.logTail(context.Background(), &fakeTarget{}, genToken)
 	if want := "\n--- container log (last 2 KiB) ---\n?[31mred?[0m ?dcba ?zw\ntoken [token] and " + goodToken; tail != want {
 		t.Fatalf("tail %q\nwant %q", tail, want)
 	}
 
-	r = runner{logs: func(context.Context, string) (io.ReadCloser, error) { return nil, errors.New("no logs") }}
+	r = runner{logs: func(context.Context, string, string) (io.ReadCloser, error) { return nil, errors.New("no logs") }}
 	if tail := r.logTail(context.Background(), &fakeTarget{}, ""); tail != "" {
 		t.Fatalf("tail %q", tail)
+	}
+
+	// A frame header declaring more than the read limit allocates nothing
+	// for it; the frames before it are kept.
+	h := []byte{1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}
+	logs = append(frames(1, "kept\n"), append(h, "abc"...)...)
+	r = runner{logs: func(context.Context, string, string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(logs)), nil
+	}}
+	grew := allocated(func() { tail = r.logTail(context.Background(), &fakeTarget{}, "") })
+	if grew > 4<<20 || tail != "\n--- container log (last 2 KiB) ---\nkept" {
+		t.Fatalf("allocated %d bytes; tail %q", grew, tail)
 	}
 }
 
